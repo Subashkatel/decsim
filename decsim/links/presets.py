@@ -10,16 +10,17 @@ from decsim.links.channels import Channel, PacketReplication, ReliableChannel
 def THQLink(
     *,
     engine: Engine | None = None,
-    bandwidth_bps: float = 100e9,
-    latency_ns: float = 180.0,
+    bandwidth_bps: float = 800e9,
+    latency_ns: float = 1472.0,
+    jitter_ns: float = 86.0,
     seed: int = 0,
 ) -> Channel:
-    """THQ-Link (`arXiv:2512.16368`): low-latency FPGA-to-host optical link."""
+    """THQ-Link (`arXiv:2608.03948`): Tianhe TH-Express 800G link (2.944 us measured RTT)."""
     return Channel(
         engine=engine,
         bandwidth_bps=bandwidth_bps,
         latency_ticks=ns_to_ticks(latency_ns),
-        jitter_std_ticks=ns_to_ticks(8.0),
+        jitter_std_ticks=ns_to_ticks(jitter_ns),
         energy_pj_per_bit=5.0,
         thermal_domain=ThermalDomain(stage="300K"),
         evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP,
@@ -32,18 +33,19 @@ def NVQLink(
     *,
     engine: Engine | None = None,
     copies: int = 2,
-    bandwidth_bps: float = 400e9,
-    latency_us: float = 1.6,
-    bit_error_rate: float = 1e-12,
+    bandwidth_bps: float = 100e9,
+    latency_us: float = 1.92,
+    jitter_ns: float = 18.0,
+    bit_error_rate: float = 1e-15,
     seed: int = 0,
 ) -> PacketReplication:
-    """NVQLink (`arXiv:2603.00334`): FPGA-to-GPU Ethernet with k-copy replication."""
+    """NVQLink (`arXiv:2510.25213`): 100G RoCEv2/RDMA FPGA-to-GPU link (3.839 us RTT, BER<1e-15)."""
     lanes = [
         Channel(
             engine=engine,
             bandwidth_bps=bandwidth_bps,
             latency_ticks=us_to_ticks(latency_us),
-            jitter_std_ticks=ns_to_ticks(40.0),
+            jitter_std_ticks=ns_to_ticks(jitter_ns),
             bit_error_rate=bit_error_rate,
             energy_pj_per_bit=8.0,
             thermal_domain=ThermalDomain(stage="300K"),
@@ -82,12 +84,12 @@ def BacklineRoCE(
 def QubicGtyFiber(
     *,
     engine: Engine | None = None,
-    bandwidth_bps: float = 10.3125e9,
-    latency_ns: float = 140.0,
-    jitter_ps: float = 200.0,
+    bandwidth_bps: float = 25e9,
+    latency_ns: float = 71.2,
+    jitter_ps: float = 2600.0,
     seed: int = 0,
 ) -> Channel:
-    """QubiC GTY optical fiber (`arXiv:2506.09856`) with sub-ns sync jitter."""
+    """QubiC ZCU216 GTY fiber (`arXiv:2506.09856`): 25 Gbps/lane, 71.2 +/- 2.6 ns one-way."""
     return Channel(
         engine=engine,
         bandwidth_bps=bandwidth_bps,

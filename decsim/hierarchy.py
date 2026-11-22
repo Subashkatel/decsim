@@ -930,6 +930,7 @@ class DecodeHierarchy:
         job: DecodeJob,
         *,
         arrival_ticks: int,
+        shot_idx: int = 0,
         slice_builder: Callable[[EscalationSlice], DecodeJob] | None = None,
         window_bounds: tuple[int, int, int, int, int] | None = None,
         observers: Sequence[Observer] = (),
@@ -1011,6 +1012,7 @@ class DecodeHierarchy:
                 "resolved": False,
                 "remaining": len(racers),
                 "fallback": None,
+                "had_drop": False,
             }
 
             def _accept_racer(
@@ -1049,12 +1051,19 @@ class DecodeHierarchy:
                 ) -> None:
                     link_lat = max(0, rx_tick - _start)
                     if link_dropped:
+                        race_state["had_drop"] = True
                         race_state["remaining"] -= 1
                         if race_state["remaining"] == 0 and not race_state["resolved"]:
                             if race_state["fallback"] is not None:
                                 _accept_racer(*race_state["fallback"])
                             else:
-                                _finish(cur_tier, cur_job, cur_result, rx_tick)
+                                _finish(
+                                    cur_tier,
+                                    cur_job,
+                                    cur_result,
+                                    rx_tick,
+                                    dropped=True,
+                                )
                         return
 
                     def _on_ds_done(
@@ -1066,6 +1075,7 @@ class DecodeHierarchy:
                         records.append(ds_rec)
                         if observers:
                             payload: dict[str, Any] = {
+                                "shot": shot_idx,
                                 "tier": _e.dst,
                                 "patch": _dj.stream_id,
                                 "window_id": _dj.window_id,
@@ -1083,15 +1093,22 @@ class DecodeHierarchy:
                                 observers,
                                 "flow_end",
                                 ds_rec.start_ticks,
-                                {"flow_id": fid, "lane": _e.dst, "name": f"{_e.src}->{_e.dst}"},
+                                {
+                                    "shot": shot_idx,
+                                    "flow_id": fid,
+                                    "lane": _e.dst,
+                                    "name": f"{_e.src}->{_e.dst}",
+                                },
                             )
                             self._notify_observers(
                                 observers,
                                 "counter:queue_depth",
                                 ds_rec.start_ticks,
-                                {_e.dst: len(self.pools[_e.dst]._ready_q)},
+                                {"shot": shot_idx, _e.dst: len(self.pools[_e.dst]._ready_q)},
                             )
                         race_state["remaining"] -= 1
+                        if ds_rec.dropped:
+                            race_state["had_drop"] = True
                         if race_state["resolved"]:
                             return
                         if not ds_rec.dropped and ds_rec.result.converged:
@@ -1103,7 +1120,13 @@ class DecodeHierarchy:
                                 if race_state["fallback"] is not None:
                                     _accept_racer(*race_state["fallback"])
                                 else:
-                                    _finish(cur_tier, cur_job, cur_result, ds_rec.finish_ticks)
+                                    _finish(
+                                        cur_tier,
+                                        cur_job,
+                                        cur_result,
+                                        ds_rec.finish_ticks,
+                                        dropped=bool(race_state["had_drop"]),
+                                    )
 
                     self.pools[_edge.dst].submit_async(
                         engine,
@@ -1119,7 +1142,12 @@ class DecodeHierarchy:
                         observers,
                         "flow_start",
                         send_start,
-                        {"flow_id": sfid, "lane": edge.src, "name": f"{edge.src}->{edge.dst}"},
+                        {
+                            "shot": shot_idx,
+                            "flow_id": sfid,
+                            "lane": edge.src,
+                            "name": f"{edge.src}->{edge.dst}",
+                        },
                     )
                 if edge.link is None:
                     _after_link(
@@ -1149,6 +1177,7 @@ class DecodeHierarchy:
             acc["decode"] += entry_rec.service_ticks
             if observers:
                 payload_e: dict[str, Any] = {
+                    "shot": shot_idx,
                     "tier": self.entry_tier,
                     "patch": job.stream_id,
                     "window_id": job.window_id,
@@ -1166,6 +1195,7 @@ class DecodeHierarchy:
                     "flow_end",
                     entry_rec.start_ticks,
                     {
+                        "shot": shot_idx,
                         "flow_id": f"{job.stream_id}:{job.window_id}:buf->{self.entry_tier}",
                         "lane": self.entry_tier,
                         "name": f"Buffer->{self.entry_tier}",
@@ -1175,7 +1205,7 @@ class DecodeHierarchy:
                     observers,
                     "counter:queue_depth",
                     entry_rec.start_ticks,
-                    {self.entry_tier: len(self.pools[self.entry_tier]._ready_q)},
+                    {"shot": shot_idx, self.entry_tier: len(self.pools[self.entry_tier]._ready_q)},
                 )
             _step_after(self.entry_tier, job, entry_rec, entry_rec.result, is_entry=True)
 

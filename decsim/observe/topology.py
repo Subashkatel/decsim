@@ -41,10 +41,10 @@ def to_dot(system: Any, report: ShotReport | None = None) -> str:
         )
         by_stage.setdefault(stage, []).append(name)
 
-    buf_lbl = (
-        f"SyndromeBuffer\\ncap={system.syndrome_buffer.capacity_units} "
-        f"({system.syndrome_buffer.on_full})"
-        + (f"\\npeak={report.buffer_peak_units}" if report is not None else "")
+    buf_cap = getattr(system.syndrome_buffer, "capacity_units", "custom")
+    buf_pol = getattr(system.syndrome_buffer, "on_full", "custom")
+    buf_lbl = f"SyndromeBuffer\\ncap={buf_cap} ({buf_pol})" + (
+        f"\\npeak={report.buffer_peak_units}" if report is not None else ""
     )
     lines = [
         "digraph decsim_system {",
@@ -130,11 +130,12 @@ def to_mermaid(system: Any, report: ShotReport | None = None) -> str:
         )
         by_stage.setdefault(stage, []).append(name)
 
+    buf_cap = getattr(system.syndrome_buffer, "capacity_units", "custom")
     lines = [
         "flowchart LR",
         f'  QPU["QPU ({system.qpu.name})"]',
         '  Controller["Controller (ADC / EventFormer)"]',
-        f'  Buffer["SyndromeBuffer (cap={system.syndrome_buffer.capacity_units}'
+        f'  Buffer["SyndromeBuffer (cap={buf_cap}'
         + (f", peak={report.buffer_peak_units}" if report is not None else "")
         + ')"]',
         '  PauliFrame["PauliFrame"]',

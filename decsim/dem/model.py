@@ -61,6 +61,45 @@ class WindowErrorModel:
     endpoint_b: np.ndarray  # int32 [fault_count], -1 = boundary
     is_graphlike: bool
     owned_seam_detectors: tuple[tuple[int, ...], ...] = ()
+    correlated_errors: tuple[tuple[float, tuple[int, ...]], ...] = ()
+
+    def to_correlated_dem(self) -> stim.DetectorErrorModel:
+        """Build a Stim DEM preserving `^`-separator hyperedge correlations.
+
+        Each graphlike column `col` carries logical target `L{col}` so
+        `pymatching.Matching.from_detector_error_model(..., enable_correlations=True)`
+        returns the exact selected physical column bit-vector on two-pass Fowler
+        correlated decoding (Fowler arXiv:1310.0863).
+        """
+        h_csc = self.check_matrix.tocsc()
+        words: list[str] = []
+        for col in range(self.fault_count):
+            rows = h_csc.indices[h_csc.indptr[col] : h_csc.indptr[col + 1]]
+            toks = [f"D{int(r)}" for r in rows]
+            toks.append(f"L{col}")
+            words.append(" ".join(toks))
+
+        lines: list[str] = []
+        if self.correlated_errors:
+            covered: set[int] = set()
+            for prob, cols in self.correlated_errors:
+                p_c = min(max(float(prob), 1e-12), 1.0 - 1e-12)
+                targets = " ^ ".join(words[c] for c in cols if 0 <= c < self.fault_count)
+                if targets:
+                    lines.append(f"error({p_c!r}) {targets}")
+                    covered.update(cols)
+            for col in range(self.fault_count):
+                if col not in covered and words[col]:
+                    p_c = min(max(float(self.priors[col]), 1e-12), 1.0 - 1e-12)
+                    lines.append(f"error({p_c!r}) {words[col]}")
+        else:
+            for col in range(self.fault_count):
+                p_c = min(max(float(self.priors[col]), 1e-12), 1.0 - 1e-12)
+                lines.append(f"error({p_c!r}) {words[col]}")
+
+        if self.detector_count > 0:
+            lines.append(f"detector D{self.detector_count - 1}")
+        return stim.DetectorErrorModel("\n".join(lines))
 
     def apply_commit_seam(
         self, selected_edges: np.ndarray | None, residual_detectors: np.ndarray
@@ -157,8 +196,8 @@ class FaultCatalog:
         )
         self.detector_rounds = _extract_detector_rounds(circuit)
         self.round_count = int(self.detector_rounds.max()) + 1 if self.detector_count else 0
-        self.faults = _parse_dem_faults(self.dem, self.detector_rounds)
-        self._window_cache: dict[tuple[int, int, int, int], WindowErrorModel] = {}
+        self.faults, self.hyperedges = _parse_dem_faults(self.dem, self.detector_rounds)
+        self._window_cache: dict[tuple[int, int, int, int, bool], WindowErrorModel] = {}
 
     def full_window(self) -> WindowErrorModel:
         """Return a WindowErrorModel covering the entire circuit."""
@@ -218,17 +257,15 @@ class FaultCatalog:
         # Merge distinct faults that collapse onto the same
         # (local_dets, obs, owned, seam_dets) key via independent combination.
         merged: dict[tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...]], list] = {}
-        for fault in self.faults:
+
+        def _fault_mkey(
+            fault: FaultMechanism,
+        ) -> tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...]] | None:
             if pin_past and fault.round_min < round_start:
-                continue
+                return None
             local_dets = tuple(sorted(det_map[d] for d in fault.detectors if d in det_map))
             if not local_dets:
-                continue
-            crosses_future = any(int(self.detector_rounds[d]) >= round_end for d in fault.detectors)
-            crosses_past = (not pin_past) and any(
-                int(self.detector_rounds[d]) < round_start for d in fault.detectors
-            )
-            crosses_buf = crosses_future or crosses_past
+                return None
             owned = commit_start <= fault.round_min < commit_end
             obs = fault.observables if owned else ()
             seam_dets = (
@@ -238,7 +275,17 @@ class FaultCatalog:
                 if owned
                 else ()
             )
-            mkey = (local_dets, obs, owned, seam_dets)
+            return (local_dets, obs, owned, seam_dets)
+
+        for fault in self.faults:
+            mkey = _fault_mkey(fault)
+            if mkey is None:
+                continue
+            crosses_future = any(int(self.detector_rounds[d]) >= round_end for d in fault.detectors)
+            crosses_past = (not pin_past) and any(
+                int(self.detector_rounds[d]) < round_start for d in fault.detectors
+            )
+            crosses_buf = crosses_future or crosses_past
             if mkey not in merged:
                 merged[mkey] = [fault.probability, crosses_buf]
             else:
@@ -246,6 +293,26 @@ class FaultCatalog:
                 p_new = fault.probability
                 merged[mkey][0] = p_old * (1.0 - p_new) + p_new * (1.0 - p_old)
                 merged[mkey][1] = merged[mkey][1] or crosses_buf
+
+        mkey_to_col = {mkey: col for col, mkey in enumerate(merged)}
+        corr_merged: dict[tuple[int, ...], float] = {}
+        for h_prob, comps in self.hyperedges:
+            cols_list: list[int] = []
+            for comp in comps:
+                mk = _fault_mkey(comp)
+                if mk is not None:
+                    c_idx = mkey_to_col.get(mk)
+                    if c_idx is not None:
+                        cols_list.append(c_idx)
+            if not cols_list:
+                continue
+            ckey = tuple(sorted(set(cols_list)))
+            if ckey not in corr_merged:
+                corr_merged[ckey] = h_prob
+            else:
+                p_old = corr_merged[ckey]
+                corr_merged[ckey] = p_old * (1.0 - h_prob) + h_prob * (1.0 - p_old)
+        corr_errors = tuple((p_val, ckey) for ckey, p_val in corr_merged.items())
 
         n_dets = len(global_dets)
         n_faults = len(merged)
@@ -315,6 +382,7 @@ class FaultCatalog:
             endpoint_b=ep_b,
             is_graphlike=graphlike,
             owned_seam_detectors=tuple(seam_table),
+            correlated_errors=corr_errors,
         )
         self._window_cache[key] = wm
         return wm
@@ -335,9 +403,10 @@ def _extract_detector_rounds(circuit: stim.Circuit) -> np.ndarray:
 
 def _parse_dem_faults(
     dem: stim.DetectorErrorModel, detector_rounds: np.ndarray
-) -> tuple[FaultMechanism, ...]:
-    """Flatten a Stim DEM into decomposed graphlike/hypergraph FaultMechanisms."""
+) -> tuple[tuple[FaultMechanism, ...], tuple[tuple[float, tuple[FaultMechanism, ...]], ...]]:
+    """Flatten a Stim DEM into decomposed graphlike faults & preserved `^` hyperedges."""
     faults: list[FaultMechanism] = []
+    hyperedges: list[tuple[float, tuple[FaultMechanism, ...]]] = []
     flat = dem.flattened()
     for inst in flat:
         if inst.type != "error":
@@ -345,27 +414,29 @@ def _parse_dem_faults(
         prob = float(inst.args_copy()[0])
         if prob <= 0.0:
             continue
-        # Split on separator targets (^) into decomposed graphlike components.
+        # Split on separator targets (^) while preserving component grouping!
         comp_dets: list[int] = []
         comp_obs: list[int] = []
+        inst_comps: list[FaultMechanism] = []
 
         def _flush(
             dets: list[int],
             obs: list[int],
             p: float = prob,
+            out_comps: list[FaultMechanism] = inst_comps,
         ) -> None:
             if not dets:
                 return
             rounds = [int(detector_rounds[d]) for d in dets]
-            faults.append(
-                FaultMechanism(
-                    probability=p,
-                    detectors=tuple(sorted(set(dets))),
-                    observables=tuple(sorted(set(obs))),
-                    round_min=min(rounds),
-                    round_max=max(rounds),
-                )
+            fm = FaultMechanism(
+                probability=p,
+                detectors=tuple(sorted(set(dets))),
+                observables=tuple(sorted(set(obs))),
+                round_min=min(rounds),
+                round_max=max(rounds),
             )
+            faults.append(fm)
+            out_comps.append(fm)
 
         for target in inst.targets_copy():
             if target.is_separator():
@@ -377,4 +448,6 @@ def _parse_dem_faults(
             elif target.is_logical_observable_id():
                 comp_obs.append(int(target.val))
         _flush(comp_dets, comp_obs)
-    return tuple(faults)
+        if inst_comps:
+            hyperedges.append((prob, tuple(inst_comps)))
+    return tuple(faults), tuple(hyperedges)

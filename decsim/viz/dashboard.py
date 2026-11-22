@@ -18,15 +18,39 @@ from decsim.observe.topology import to_dot, to_mermaid
 
 
 def _svg_topology(system: Any, report: ShotReport | None) -> str:
-    """Generate a crisp inline SVG block diagram of QPU -> Buffer -> Tiers -> PauliFrame."""
-    tiers = list(system.hierarchy.tiers.values())
+    """Generate a crisp layered inline SVG DAG of QPU -> Buffer -> Tiers -> PauliFrame.
+
+    Supports linear chains, branching fan-outs, and parallel-racing (`race_group`)
+    multi-tier hierarchies by computing exact topological column layers from
+    `system.hierarchy.edges` instead of chaining tiers linearly.
+    """
+    hierarchy = system.hierarchy
+    tiers = hierarchy.tiers
+    edges = hierarchy.edges
     tier_reports = report.tier_reports if report is not None else {}
-    nodes: list[tuple[str, str, str, str]] = [
-        ("QPU", system.qpu.name, "#e8f0fe", "#1a73e8"),
-        ("Buffer", f"cap={system.syndrome_buffer.capacity_units}", "#eef2f6", "#455a64"),
-    ]
-    for t in tiers:
-        tr = tier_reports.get(t.name)
+
+    # Compute longest-path topological column depth for each tier from entry_tier
+    depth: dict[str, int] = {hierarchy.entry_tier: 0}
+    changed = True
+    while changed:
+        changed = False
+        for e in edges:
+            if e.src in depth:
+                cand = depth[e.src] + 1
+                if cand > depth.get(e.dst, -1):
+                    depth[e.dst] = cand
+                    changed = True
+    for tname in tiers:
+        depth.setdefault(tname, 0)
+
+    max_tier_col = max(depth.values(), default=0)
+    # Column assignment: 0=QPU, 1=Buffer, 2..2+max_tier_col=Tiers, last=PauliFrame
+    cols: dict[int, list[tuple[str, str, str, str, str]]] = {}
+    buf_cap = getattr(system.syndrome_buffer, "capacity_units", "custom")
+    cols[0] = [("__QPU__", "QPU", system.qpu.name, "#e8f0fe", "#1a73e8")]
+    cols[1] = [("__BUF__", "Buffer", f"cap={buf_cap}", "#eef2f6", "#455a64")]
+    for tname, t in tiers.items():
+        tr = tier_reports.get(tname)
         sub = (
             f"u={tr.utilization * 100:.0f}% p99={tr.p99_service_us:.1f}us"
             if tr is not None
@@ -40,12 +64,24 @@ def _svg_topology(system: Any, report: ShotReport | None) -> str:
             if util >= 0.40
             else ("#e3f5e8", "#2e7d32")
         )
-        nodes.append((t.name, sub, fill, stroke))
-    nodes.append(("PauliFrame", "commit", "#ede7f6", "#5e35b1"))
+        cols.setdefault(2 + depth[tname], []).append((tname, tname, sub, fill, stroke))
+    pf_col = 3 + max_tier_col
+    cols[pf_col] = [("__PF__", "PauliFrame", "commit", "#ede7f6", "#5e35b1")]
 
-    box_w, box_h, gap = 135, 58, 34
-    width = 24 + len(nodes) * (box_w + gap)
-    height = 104
+    box_w, box_h, col_gap, row_gap = 135, 58, 44, 24
+    max_rows = max((len(v) for v in cols.values()), default=1)
+    width = 24 + (pf_col + 1) * box_w + pf_col * col_gap
+    height = max(104, 36 + max_rows * box_h + max(0, max_rows - 1) * row_gap)
+
+    # Center each column's boxes vertically and record (x, y) coordinates by node id
+    coords: dict[str, tuple[float, float]] = {}
+    for c_idx, items in cols.items():
+        x = 12.0 + c_idx * (box_w + col_gap)
+        col_h = len(items) * box_h + max(0, len(items) - 1) * row_gap
+        y0 = (height - col_h) / 2.0
+        for r_idx, (nid, _t, _s, _f, _st) in enumerate(items):
+            coords[nid] = (x, y0 + r_idx * (box_h + row_gap))
+
     parts = [
         f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
         'xmlns="http://www.w3.org/2000/svg" style="font-family:system-ui,sans-serif">',
@@ -53,28 +89,62 @@ def _svg_topology(system: Any, report: ShotReport | None) -> str:
         'markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
         '<path d="M 0 1 L 10 5 L 0 9 z" fill="#546e7a"/></marker></defs>',
     ]
-    for idx, (title, sub, fill, stroke) in enumerate(nodes):
-        x = 12 + idx * (box_w + gap)
-        y = 22
-        parts.append(
-            f'<rect x="{x}" y="{y}" width="{box_w}" height="{box_h}" rx="8" '
-            f'fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
-        )
-        parts.append(
-            f'<text x="{x + box_w / 2:.1f}" y="{y + 24}" text-anchor="middle" '
-            f'font-size="13" font-weight="600" fill="#1f2937">{html.escape(title)}</text>'
-        )
-        parts.append(
-            f'<text x="{x + box_w / 2:.1f}" y="{y + 43}" text-anchor="middle" '
-            f'font-size="10.5" fill="#4b5563">{html.escape(sub)}</text>'
-        )
-        if idx + 1 < len(nodes):
-            x1 = x + box_w
-            x2 = x + box_w + gap - 2
-            ym = y + box_h / 2
+
+    def _draw_edge(
+        src_id: str, dst_id: str, *, dashed: bool = False, label: str | None = None
+    ) -> None:
+        x1, y1 = coords[src_id]
+        x2, y2 = coords[dst_id]
+        sx, sy = x1 + box_w, y1 + box_h / 2.0
+        ex, ey = x2 - 2.0, y2 + box_h / 2.0
+        dash_attr = ' stroke-dasharray="4,3"' if dashed else ""
+        if abs(sy - ey) < 1.0:
             parts.append(
-                f'<line x1="{x1}" y1="{ym:.1f}" x2="{x2}" y2="{ym:.1f}" '
-                'stroke="#546e7a" stroke-width="1.8" marker-end="url(#arr)"/>'
+                f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
+                f'stroke="#546e7a" stroke-width="1.8"{dash_attr} marker-end="url(#arr)"/>'
+            )
+        else:
+            mx = (sx + ex) / 2.0
+            parts.append(
+                f'<path d="M {sx:.1f} {sy:.1f} C {mx:.1f} {sy:.1f}, {mx:.1f} {ey:.1f}, '
+                f'{ex:.1f} {ey:.1f}" fill="none" stroke="#546e7a" stroke-width="1.8"'
+                f'{dash_attr} marker-end="url(#arr)"/>'
+            )
+        if label:
+            lx = (sx + ex) / 2.0
+            ly = (sy + ey) / 2.0 - 5.0
+            parts.append(
+                f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="middle" '
+                f'font-size="9" fill="#475569">{html.escape(label)}</text>'
+            )
+
+    # Render real DAG edges first (behind node boxes)
+    _draw_edge("__QPU__", "__BUF__")
+    _draw_edge("__BUF__", hierarchy.entry_tier)
+    out_edges: dict[str, int] = {}
+    for e in edges:
+        out_edges[e.src] = out_edges.get(e.src, 0) + 1
+        lbl = e.race_group if e.race_group else None
+        _draw_edge(e.src, e.dst, label=lbl)
+    # Connect all leaf tiers (plus non-leaf tiers with dashed provisional commit) to PauliFrame
+    for tname in tiers:
+        _draw_edge(tname, "__PF__", dashed=(out_edges.get(tname, 0) > 0))
+
+    # Render node boxes on top
+    for items in cols.values():
+        for nid, title, sub, fill, stroke in items:
+            x, y = coords[nid]
+            parts.append(
+                f'<rect x="{x:.1f}" y="{y:.1f}" width="{box_w}" height="{box_h}" rx="8" '
+                f'fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+            )
+            parts.append(
+                f'<text x="{x + box_w / 2:.1f}" y="{y + 24:.1f}" text-anchor="middle" '
+                f'font-size="13" font-weight="600" fill="#1f2937">{html.escape(title)}</text>'
+            )
+            parts.append(
+                f'<text x="{x + box_w / 2:.1f}" y="{y + 43:.1f}" text-anchor="middle" '
+                f'font-size="10.5" fill="#4b5563">{html.escape(sub)}</text>'
             )
     parts.append("</svg>")
     return "\n".join(parts)

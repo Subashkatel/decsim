@@ -18,7 +18,7 @@ from decsim.links import (
 def main() -> None:
     driver = PeriodicDriver(count=200, period_us=1.0, size_bits=1024)
     links = [
-        ("THQ-Link (100G)", THQLink(seed=1)),
+        ("THQ-Link (800G)", THQLink(seed=1)),
         ("CryoSerDes (4K)", CryoSerDes(seed=1)),
         ("Lossy Raw Link (BER=5e-4)", Channel(bit_error_rate=5e-4, latency_ticks=500_000, seed=1)),
         ("Soft-RoCE (BER=5e-4, rtx=7)", BacklineRoCE(bit_error_rate=5e-4, seed=1)),

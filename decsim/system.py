@@ -229,6 +229,8 @@ class System:
         self.retention.reset_stats()
         self.qpu.reset_stats()
         self.controller.reset_stats()
+        if hasattr(self.window_manager, "reset_stats"):
+            self.window_manager.reset_stats()
 
         patch_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for idx, patch in enumerate(workload.patches):
@@ -375,6 +377,8 @@ class System:
         self._bind_link(self.feedback_link, eng)
         if hasattr(self.qpu.magic_factory, "reset_for_shot"):
             self.qpu.magic_factory.reset_for_shot()
+        if hasattr(self.window_manager, "reset_for_shot"):
+            self.window_manager.reset_for_shot()
 
         shot_frame = PauliFrame(
             num_observables=max(1, max(p.catalog.num_observables for p in workload.patches)),
@@ -413,7 +417,10 @@ class System:
                 assert isinstance(self.window_manager, AdaptiveWindow)
                 plans: list[WindowSpec] = [
                     self.window_manager.next_window(
-                        window_id=0, commit_start=0, total_rounds=patch.total_rounds
+                        window_id=0,
+                        commit_start=0,
+                        total_rounds=patch.total_rounds,
+                        patch_id=patch.patch_id,
                     )
                 ]
             else:
@@ -634,7 +641,9 @@ class System:
                 )
                 if is_adaptive and l1_rec.result.confidence is not None:
                     assert isinstance(self.window_manager, AdaptiveWindow)
-                    self.window_manager.observe_confidence(l1_rec.result.confidence.score)
+                    self.window_manager.observe_confidence(
+                        l1_rec.result.confidence.score, patch_id=pid
+                    )
 
             def _on_final(outcome: HierarchyOutcome) -> None:
                 if outcome.dropped:
@@ -670,6 +679,7 @@ class System:
                         window_id=spec.window_id + 1,
                         commit_start=spec.commit_end,
                         total_rounds=patch.total_rounds,
+                        patch_id=pid,
                     )
                     ctx["plans"].append(nxt)
                     ctx["plans_by_id"][nxt.window_id] = nxt
@@ -781,6 +791,7 @@ class System:
                 eng,
                 job,
                 arrival_ticks=t_window_arr,
+                shot_idx=shot_idx,
                 slice_builder=_slice_builder,
                 window_bounds=(
                     spec.start_round,
@@ -930,6 +941,24 @@ class System:
                         eng.schedule_at(t_bar, _on_barrier, label=f"tbar:{pid}:r{b_r}")
 
         eng.run()
+
+        if stalled_rounds:
+            raise RuntimeError(
+                f"SyndromeBuffer deadlock in on_full='stall' mode on shot {shot_idx}: "
+                f"{len(stalled_rounds)} round(s) remained permanently stalled after engine "
+                "completion (buffer capacity_units is smaller than required window/multi-patch "
+                "pinning footprint)."
+            )
+        stalled_tiers = {
+            tname: len(pool._stalled_q)
+            for tname, pool in self.hierarchy.pools.items()
+            if pool._stalled_q
+        }
+        if stalled_tiers:
+            raise RuntimeError(
+                f"Tier buffer deadlock in on_full='stall' mode on shot {shot_idx}: "
+                f"permanently stalled tier queues {stalled_tiers}."
+            )
 
         for patch in workload.patches:
             obs_true = patch_samples[patch.patch_id][1][shot_idx]

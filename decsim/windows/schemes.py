@@ -118,6 +118,11 @@ class ParallelWindow:
         self.mode: str = "parallel"
         self.seam_redecodes: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset per-run parallel-window mode & seam-redecode counters."""
+        self.mode = "parallel"
+        self.seam_redecodes = 0
+
     def should_switch_to_parallel(self, backlog_rounds: int) -> bool:
         """Dynamic sliding <-> parallel switching hysteresis based on backlog."""
         if backlog_rounds >= self.switch_backlog_rounds:
@@ -255,23 +260,47 @@ class AdaptiveWindow:
         self.commit_rounds = commit_rounds
         self.min_buffer = min_buffer
         self.max_buffer = max_buffer
+        self.initial_buffer = initial_buffer
         self.current_buffer = initial_buffer
         self.low_confidence_threshold = low_confidence_threshold
         self.high_confidence_threshold = high_confidence_threshold
         self.expansions: int = 0
         self.contractions: int = 0
+        self._patch_buffers: dict[object, int] = {}
 
-    def observe_confidence(self, score: float) -> int:
-        """Update `current_buffer` based on the latest window's confidence score."""
+    def reset_for_shot(self) -> None:
+        """Reset per-shot buffer depths across all patches while keeping run counters."""
+        self.current_buffer = self.initial_buffer
+        self._patch_buffers.clear()
+
+    def reset_stats(self) -> None:
+        """Reset per-run adaptive counters and per-patch buffer depths."""
+        self.current_buffer = self.initial_buffer
+        self.expansions = 0
+        self.contractions = 0
+        self._patch_buffers.clear()
+
+    def buffer_for_patch(self, patch_id: object | None = None) -> int:
+        """Return current adaptive buffer depth for `patch_id` (or global default)."""
+        if patch_id is None:
+            return self.current_buffer
+        return self._patch_buffers.get(patch_id, self.initial_buffer)
+
+    def observe_confidence(self, score: float, *, patch_id: object | None = None) -> int:
+        """Update buffer depth for `patch_id` (isolated per patch) from confidence score."""
+        cur = self.buffer_for_patch(patch_id)
         if score < self.low_confidence_threshold:
-            if self.current_buffer < self.max_buffer:
-                self.current_buffer += 1
+            if cur < self.max_buffer:
+                cur += 1
                 self.expansions += 1
         elif score > self.high_confidence_threshold:
-            if self.current_buffer > self.min_buffer:
-                self.current_buffer -= 1
+            if cur > self.min_buffer:
+                cur -= 1
                 self.contractions += 1
-        return self.current_buffer
+        if patch_id is not None:
+            self._patch_buffers[patch_id] = cur
+        self.current_buffer = cur
+        return cur
 
     def plan_windows(self, total_rounds: int) -> list[WindowSpec]:
         """Plan windows using the current adaptive `current_buffer` depth."""
@@ -286,9 +315,11 @@ class AdaptiveWindow:
         window_id: int,
         commit_start: int,
         total_rounds: int,
+        patch_id: object | None = None,
     ) -> WindowSpec:
-        """Emit the next online adaptive window starting at `commit_start`."""
-        end = min(total_rounds, commit_start + self.commit_rounds + self.current_buffer)
+        """Emit the next online adaptive window for `patch_id` starting at `commit_start`."""
+        buf = self.buffer_for_patch(patch_id)
+        end = min(total_rounds, commit_start + self.commit_rounds + buf)
         is_final = end >= total_rounds
         c_end = total_rounds if is_final else min(total_rounds, commit_start + self.commit_rounds)
         return WindowSpec(

@@ -83,7 +83,9 @@ class PerfettoTraceObserver:
             }
         )
 
-    def _emit_stage_spans(self, tick: int, lane: str, stages: dict[str, int]) -> None:
+    def _emit_stage_spans(
+        self, tick: int, lane: str, stages: dict[str, int], *, pid: int = 1
+    ) -> None:
         """Emit nested `DecoderChip` stage breakdown sub-spans (`ph='X'`)."""
         cur_t = tick
         tid = self._tid_for(f"{lane}_stages")
@@ -97,7 +99,7 @@ class PerfettoTraceObserver:
                     "ph": "X",
                     "ts": ticks_to_us(cur_t),
                     "dur": ticks_to_us(dur_t),
-                    "pid": 1,
+                    "pid": pid,
                     "tid": tid,
                 }
             )
@@ -173,7 +175,7 @@ class PerfettoTraceObserver:
             )
             stage_ticks = data.get("stage_ticks")
             if isinstance(stage_ticks, dict):
-                self._emit_stage_spans(tick, lane, stage_ticks)
+                self._emit_stage_spans(tick, lane, stage_ticks, pid=pid)
         else:
             self._events.append(
                 {

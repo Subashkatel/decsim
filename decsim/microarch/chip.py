@@ -54,13 +54,14 @@ class InputStage:
 
 
 class PinballPredecoder:
-    """Pinball 9-stage LP/HP DVFS local pre-decoder (`arXiv:2602.18691` / cryo DVFS).
+    """Pinball 9-stage LP/HP DVFS cryo-CMOS pre-decoder (`arXiv:2512.09807`, 22 nm FDSOI 4 K).
 
-    Runs at low-power clock (`lp_clock`, `lp_mw`) for sparse syndromes
-    (`defect_weight <= hp_defect_threshold`) and boosts to high-performance
-    clock (`hp_clock`, `hp_mw`) on heavy defect bursts. Resolves isolated
-    patterns locally via `LazyDecoder` and escalates complex patterns to the
-    chip's main ComputeCore.
+    Calibrated to `2512.09807` Sec. V–VI:
+    - LP mode: 12.5 MHz @ 0.48 V + body bias (~0.025 mW, 22.2x power reduction;
+      9 pipeline stages = 720 ns < 800 ns cycle budget).
+    - HP mode: 100 MHz @ 0.80 V (0.04–0.56 mW for d=3..21, < 0.05 mm^2 area).
+    Resolves sparse isolated patterns locally via `LazyDecoder` and escalates
+    complex patterns to the chip's main ComputeCore.
     """
 
     name = "pinball_dvfs"
@@ -72,13 +73,13 @@ class PinballPredecoder:
         hp_defect_threshold: int = 4,
         lp_clock: Clock | None = None,
         hp_clock: Clock | None = None,
-        lp_mw: float = 18.0,
-        hp_mw: float = 65.0,
+        lp_mw: float = 0.025,
+        hp_mw: float = 0.56,
     ) -> None:
         self.pipeline_stages = max(1, pipeline_stages)
         self.hp_defect_threshold = hp_defect_threshold
-        self.lp_clock = lp_clock or Clock(mhz=200.0, name="pinball_lp_200mhz")
-        self.hp_clock = hp_clock or Clock(mhz=500.0, name="pinball_hp_500mhz")
+        self.lp_clock = lp_clock or Clock(mhz=12.5, name="pinball_lp_12.5mhz")
+        self.hp_clock = hp_clock or Clock(mhz=100.0, name="pinball_hp_100mhz")
         self.lp_mw = lp_mw
         self.hp_mw = hp_mw
         self._lazy = LazyDecoder()
@@ -437,6 +438,16 @@ class TechLibrary:
             "fmax_mhz": 800.0,
             "area_per_pe_mm2": 0.0045,
         },
+        "asic_12nm": {
+            # Calibrated to Riverlane CC 12 nm FinFET Table II (2309.05558):
+            # 2000 MHz, 0.064 mm^2 & 7.85 mW (7.72 dyn + 0.13 leak) at d=23
+            "luts_per_pe": 0.0,
+            "ffs_per_pe": 30.0,
+            "mw_per_pe": 0.0145,
+            "static_mw": 0.13,
+            "fmax_mhz": 2000.0,
+            "area_per_pe_mm2": 0.00012,
+        },
         "asic_7nm": {
             "luts_per_pe": 0.0,
             "ffs_per_pe": 90.0,
@@ -446,12 +457,14 @@ class TechLibrary:
             "area_per_pe_mm2": 0.0009,
         },
         "cryo_cmos_4k": {
+            # Calibrated to Pinball 22 nm FDSOI 4 K (2512.09807):
+            # 100 MHz HP / 12.5 MHz LP, <0.05 mm^2 & 0.04-0.56 mW (d=3..21)
             "luts_per_pe": 0.0,
-            "ffs_per_pe": 85.0,
-            "mw_per_pe": 0.015,
-            "static_mw": 6.0,
-            "fmax_mhz": 400.0,
-            "area_per_pe_mm2": 0.0022,
+            "ffs_per_pe": 40.0,
+            "mw_per_pe": 0.0012,
+            "static_mw": 0.02,
+            "fmax_mhz": 100.0,
+            "area_per_pe_mm2": 0.00011,
         },
     }
 

@@ -111,8 +111,9 @@ def decode_union_find(
     *,
     weight_step: float = 0.5,
     overlay: EdgeWeightOverlay | None = None,
+    uniform_weights: bool = False,
 ) -> tuple[np.ndarray, ClusterGrowthEvidence]:
-    """Run C weighted Union-Find and return (selected_edges, ClusterGrowthEvidence)."""
+    """Run C weighted (or unweighted Helios) Union-Find & return ClusterGrowthEvidence."""
     n_det = int(model.detector_count)
     n_edge = int(model.fault_count)
     syn = np.ascontiguousarray(syndrome, dtype=np.uint8)
@@ -121,10 +122,17 @@ def decode_union_find(
 
     ep_a = np.ascontiguousarray(model.endpoint_a, dtype=np.int32)
     ep_b = np.ascontiguousarray(model.endpoint_b, dtype=np.int32)
-    lengths = np.ascontiguousarray(
-        model.length_half_ticks(weight_step=weight_step, overlay=overlay),
-        dtype=np.int64,
-    )
+    if uniform_weights:
+        lengths = np.full(n_edge, 2, dtype=np.int64)
+        if overlay is not None and overlay.zero_weight_edges:
+            for idx in overlay.zero_weight_edges:
+                if 0 <= idx < n_edge:
+                    lengths[idx] = 0
+    else:
+        lengths = np.ascontiguousarray(
+            model.length_half_ticks(weight_step=weight_step, overlay=overlay),
+            dtype=np.int64,
+        )
     logical_parity = np.ascontiguousarray(model.owned_observable_row(0), dtype=np.uint8)
 
     if n_edge == 0:

@@ -29,14 +29,15 @@ def _owned_flips(model: WindowErrorModel, selected: np.ndarray) -> tuple[int, ..
 
 
 class UnionFindDecoder:
-    """Weighted C Union-Find decoder (Delfosse & Nickerson 1709.06218; Helios)."""
+    """Weighted (or unweighted Helios) C Union-Find decoder (1709.06218; 2301.08419)."""
 
     name = "union_find"
 
-    def __init__(self, *, weight_step: float = 0.5) -> None:
+    def __init__(self, *, weight_step: float = 0.5, uniform_weights: bool = False) -> None:
         if weight_step <= 0:
             raise ValueError(f"weight_step must be > 0, got {weight_step}")
         self.weight_step = float(weight_step)
+        self.uniform_weights = bool(uniform_weights)
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using compiled union_find.c and attach ClusterGrowthEvidence."""
@@ -55,6 +56,7 @@ class UnionFindDecoder:
             job.syndrome,
             weight_step=self.weight_step,
             overlay=overlay,
+            uniform_weights=self.uniform_weights and job.prior_weights is None,
         )
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
@@ -105,6 +107,9 @@ class PyMatchingDecoder:
                 )
         return plain, forced, owned_row
 
+    def _weights_for(self, model: WindowErrorModel) -> np.ndarray:
+        return model.weights
+
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode one window (plain or pinned to `job.forced_logical_class`)."""
         model: WindowErrorModel | None = job.window_model
@@ -123,7 +128,7 @@ class PyMatchingDecoder:
             key = id(model)
             entry = self._cache.get(key)
             if entry is None:
-                entry = self._compile(model, model.weights)
+                entry = self._compile(model, self._weights_for(model))
                 self._cache[key] = entry
             plain, forced, _ = entry
 
@@ -167,6 +172,76 @@ class PyMatchingDecoder:
                 physical_edges=np.zeros(model.fault_count, dtype=np.uint8),
                 converged=False,
             )
+
+
+class UnweightedPyMatchingDecoder(PyMatchingDecoder):
+    """Weight-oblivious MWPM baseline: uniform unit weight (1.0) on every edge."""
+
+    name = "unweighted_pymatching"
+
+    def _weights_for(self, model: WindowErrorModel) -> np.ndarray:
+        return np.ones(model.fault_count, dtype=np.float64)
+
+
+class CorrelatedPyMatchingDecoder:
+    """Two-pass Fowler correlated MWPM via PyMatching `enable_correlations=True`.
+
+    Preserves Stim DEM `^`-separator hyperedge correlation pairs in
+    `WindowErrorModel.to_correlated_dem()` (Fowler arXiv:1310.0863): pass 1
+    matches on marginal graphlike weights, reweights correlated partner edges
+    given pass-1 matches, and pass 2 re-matches to suppress Y-error/hook-error
+    logical failures on circuit-level `SD6`/`SI1000` noise.
+    """
+
+    name = "correlated_pymatching"
+
+    def __init__(self) -> None:
+        self._cache: dict[int, Any] = {}
+        self._forced_fallback = PyMatchingDecoder()
+
+    def _compile(self, model: WindowErrorModel) -> Any:
+        pm = importlib.import_module("pymatching")
+        dem = model.to_correlated_dem()
+        return pm.Matching.from_detector_error_model(dem, enable_correlations=True)
+
+    def decode(self, job: DecodeJob) -> DecodeResult:
+        """Run two-pass correlated MWPM on `job.window_model`."""
+        model: WindowErrorModel | None = job.window_model
+        if model is None:
+            raise ValueError("CorrelatedPyMatchingDecoder requires job.window_model")
+        if job.forced_logical_class is not None:
+            return self._forced_fallback.decode(job)
+
+        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        key = id(model)
+        matcher = self._cache.get(key)
+        if matcher is None:
+            matcher = self._compile(model)
+            self._cache[key] = matcher
+
+        try:
+            pred = matcher.decode(syn, enable_correlations=True)
+        except ValueError:
+            return DecodeResult(
+                logical_flips=tuple(0 for _ in range(model.observable_count)),
+                physical_edges=np.zeros(model.fault_count, dtype=np.uint8),
+                converged=False,
+            )
+        selected = np.zeros(model.fault_count, dtype=np.uint8)
+        n_copy = min(len(pred), model.fault_count)
+        selected[:n_copy] = np.asarray(pred[:n_copy], dtype=np.uint8)
+        eff_w = (
+            np.asarray(job.prior_weights, dtype=np.float64)
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay)
+        )
+        weight = float(np.dot(selected, eff_w)) if eff_w.size == selected.size else 0.0
+        return DecodeResult(
+            logical_flips=_owned_flips(model, selected),
+            physical_edges=selected,
+            converged=True,
+            forced_class_weight=weight,
+        )
 
 
 def _effective_channel_probs(model: WindowErrorModel, job: DecodeJob) -> np.ndarray | None:
@@ -547,4 +622,179 @@ class NeuralProxyDecoder:
             converged=True,
             confidence=SoftConfidence(score=10.0, method="neural_margin"),
             service_ticks=self.latency_ticks,
+        )
+
+
+def _member_error_weight(res: DecodeResult, model: WindowErrorModel | None) -> float:
+    """Log-odds weight of a member's selected physical error set (smaller = more likely)."""
+    if not res.converged:
+        return math.inf
+    if res.physical_edges is not None and model is not None:
+        if res.physical_edges.size == model.weights.size:
+            return float(np.dot(res.physical_edges.astype(np.float64), model.weights))
+    if res.forced_class_weight is not None and math.isfinite(res.forced_class_weight):
+        return float(res.forced_class_weight)
+    return 0.0
+
+
+class Vote:
+    """Harmony / Coset Ensemble majority-vote pooling (ties -> earliest listed member)."""
+
+    name = "vote"
+
+    def select(
+        self, results: Sequence[DecodeResult], model: WindowErrorModel | None
+    ) -> tuple[DecodeResult, int]:
+        """Return the earliest member matching the majority logical prediction."""
+        del model
+        counts: dict[tuple[int, ...], int] = {}
+        first_idx: dict[tuple[int, ...], int] = {}
+        for idx, res in enumerate(results):
+            pred = res.logical_flips
+            counts[pred] = counts.get(pred, 0) + 1
+            if pred not in first_idx:
+                first_idx[pred] = idx
+        best_pred = max(counts, key=lambda p: (counts[p], -first_idx[p]))
+        chosen = results[first_idx[best_pred]]
+        max_ticks = max((r.service_ticks for r in results), default=0)
+        return chosen, max_ticks
+
+
+class MostLikely:
+    """Harmony most-likely pooling: pick member with smallest log-odds error weight."""
+
+    name = "most_likely"
+
+    def select(
+        self, results: Sequence[DecodeResult], model: WindowErrorModel | None
+    ) -> tuple[DecodeResult, int]:
+        """Return the converged member with minimum log-odds error weight."""
+        weights = [_member_error_weight(r, model) for r in results]
+        best_i = min(range(len(results)), key=lambda i: (weights[i], i))
+        max_ticks = max((r.service_ticks for r in results), default=0)
+        return results[best_i], max_ticks
+
+
+class SumLikelihood:
+    """Harmony sum-likelihood pooling over logical outcome equivalence classes."""
+
+    name = "sum_likelihood"
+
+    def select(
+        self, results: Sequence[DecodeResult], model: WindowErrorModel | None
+    ) -> tuple[DecodeResult, int]:
+        """Return the most likely member within the highest summed-likelihood class."""
+        weights = [_member_error_weight(r, model) for r in results]
+        finite_w = [w for w in weights if math.isfinite(w)]
+        shift = min(finite_w) if finite_w else 0.0
+        scores: dict[tuple[int, ...], float] = {}
+        by_pred: dict[tuple[int, ...], list[int]] = {}
+        for idx, (res, w) in enumerate(zip(results, weights, strict=True)):
+            like = math.exp(-(w - shift)) if math.isfinite(w) else 0.0
+            scores[res.logical_flips] = scores.get(res.logical_flips, 0.0) + like
+            by_pred.setdefault(res.logical_flips, []).append(idx)
+        best_pred = max(scores, key=lambda p: scores[p])
+        best_i = min(by_pred[best_pred], key=lambda i: (weights[i], i))
+        max_ticks = max((r.service_ticks for r in results), default=0)
+        return results[best_i], max_ticks
+
+
+class FirstConverged:
+    """VibeLSD stop rule: wait for the first `count` converged members, then pick most likely."""
+
+    name = "first_converged"
+
+    def __init__(self, count: int = 1) -> None:
+        if count < 1:
+            raise ValueError(f"FirstConverged count must be >= 1, got {count!r}")
+        self.count = count
+
+    def select(
+        self, results: Sequence[DecodeResult], model: WindowErrorModel | None
+    ) -> tuple[DecodeResult, int]:
+        """Return the most likely among the earliest `count` converged members."""
+        weights = [_member_error_weight(r, model) for r in results]
+        order = sorted(range(len(results)), key=lambda i: (results[i].service_ticks, i))
+        conv = [i for i in order if results[i].converged]
+        if len(conv) >= self.count:
+            first = conv[: self.count]
+            best_i = min(first, key=lambda i: (weights[i], i))
+            ticks = results[first[-1]].service_ticks
+            return results[best_i], ticks
+        pool = conv if conv else list(range(len(results)))
+        best_i = min(pool, key=lambda i: (weights[i], i))
+        max_ticks = max((r.service_ticks for r in results), default=0)
+        return results[best_i], max_ticks
+
+
+class EnsembleDecoder:
+    """Parallel decoder ensemble (Harmony 2401.12434; VibeLSD 2508.15743).
+
+    Runs all `decoders` on each window, combines their outputs with `Vote`,
+    `MostLikely`, `SumLikelihood`, or `FirstConverged`, attaches ensemble
+    consensus agreement as `SoftConfidence(method="ensemble_agreement")`, and
+    optionally invokes `dissent_decoder` whenever members disagree.
+    """
+
+    name = "ensemble"
+
+    def __init__(
+        self,
+        decoders: Sequence[Any],
+        *,
+        pooling: Any = "most_likely",
+        dissent_decoder: Any | None = None,
+    ) -> None:
+        if len(decoders) < 2:
+            raise ValueError(f"EnsembleDecoder requires at least 2 decoders, got {len(decoders)}")
+        self.decoders = tuple(decoders)
+        if isinstance(pooling, str):
+            pool_map: dict[str, Any] = {
+                "vote": Vote(),
+                "most_likely": MostLikely(),
+                "sum_likelihood": SumLikelihood(),
+                "first_converged": FirstConverged(count=1),
+            }
+            if pooling not in pool_map:
+                raise ValueError(f"unknown pooling {pooling!r}; expected one of {sorted(pool_map)}")
+            self.pooling = pool_map[pooling]
+        else:
+            self.pooling = pooling
+        self.dissent_decoder = dissent_decoder
+
+    def decode(self, job: DecodeJob) -> DecodeResult:
+        """Run all ensemble members and pool into one consensus-annotated DecodeResult."""
+        results = [dec.decode(job) for dec in self.decoders]
+        chosen, pooled_ticks = self.pooling.select(results, job.window_model)
+
+        # Consensus agreement fraction in [0, 1] for hierarchical escalation
+        counts: dict[tuple[int, ...], int] = {}
+        for r in results:
+            counts[r.logical_flips] = counts.get(r.logical_flips, 0) + 1
+        majority_count = max(counts.values())
+        agreement = majority_count / len(results)
+        conf = SoftConfidence(score=agreement, method="ensemble_agreement")
+
+        if self.dissent_decoder is not None and agreement < 1.0:
+            dissent_res = self.dissent_decoder.decode(job)
+            total_ticks = max((r.service_ticks for r in results), default=0) + (
+                dissent_res.service_ticks
+            )
+            return DecodeResult(
+                logical_flips=dissent_res.logical_flips,
+                physical_edges=dissent_res.physical_edges,
+                converged=dissent_res.converged,
+                confidence=conf,
+                service_ticks=total_ticks,
+                forced_class_weight=dissent_res.forced_class_weight,
+            )
+
+        return DecodeResult(
+            logical_flips=chosen.logical_flips,
+            physical_edges=chosen.physical_edges,
+            converged=chosen.converged,
+            confidence=conf,
+            service_ticks=pooled_ticks,
+            cluster_evidence=chosen.cluster_evidence,
+            forced_class_weight=chosen.forced_class_weight,
         )

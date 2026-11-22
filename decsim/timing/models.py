@@ -13,7 +13,6 @@ import time
 from collections.abc import Callable
 
 from decsim.engine import (
-    FRIDGE_CLOCK_250MHZ,
     ROOM_CLOCK_1GHZ,
     Clock,
     ns_to_ticks,
@@ -66,7 +65,7 @@ class FixedLatency:
 
 
 class HeliosFpgaCycleModel:
-    """RTL-traced Helios FPGA Union-Find cycle model (Liyanage et al. 2301.08419v2).
+    """RTL-traced Helios FPGA Union-Find cycle model (Liyanage et al. 2301.08419; 2406.08491).
 
     Formula verified against Helios_scalable_QEC RTL (control_node_single_FPGA.v,
     processing_unit_single_FPGA_v2.v, neighbor_link_internal_v2.v):
@@ -75,6 +74,9 @@ class HeliosFpgaCycleModel:
                  + sum_s max(step_changes(s), ceil(cycles_per_edge * edges_s * ticks_s))
                  + delay_cycles + 2 + 2 * forest_depth
 
+    Default clock is Helios's uniform 100 MHz Xilinx VCU129 evaluation clock
+    (2301.08419 Sec. V / 2406.08491 Sec. V-E), reproducing unweighted phenom
+    p=1e-3 latency of ~24.5 ns/rnd (d=5) down to ~11.5-15 ns/rnd (d=13..21).
     Note: Distinct from Quantinuum's Helios trapped-ion QPU (2511.05465).
     """
 
@@ -83,7 +85,7 @@ class HeliosFpgaCycleModel:
     def __init__(
         self,
         *,
-        clock: Clock = FRIDGE_CLOCK_250MHZ,
+        clock: Clock | None = None,
         delay_cycles: int = 3,
         cycles_per_edge: float = 0.0,
         setup_cycles: int = 0,
@@ -91,7 +93,7 @@ class HeliosFpgaCycleModel:
         setup_cycles_per_edge: int = 0,
         fetch_cycles_per_round: int = 0,
     ) -> None:
-        self.clock = clock
+        self.clock = clock if clock is not None else Clock(mhz=100.0, name="helios_fpga_100mhz")
         self.delay_cycles = delay_cycles
         self.cycles_per_edge = cycles_per_edge
         self.setup_cycles = setup_cycles
@@ -159,17 +161,27 @@ class HeliosFpgaCycleModel:
 class CollisionClusteringModel:
     """Riverlane Collision Clustering FPGA/ASIC timing model (Barber et al. 2309.05558).
 
-    FPGA measured anchor: 810 ns/round @ d=21 (401 MHz VU3P).
-    ASIC post-layout estimate: 240 ns/round @ d=23 (2 GHz 12 nm, ~7.85 mW).
+    Calibrated directly to the 100M-shot Riverlane Zenodo FPGA dataset
+    (`10.5281/zenodo.11621878`, `fpga_accuracy_data.csv`, `d=3..23`, `p=1e-3..5e-3`):
+        cycles(w_eff) = base_cycles + linear_coeff * w_eff + quad_coeff * w_eff^2
+    modeling the three hardware stages (`gg_init` + `gg_grow` linear in defect
+    weight `w_eff`, and pairwise Cluster-Stack `gg_merge` quadratic in `w_eff`).
+
+    - `bases=2` (default): assumes two parallel X/Z CC engines on a dual-basis
+      Stim circuit (`w_eff = defect_weight / 2`).
+    - `bases=1`: single-basis circuits (e.g., Riverlane Zenodo `.stim` files).
+    - FPGA measured anchor: ~810-840 ns/rnd @ d=21, p=1e-3 (401 MHz XCVU3P).
+    - ASIC post-layout anchor: ~240 ns/rnd @ d=23, p=1e-3 (2 GHz 12 nm, 7.85 mW).
     """
 
     def __init__(
         self,
         *,
         target: str = "asic",
-        base_cycles: int = 8,
-        cycles_per_defect_power: float = 1.2,
-        defect_coeff: float = 1.8,
+        bases: int = 2,
+        base_cycles: float = 10.5,
+        linear_coeff: float = 48.13,
+        quad_coeff: float = 1.184,
     ) -> None:
         if target == "asic":
             self.clock = Clock(mhz=2000.0, name="cc_asic_2ghz")
@@ -179,16 +191,24 @@ class CollisionClusteringModel:
             self.evidence = EvidenceTag.MEASURED_FPGA
         else:
             raise ValueError(f"target must be 'asic' or 'fpga', got {target!r}")
-        self.base_cycles = base_cycles
-        self.cycles_per_defect_power = cycles_per_defect_power
-        self.defect_coeff = defect_coeff
+        if bases <= 0:
+            raise ValueError(f"bases must be >= 1, got {bases!r}")
+        self.bases = bases
+        self.base_cycles = float(base_cycles)
+        self.linear_coeff = float(linear_coeff)
+        self.quad_coeff = float(quad_coeff)
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
-        """Estimate N^1.2 collision-clustering cycles from syndrome defect weight."""
+        """Estimate Zenodo-calibrated CC cycles from per-basis defect weight."""
         del result
-        w = job.defect_weight
-        compute = self.base_cycles + int(
-            math.ceil(self.defect_coeff * (w**self.cycles_per_defect_power))
+        w_eff = job.defect_weight / self.bases
+        compute = max(
+            1,
+            int(
+                math.ceil(
+                    self.base_cycles + self.linear_coeff * w_eff + self.quad_coeff * (w_eff**2)
+                )
+            ),
         )
         return StageCycles(
             compute=compute,

@@ -116,12 +116,13 @@ class Mesh2DFabric:
 
 
 class DeconetTreeGridFabric:
-    """DECONET (`arXiv:2601.18697`) hierarchical O(log L) tree-grid fabric.
+    """DECONET (`arXiv:2504.11805`) hierarchical O(log L) tree-grid fabric.
 
     Partitions the logical patch array into `leaf_tile x leaf_tile` local grids
-    connected by a binary/radix fat-tree backbone. Intra-tile messages traverse
-    the local grid; inter-tile messages ascend/descend O(log_radix(tiles)) tree
-    levels instead of O(sqrt(L)) mesh hops.
+    connected by a binary/radix fat-tree backbone (95 ns Eos core @ 16 Gbps/lane
+    vs 320 ns Aurora). Intra-tile messages traverse the local grid; inter-tile
+    messages ascend/descend O(log_radix(tiles)) tree levels instead of O(sqrt(L))
+    mesh hops.
     """
 
     def __init__(

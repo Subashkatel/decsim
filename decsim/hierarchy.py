@@ -838,6 +838,20 @@ class DecodeHierarchy:
         return downstream
 
     @staticmethod
+    def _stage_ticks_dict(res: DecodeResult) -> dict[str, int] | None:
+        sc = res.stage_cycles
+        if sc is None or sc.clock is None:
+            return None
+        return {
+            "fetch": sc.clock.cycles_to_ticks(sc.fetch),
+            "compute": sc.clock.cycles_to_ticks(sc.compute),
+            "confidence": sc.clock.cycles_to_ticks(sc.confidence),
+            "bank_conflict": sc.clock.cycles_to_ticks(sc.bank_conflict_cycles),
+            "raw_hazard": sc.clock.cycles_to_ticks(sc.raw_hazard_cycles),
+            "writeback": sc.clock.cycles_to_ticks(sc.writeback),
+        }
+
+    @staticmethod
     def _notify_observers(
         observers: Sequence[Observer], kind: str, tick: int, data: dict[str, Any]
     ) -> None:
@@ -983,18 +997,33 @@ class DecodeHierarchy:
                         _dj: DecodeJob = _ds_job,
                     ) -> None:
                         records.append(ds_rec)
-                        self._notify_observers(
-                            observers,
-                            f"decode:{_e.dst}",
-                            ds_rec.start_ticks,
-                            {
+                        if observers:
+                            payload: dict[str, Any] = {
                                 "tier": _e.dst,
                                 "patch": _dj.stream_id,
                                 "window_id": _dj.window_id,
                                 "dur_ticks": ds_rec.service_ticks,
                                 "contract": _e.contract.value,
-                            },
-                        )
+                            }
+                            st_map = self._stage_ticks_dict(ds_rec.result)
+                            if st_map is not None:
+                                payload["stage_ticks"] = st_map
+                            self._notify_observers(
+                                observers, f"decode:{_e.dst}", ds_rec.start_ticks, payload
+                            )
+                            fid = f"{_dj.stream_id}:{_dj.window_id}:{_e.src}->{_e.dst}"
+                            self._notify_observers(
+                                observers,
+                                "flow_end",
+                                ds_rec.start_ticks,
+                                {"flow_id": fid, "lane": _e.dst, "name": f"{_e.src}->{_e.dst}"},
+                            )
+                            self._notify_observers(
+                                observers,
+                                "counter:queue_depth",
+                                ds_rec.start_ticks,
+                                {_e.dst: len(self.pools[_e.dst]._ready_q)},
+                            )
                         race_state["remaining"] -= 1
                         if race_state["resolved"]:
                             return
@@ -1017,6 +1046,14 @@ class DecodeHierarchy:
                         on_complete=_on_ds_done,
                     )
 
+                if observers:
+                    sfid = f"{ds_job.stream_id}:{ds_job.window_id}:{edge.src}->{edge.dst}"
+                    self._notify_observers(
+                        observers,
+                        "flow_start",
+                        send_start,
+                        {"flow_id": sfid, "lane": edge.src, "name": f"{edge.src}->{edge.dst}"},
+                    )
                 if edge.link is None:
                     _after_link(
                         TransferItem(
@@ -1043,18 +1080,36 @@ class DecodeHierarchy:
             acc["provisional"] = entry_rec.result
             acc["queue"] += entry_rec.queue_wait_ticks
             acc["decode"] += entry_rec.service_ticks
-            self._notify_observers(
-                observers,
-                f"decode:{self.entry_tier}",
-                entry_rec.start_ticks,
-                {
+            if observers:
+                payload_e: dict[str, Any] = {
                     "tier": self.entry_tier,
                     "patch": job.stream_id,
                     "window_id": job.window_id,
                     "dur_ticks": entry_rec.service_ticks,
                     "escalated": False,
-                },
-            )
+                }
+                st_map_e = self._stage_ticks_dict(entry_rec.result)
+                if st_map_e is not None:
+                    payload_e["stage_ticks"] = st_map_e
+                self._notify_observers(
+                    observers, f"decode:{self.entry_tier}", entry_rec.start_ticks, payload_e
+                )
+                self._notify_observers(
+                    observers,
+                    "flow_end",
+                    entry_rec.start_ticks,
+                    {
+                        "flow_id": f"{job.stream_id}:{job.window_id}:buf->{self.entry_tier}",
+                        "lane": self.entry_tier,
+                        "name": f"Buffer->{self.entry_tier}",
+                    },
+                )
+                self._notify_observers(
+                    observers,
+                    "counter:queue_depth",
+                    entry_rec.start_ticks,
+                    {self.entry_tier: len(self.pools[self.entry_tier]._ready_q)},
+                )
             _step_after(self.entry_tier, job, entry_rec, entry_rec.result, is_entry=True)
 
         self.pools[self.entry_tier].submit_async(

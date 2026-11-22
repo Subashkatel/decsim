@@ -1,4 +1,4 @@
-"""C1-C5 reporting, baseline comparisons, Pareto frontiers, and Perfetto tracing."""
+"""C1-C5 reporting, baseline comparisons, Pareto frontiers, Perfetto & topology exporters."""
 
 from decsim.observe.metrics import (
     ComparisonReport,
@@ -13,6 +13,7 @@ from decsim.observe.metrics import (
     wilson_ci,
 )
 from decsim.observe.perfetto import PerfettoTraceObserver
+from decsim.observe.topology import to_dot, to_mermaid
 
 __all__ = [
     "ComparisonReport",
@@ -25,5 +26,7 @@ __all__ = [
     "compute_latency_summary",
     "format_summary_table",
     "pareto_frontier",
+    "to_dot",
+    "to_mermaid",
     "wilson_ci",
 ]

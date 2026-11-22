@@ -44,6 +44,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "format_summary_table": ("decsim.observe.metrics", "format_summary_table"),
     "pareto_frontier": ("decsim.observe.metrics", "pareto_frontier"),
     "PerfettoTraceObserver": ("decsim.observe.perfetto", "PerfettoTraceObserver"),
+    "to_dot": ("decsim.observe.topology", "to_dot"),
+    "to_mermaid": ("decsim.observe.topology", "to_mermaid"),
     # Subpackages (loaded on demand)
     "analytics": ("decsim.analytics", ""),
     "benches": ("decsim.benches", ""),
@@ -60,6 +62,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "qpu": ("decsim.qpu", ""),
     "schedulers": ("decsim.schedulers", ""),
     "timing": ("decsim.timing", ""),
+    "viz": ("decsim.viz", ""),
     "windows": ("decsim.windows", ""),
     "workloads": ("decsim.workloads", ""),
 }

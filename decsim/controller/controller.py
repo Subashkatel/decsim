@@ -181,3 +181,11 @@ class Controller:
     def reset(self) -> None:
         """Reset stateful controller sub-blocks between shots."""
         self.event_former.reset()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative controller counters at the start of a new run."""
+        self.reset()
+        self.digitizer.packets_digitized = 0
+        self.event_former.events_formed = 0
+        self.event_former.history_evictions = 0
+        self.pulse_gen.pulses_emitted = 0

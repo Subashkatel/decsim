@@ -15,6 +15,7 @@ run = ["stim>=1.13", "pymatching>=2.2", "scipy>=1.11"]
 ldpc = ["ldpc>=2.0", "beliefmatching>=0.0.2"]
 bb-decoders = ["relay-bp", "tesseract-decoder"]
 test = ["pytest>=8.0", "sinter>=1.13", "qldpc", "ciw"]
+viz = ["matplotlib>=3.7", "plotly>=5.18"]
 dev = ["ruff>=0.6"]
 
 [tool.setuptools.packages.find]

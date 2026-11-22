@@ -188,6 +188,8 @@ class System:
         # Reset cumulative per-run stats so reusing a `System` starts cleanly
         self.hierarchy.reset_run_stats()
         self.retention.reset_stats()
+        self.qpu.reset_stats()
+        self.controller.reset_stats()
 
         patch_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for idx, patch in enumerate(workload.patches):
@@ -661,6 +663,16 @@ class System:
                 else:
                     self.feedback_link.send(fb_item, t_fb_start, _on_fb_delivered)
 
+            if self.observers:
+                self._emit(
+                    "flow_start",
+                    t_window_arr,
+                    {
+                        "flow_id": f"{pid}:{spec.window_id}:buf->{self.hierarchy.entry_tier}",
+                        "lane": "Buffer",
+                        "name": f"Buffer->{self.hierarchy.entry_tier}",
+                    },
+                )
             self.hierarchy.submit_window_async(
                 eng,
                 job,
@@ -762,6 +774,12 @@ class System:
                         c["landed_rounds"].add(_r)
                         if self.syndrome_buffer.occupancy_units > shot_state["peak_buf"]:
                             shot_state["peak_buf"] = self.syndrome_buffer.occupancy_units
+                        if self.observers:
+                            self._emit(
+                                "counter:buffer_occupancy",
+                                t_buf,
+                                {"units": self.syndrome_buffer.occupancy_units},
+                            )
                         _try_launch_ready_windows(_pid)
 
                     if self.uplink is None:

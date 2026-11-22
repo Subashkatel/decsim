@@ -142,6 +142,13 @@ class QPU:
         self.burst_rounds_injected: int = 0
         self.erasure_events: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset cumulative QPU telemetry counters at the start of a new run."""
+        self.total_stall_ticks = 0
+        self.stall_induced_flips = 0
+        self.burst_rounds_injected = 0
+        self.erasure_events = 0
+
     def get_zone(self, zone_name: str | None = None) -> Zone:
         """Return named zone or the first/default zone."""
         if zone_name is not None and zone_name in self.zones:

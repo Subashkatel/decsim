@@ -1,4 +1,12 @@
-"""Optional Perfetto / Chrome Trace Event Format exporter (`Observer` plugin)."""
+"""Enhanced Perfetto / Chrome Trace Event Format exporter (`Observer` plugin).
+
+Zero external dependencies. Open the exported `.json` directly in
+https://ui.perfetto.dev to inspect:
+- Per-tier decode duration spans (`ph="X"`) and `DecoderChip` microarch sub-spans
+  (`fetch`, `compute`, `bank_conflict`, `raw_hazard`, `writeback`)
+- Live counter tracks (`ph="C"`) for syndrome buffer occupancy & tier queue depth
+- Causal flow arrows (`ph="s"` / `"f"`) tracing `QPU -> Buffer -> L1 -> L2 -> L3 -> PauliFrame`
+"""
 
 from __future__ import annotations
 
@@ -10,14 +18,9 @@ from decsim.engine import ticks_to_us
 
 
 class PerfettoTraceObserver:
-    """Records simulation events into Chrome/Perfetto JSON trace format.
+    """Records rich Chrome/Perfetto JSON traces with spans, counters, and causal flows."""
 
-    Open the exported `.json` file directly in https://ui.perfetto.dev to
-    inspect per-patch syndrome rounds, L1/L2/L3 decodes, escalations, and
-    Pauli-frame barriers on a microsecond timeline.
-    """
-
-    def __init__(self, *, max_events: int = 50_000) -> None:
+    def __init__(self, *, max_events: int = 100_000) -> None:
         self.max_events = max_events
         self._events: list[dict[str, Any]] = []
         self._tid_map: dict[str, int] = {}
@@ -27,14 +30,113 @@ class PerfettoTraceObserver:
             self._tid_map[lane] = len(self._tid_map) + 1
         return self._tid_map[lane]
 
-    def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
-        """Record one timestamped simulation event (duration `dur_ticks` -> X span)."""
-        if len(self._events) >= self.max_events:
+    def _can_append(self) -> bool:
+        return len(self._events) < self.max_events
+
+    def record_counter(self, name: str, tick: int, values: dict[str, int | float]) -> None:
+        """Emit a Perfetto counter track sample (`ph='C'`)."""
+        if not self._can_append():
             return
+        self._events.append(
+            {
+                "name": name,
+                "cat": "counter",
+                "ph": "C",
+                "ts": ticks_to_us(tick),
+                "pid": 1,
+                "args": dict(values),
+            }
+        )
+
+    def record_flow_start(
+        self, flow_id: int | str, tick: int, lane: str, name: str = "flow"
+    ) -> None:
+        """Emit a causal flow arrow start (`ph='s'`)."""
+        if not self._can_append():
+            return
+        self._events.append(
+            {
+                "name": name,
+                "cat": "flow",
+                "ph": "s",
+                "id": str(flow_id),
+                "ts": ticks_to_us(tick),
+                "pid": 1,
+                "tid": self._tid_for(lane),
+            }
+        )
+
+    def record_flow_end(self, flow_id: int | str, tick: int, lane: str, name: str = "flow") -> None:
+        """Emit a causal flow arrow end (`ph='f'`, enclosing slice binding)."""
+        if not self._can_append():
+            return
+        self._events.append(
+            {
+                "name": name,
+                "cat": "flow",
+                "ph": "f",
+                "bp": "e",
+                "id": str(flow_id),
+                "ts": ticks_to_us(tick),
+                "pid": 1,
+                "tid": self._tid_for(lane),
+            }
+        )
+
+    def _emit_stage_spans(self, tick: int, lane: str, stages: dict[str, int]) -> None:
+        """Emit nested `DecoderChip` stage breakdown sub-spans (`ph='X'`)."""
+        cur_t = tick
+        tid = self._tid_for(f"{lane}_stages")
+        for stage_name, dur_t in stages.items():
+            if dur_t <= 0 or not self._can_append():
+                continue
+            self._events.append(
+                {
+                    "name": stage_name,
+                    "cat": f"{lane}:stage",
+                    "ph": "X",
+                    "ts": ticks_to_us(cur_t),
+                    "dur": ticks_to_us(dur_t),
+                    "pid": 1,
+                    "tid": tid,
+                }
+            )
+            cur_t += dur_t
+
+    def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
+        """Handle one timestamped simulation event (spans, counters, flows, chip stages)."""
+        if not self._can_append():
+            return
+        # Counter events: `counter:buffer_occupancy`, `counter:queue_depth`
+        if kind.startswith("counter:"):
+            c_name = kind.split(":", 1)[1]
+            vals = {k: v for k, v in data.items() if isinstance(v, (int, float))}
+            self.record_counter(c_name, tick, vals)
+            return
+
+        # Causal flow arrows: `flow_start` / `flow_end`
+        if kind == "flow_start":
+            self.record_flow_start(
+                data.get("flow_id", 0),
+                tick,
+                str(data.get("lane", "system")),
+                str(data.get("name", "qec_flow")),
+            )
+            return
+        if kind == "flow_end":
+            self.record_flow_end(
+                data.get("flow_id", 0),
+                tick,
+                str(data.get("lane", "system")),
+                str(data.get("name", "qec_flow")),
+            )
+            return
+
         lane = str(data.get("tier", data.get("lane", "system")))
         tid = self._tid_for(lane)
         ts_us = ticks_to_us(tick)
         dur_ticks = data.get("dur_ticks")
+        scalar_args = {k: v for k, v in data.items() if isinstance(v, (int, float, str, bool))}
         if dur_ticks is not None:
             self._events.append(
                 {
@@ -45,11 +147,12 @@ class PerfettoTraceObserver:
                     "dur": ticks_to_us(int(dur_ticks)),
                     "pid": 1,
                     "tid": tid,
-                    "args": {
-                        k: v for k, v in data.items() if isinstance(v, (int, float, str, bool))
-                    },
+                    "args": scalar_args,
                 }
             )
+            stage_ticks = data.get("stage_ticks")
+            if isinstance(stage_ticks, dict):
+                self._emit_stage_spans(tick, lane, stage_ticks)
         else:
             self._events.append(
                 {
@@ -60,9 +163,7 @@ class PerfettoTraceObserver:
                     "ts": ts_us,
                     "pid": 1,
                     "tid": tid,
-                    "args": {
-                        k: v for k, v in data.items() if isinstance(v, (int, float, str, bool))
-                    },
+                    "args": scalar_args,
                 }
             )
 

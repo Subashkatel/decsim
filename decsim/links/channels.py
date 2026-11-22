@@ -168,8 +168,14 @@ class CreditChannel:
         return self.channel.stats
 
     def attach_engine(self, engine: Engine) -> None:
-        """Bind the underlying channel to `engine`."""
+        """Bind the underlying channel to `engine` and reset shot credit state."""
         self.channel.attach_engine(engine)
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot credits and pending queue between shots."""
+        self.available_credits = self.max_credits
+        self._pending.clear()
+        self.channel._tx_free_at = 0
 
     def send(
         self,
@@ -378,6 +384,29 @@ class ReliableChannel:
             self.stats.total_energy_pj += item.total_bits * self._phy.energy_pj_per_bit
             if psn < self._expected_rx_psn or psn not in self._in_flight:
                 return  # Duplicate from prior epoch
+            if self.retry_count == 0:
+                # Zero-retry mode: deliver/drop each PSN independently without Go-Back-N stalls
+                self._in_flight.pop(psn, None)
+                self._expected_rx_psn = max(self._expected_rx_psn, psn + 1)
+                if corrupted:
+                    self.stats.packets_dropped += 1
+                    on_delivered(item, arrive_tick, True)
+                else:
+                    self._acked_psn = max(self._acked_psn, psn)
+                    self.stats.packets_delivered += 1
+                    lat = arrive_tick - origin_time
+                    self.stats.total_latency_ticks += lat
+                    if lat > self.stats.max_latency_ticks:
+                        self.stats.max_latency_ticks = lat
+                    on_delivered(item, arrive_tick, False)
+                ack_t = arrive_tick + self.ack_latency_ticks
+                assert self.engine is not None
+                self.engine.schedule_at(
+                    ack_t,
+                    lambda t=ack_t: self._drain_send_queue(t),
+                    label=f"{self.name}:ack:{psn}",
+                )
+                return
             if corrupted:
                 return  # Wait for out-of-order NAK or retransmit timeout
 
@@ -438,9 +467,16 @@ class ReliableChannel:
             self.stats.packets_dropped += 1
             head[3](head[0], now, True)
             self._drain_send_queue(now)
+            # Resend remaining in-flight peers (dropped OOO at rx) without burning their retries
             if self._in_flight:
-                next_head = min(self._in_flight)
-                self._trigger_go_back_n(next_head, now, from_nak=False)
+                self._rtx_epoch += 1
+                ep = self._rtx_epoch
+                self._gbn_guard_until = now + self.latency_ticks + self.ack_latency_ticks
+                rem = sorted(self._in_flight)
+                for p in rem:
+                    self._in_flight[p][4] = ep
+                    self._send_wire_copy(p, now, ep)
+                self._schedule_timeout(rem[0], now, ep)
             return
 
         head[2] -= 1

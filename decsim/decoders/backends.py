@@ -18,7 +18,7 @@ import scipy.sparse
 from decsim.decoders.union_find.binding import decode_union_find
 from decsim.dem.model import WindowErrorModel
 from decsim.engine import ns_to_ticks
-from decsim.interfaces import DecodeJob, DecodeResult, SoftConfidence
+from decsim.interfaces import DecodeJob, DecodeResult, EdgeWeightOverlay, SoftConfidence
 
 
 def _owned_flips(model: WindowErrorModel, selected: np.ndarray) -> tuple[int, ...]:
@@ -43,11 +43,18 @@ class UnionFindDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("UnionFindDecoder requires job.window_model")
+        overlay = job.weight_overlay
+        if job.prior_weights is not None:
+            pw = np.asarray(job.prior_weights, dtype=np.float64)
+            overrides = tuple(
+                (int(i), max(0.0, float(pw[i]))) for i in range(min(pw.size, model.fault_count))
+            )
+            overlay = EdgeWeightOverlay(edge_weight_overrides=overrides)
         selected, evidence = decode_union_find(
             model,
             job.syndrome,
             weight_step=self.weight_step,
-            overlay=job.weight_overlay,
+            overlay=overlay,
         )
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
@@ -279,7 +286,8 @@ class BeliefMatchingDecoder:
                 converged=True,
             )
         llrs = np.asarray(getattr(bp, "log_prob_ratios", model.weights), dtype=np.float64)
-        steered_w = np.clip(llrs, 1e-6, 100.0)
+        # Preserve negative LLRs (p > 0.5 posterior beliefs) supported natively by PyMatching
+        steered_w = np.clip(llrs, -100.0, 100.0)
         steered_job = DecodeJob(
             stream_id=job.stream_id,
             window_id=job.window_id,

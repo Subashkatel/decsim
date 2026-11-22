@@ -3,11 +3,10 @@
 A single-pass, locally parallel hard-decision L1 pre-decoder that resolves
 isolated bulk pairs and unambiguous boundary half-edges. By Theorem 1 of
 arXiv:2001.11427, whenever it succeeds (no lit vertex has lit degree >= 2,
-every isolated pair picks its minimum-weight edge strictly cheaper than two
-boundary edges, and every remaining isolated lit vertex has a unique minimum-
-weight boundary half-edge), it provably returns an optimal fault set explaining
-the syndrome. Otherwise it signals escalation (`all_or_fallback`) or forwards
-the sparsified residual syndrome (`residual_syndrome`).
+no equal-weight observable tie, no zero-weight erasure ambiguity, and at most
+1 isolated boundary singleton), it provably returns an optimal fault set.
+Otherwise it signals escalation (`all_or_fallback`) or leaves ambiguous
+singletons lit in `residual_syndrome` (`emit_residual_on_fail=True`).
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ class LazyDecoder:
         if model is None:
             raise ValueError("LazyDecoder requires job.window_model")
         syn_orig = np.asarray(job.syndrome, dtype=np.uint8)
-        n_det = model.detector_count
         n_edge = model.fault_count
         selected = np.zeros(n_edge, dtype=np.uint8)
 
@@ -47,18 +45,26 @@ class LazyDecoder:
                 escalated=False,
             )
 
-        weights = model.apply_overlay(job.weight_overlay)
+        weights = (
+            np.asarray(job.prior_weights, dtype=np.float64)
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay)
+        )
         ep_a = model.endpoint_a
         ep_b = model.endpoint_b
+        obs_mat = model.owned_observable_matrix
 
-        # Track best (min-weight) boundary edge per lit detector and distinct
-        # lit-neighbor adjacency for the induced subgraph G_S.
+        # Escalate if zero-weight erasure overlay is active (2-hop 0-weight paths possible)
+        has_zero_erasure = bool(
+            job.weight_overlay is not None and len(job.weight_overlay.zero_weight_edges) > 0
+        )
+
         best_bnd_edge: dict[int, int] = {}
         best_bnd_weight: dict[int, float] = {}
         best_pair_edge: dict[tuple[int, int], int] = {}
         best_pair_weight: dict[tuple[int, int], float] = {}
         lit_neighbors: dict[int, set[int]] = {int(u): set() for u in lit_nodes}
-        ambiguous = False
+        ambiguous = has_zero_erasure
 
         for e in range(n_edge):
             u, v = int(ep_a[e]), int(ep_b[e])
@@ -68,20 +74,24 @@ class LazyDecoder:
             if v < 0:
                 if syn_orig[u]:
                     prev_w = best_bnd_weight.get(u)
-                    if prev_w is None or w < prev_w:
+                    if prev_w is None or w < prev_w - 1e-12:
                         best_bnd_weight[u] = w
                         best_bnd_edge[u] = e
+                    elif abs(w - prev_w) <= 1e-12 and model.observable_count > 0:
+                        if not np.array_equal(obs_mat[:, e], obs_mat[:, best_bnd_edge[u]]):
+                            ambiguous = True
             elif syn_orig[u] and syn_orig[v]:
                 a, b = (u, v) if u < v else (v, u)
                 lit_neighbors[a].add(b)
                 lit_neighbors[b].add(a)
                 prev_w = best_pair_weight.get((a, b))
-                if prev_w is None or w < prev_w:
+                if prev_w is None or w < prev_w - 1e-12:
                     best_pair_weight[(a, b)] = w
                     best_pair_edge[(a, b)] = e
+                elif abs(w - prev_w) <= 1e-12 and model.observable_count > 0:
+                    if not np.array_equal(obs_mat[:, e], obs_mat[:, best_pair_edge[(a, b)]]):
+                        ambiguous = True
 
-        # If any lit vertex has >= 2 distinct lit neighbors, G_S has a component
-        # of size >= 3 -> escalate (ambiguous matching).
         for nbrs in lit_neighbors.values():
             if len(nbrs) >= 2:
                 ambiguous = True
@@ -94,7 +104,6 @@ class LazyDecoder:
                 if not (syn[a] and syn[b]):
                     continue
                 pair_w = best_pair_weight[(a, b)]
-                # Check if matching both individually to boundary is cheaper
                 if a in best_bnd_weight and b in best_bnd_weight:
                     if best_bnd_weight[a] + best_bnd_weight[b] <= pair_w + 1e-12:
                         ambiguous = True
@@ -104,26 +113,21 @@ class LazyDecoder:
                 syn[b] = 0
 
         if not ambiguous:
-            # Step 2: match isolated singleton lit vertices to their min-weight
-            # boundary half-edge (Theorem 1: at most 1 ambiguous/buffer boundary).
-            bnd_matched = 0
-            for u in lit_nodes:
-                ui = int(u)
-                if not syn[ui]:
-                    continue
+            # Step 2: check isolated singletons BEFORE mutating `selected`/`syn`
+            # so ambiguous singletons (>= 2) stay lit in `residual_syndrome`!
+            remaining_lit = [int(u) for u in lit_nodes if syn[int(u)]]
+            if len(remaining_lit) >= 2:
+                ambiguous = True
+            elif len(remaining_lit) == 1:
+                ui = remaining_lit[0]
                 e_bnd = best_bnd_edge.get(ui)
                 if e_bnd is None:
                     ambiguous = True
-                    break
-                selected[e_bnd] = 1
-                syn[ui] = 0
-                bnd_matched += 1
-            # Multiple isolated boundary hits can be paired across a 2-hop bulk
-            # path at lower weight; escalate when >= 2 singletons remain.
-            if bnd_matched >= 2:
-                ambiguous = True
+                else:
+                    selected[e_bnd] = 1
+                    syn[ui] = 0
 
-        succeeded = (not ambiguous) and (not syn.any()) and (n_det >= 0)
+        succeeded = (not ambiguous) and (not syn.any())
         if succeeded:
             obs = _logical_flips(model, selected)
             return DecodeResult(
@@ -146,7 +150,6 @@ class LazyDecoder:
                 escalated=True,
             )
 
-        # All-or-fallback (2001.11427): pass full unmodified syndrome downstream
         return DecodeResult(
             logical_flips=tuple(0 for _ in range(model.observable_count)),
             physical_edges=None,

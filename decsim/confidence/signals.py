@@ -141,8 +141,8 @@ class ClusterQNorm:
 
     Scales as O(1) in logical qubit count k (avoiding 2^k complementary-gap
     blowup on multi-logical-qubit qLDPC/BB codes). Lower Q means higher
-    confidence; score is returned as 1 / (Q + eps) so higher = more confident
-    consistently across all ConfidenceSignal implementations.
+    confidence; returns `score = 1 / (1 + Q)` in (0, 1] so higher = more
+    confident consistently across all ConfidenceSignal implementations.
     """
 
     method = "cluster_q_norm"
@@ -154,22 +154,27 @@ class ClusterQNorm:
         self.compute_ticks = us_to_ticks(compute_us)
 
     def raw_q(self, job: DecodeJob, result: DecodeResult) -> float:
-        """Compute raw normalized cluster alpha-norm Q in [0, 1]."""
+        """Compute scale-invariant cluster alpha-norm Q >= 0."""
         model = job.window_model
         edges = result.physical_edges
         if model is None or edges is None or not np.any(edges):
             return 0.0
-        selected_w = model.weights[edges.astype(bool)]
-        total_w = float(model.weights.sum())
-        if total_w <= 0:
+        eff_w = (
+            np.asarray(job.prior_weights, dtype=np.float64)
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay)
+        )
+        selected_w = np.maximum(0.0, eff_w[edges.astype(bool)])
+        max_w = float(np.max(eff_w)) if eff_w.size > 0 else 0.0
+        if max_w <= 0:
             return 0.0
-        return float((np.sum(selected_w**self.alpha) ** (1.0 / self.alpha)) / total_w)
+        return float((np.sum(selected_w**self.alpha) ** (1.0 / self.alpha)) / max_w)
 
     def score(self, job: DecodeJob, result: DecodeResult) -> SoftConfidence:
-        """Return confidence score (1 - Q) in [0, 1] (higher = more confident)."""
+        """Return confidence score `1 / (1 + Q)` in (0, 1] (higher = more confident)."""
         q = self.raw_q(job, result)
         return SoftConfidence(
-            score=max(0.0, 1.0 - q),
+            score=1.0 / (1.0 + q),
             method=self.method,
             compute_ticks=self.compute_ticks,
         )
@@ -178,8 +183,11 @@ class ClusterQNorm:
 class ArgumentReweight:
     """Decoder-agnostic 2-pass prior-reweighting check (Xie et al. 2601.17757).
 
-    Re-runs the same decoder with perturbed priors (Gap or Ratio test); agrees
-    (high score) if logical flips stay invariant, disagrees (0.0) otherwise.
+    Re-runs the decoder after non-uniformly penalizing the edges selected by
+    pass 1 (multiplying selected-edge weights by `1 / beta` > 1 so competing
+    low-margin logical paths can flip pass 2's decision). Agrees (`+inf`) if
+    logical flips stay invariant, disagrees (`0.0`) when the solution sits near
+    a decision boundary.
     """
 
     method = "argument_reweight"
@@ -188,24 +196,37 @@ class ArgumentReweight:
         self,
         decoder: Any,
         *,
-        beta: float = 0.85,
+        beta: float = 0.5,
     ) -> None:
+        if not (0.0 < beta < 1.0):
+            raise ValueError(f"beta must be in (0, 1), got {beta!r}")
         self.decoder = decoder
         self.beta = float(beta)
 
     def score(self, job: DecodeJob, result: DecodeResult) -> SoftConfidence:
-        """Perturb edge weights by `beta` and check logical-flip invariance."""
+        """Penalize pass-1 selected edges (or non-uniformly warp weights) & re-decode."""
         model = job.window_model
         if model is None:
             return SoftConfidence(score=1.0, method=self.method)
-        perturbed = model.weights * self.beta
+        base_w = (
+            np.asarray(job.prior_weights, dtype=np.float64).copy()
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay).copy()
+        )
+        if result.physical_edges is not None and np.any(result.physical_edges):
+            mask = result.physical_edges.astype(bool)
+            # Non-uniformly penalize pass-1 edges so competing logical classes can overtake
+            base_w[mask] = base_w[mask] / self.beta
+        else:
+            # Non-linear power warp when decoder omits physical edges
+            base_w = np.power(np.maximum(base_w, 1e-6), self.beta)
         alt_job = DecodeJob(
             stream_id=job.stream_id,
             window_id=job.window_id,
             syndrome=job.syndrome,
             num_rounds=job.num_rounds,
             window_model=model,
-            prior_weights=perturbed,
+            prior_weights=base_w,
         )
         alt_res = self.decoder.decode(alt_job)
         agree = alt_res.logical_flips == result.logical_flips

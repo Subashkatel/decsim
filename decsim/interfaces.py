@@ -20,7 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from decsim.engine import Clock, ticks_to_us
+from decsim.engine import ROOM_CLOCK_1GHZ, Clock, ticks_to_us
 
 
 class EvidenceTag(str, enum.Enum):
@@ -279,7 +279,8 @@ class StageCycles:
 
     def total_ticks(self, overlap_memory: bool | None = None) -> int:
         """Total wall-clock ticks (DART-Q SUM vs MAX compute/memory overlap)."""
-        clk_ticks = self.clock.cycles_to_ticks(self.total_cycles) if self.clock is not None else 0
+        clk = self.clock if self.clock is not None else ROOM_CLOCK_1GHZ
+        clk_ticks = clk.cycles_to_ticks(self.total_cycles) if self.total_cycles > 0 else 0
         use_max = self.overlap_memory if overlap_memory is None else overlap_memory
         if use_max:
             return max(clk_ticks, self.memory_spill_ticks)

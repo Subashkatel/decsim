@@ -23,7 +23,6 @@ def main() -> None:
         deadline_offset_ticks=10_000_000,
         seed=5,
     )
-    consumer = HeavyTailConsumer(fast_us=0.8, tail_us=8.0, tail_prob=0.06, seed=5)
 
     schedulers = [
         ("FIFO", FifoScheduler()),
@@ -38,6 +37,8 @@ def main() -> None:
     )
     print("|---|---:|---:|---:|---:|---:|")
     for label, sched in schedulers:
+        # Paired common random numbers across every scheduler policy
+        consumer = HeavyTailConsumer(fast_us=0.8, tail_us=8.0, tail_prob=0.06, seed=5)
         res = QueueBench(
             scheduler=sched, num_servers=2, driver=driver, service_ticks_fn=consumer
         ).run()
@@ -50,8 +51,9 @@ def main() -> None:
     w_oracle = whitt_mean_wait(arrival_rate=0.9, service_mean=1.23, servers=2, ca2=1.0, cs2=2.0)
     print(f"\nWhitt GI/G/2 analytical wait oracle: {w_oracle:.2f} us")
 
-    c1, c2 = AimdController(initial_rate=12.0), AimdController(initial_rate=1.0)
-    for _ in range(30):
+    c1 = AimdController(initial_rate=12.0, alpha=0.5)
+    c2 = AimdController(initial_rate=1.0, alpha=0.5)
+    for _ in range(60):
         cong = (c1.rate + c2.rate) > 10.0
         c1.step(congested=cong)
         c2.step(congested=cong)

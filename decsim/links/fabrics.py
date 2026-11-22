@@ -44,8 +44,13 @@ class Mesh2DFabric:
         self.stats = LinkStats()
 
     def attach_engine(self, engine: Engine) -> None:
-        """Bind this fabric to a discrete-event Engine."""
+        """Bind this fabric to a discrete-event Engine and reset per-shot node clocks."""
         self.engine = engine
+        self._node_free.clear()
+
+    def reset_for_shot(self) -> None:
+        """Clear per-shot node-busy timestamps between shots."""
+        self._node_free.clear()
 
     def hop_count(self, src: tuple[int, int], dst: tuple[int, int]) -> int:
         """Manhattan hop distance between `src` and `dst` on the 2D mesh."""
@@ -149,8 +154,13 @@ class DeconetTreeGridFabric:
         self.stats = LinkStats()
 
     def attach_engine(self, engine: Engine) -> None:
-        """Bind this fabric to a discrete-event Engine."""
+        """Bind this fabric to a discrete-event Engine and reset per-shot node clocks."""
         self.engine = engine
+        self._node_free.clear()
+
+    def reset_for_shot(self) -> None:
+        """Clear per-shot node-busy timestamps between shots."""
+        self._node_free.clear()
 
     def hop_count(self, src: tuple[int, int], dst: tuple[int, int]) -> tuple[int, int]:
         """Return `(grid_hops, tree_hops)` between `src` and `dst`."""

@@ -21,7 +21,6 @@ import numpy as np
 
 from decsim.buffers.buffers import SyndromeBuffer
 from decsim.engine import Engine, ticks_to_us
-from decsim.escalation.aimd import AimdThreshold
 from decsim.escalation.policies import FixedThreshold, KeepTable
 from decsim.escalation.scopes import EscalationSlice
 from decsim.interfaces import (
@@ -49,8 +48,34 @@ from decsim.pauli_frame.frame import PauliFrame
 from decsim.schedulers.policies import (
     FifoScheduler,
     PreemptiveScheduler,
-    WorkStealingScheduler,
 )
+
+
+def _buf_has_room(buf: Any, size_bits: int) -> bool:
+    try:
+        return bool(buf.has_room(size_bits=size_bits, units=1))
+    except TypeError:
+        return bool(buf.has_room(size_bits))
+
+
+def _buf_contains(buf: Any, key: tuple[Any, ...]) -> bool:
+    return bool(buf.contains(key)) if hasattr(buf, "contains") else True
+
+
+def _buf_dequeue_check(buf: Any, key: tuple[Any, ...], now: int) -> tuple[bool, int]:
+    if hasattr(buf, "dequeue_check"):
+        return buf.dequeue_check(key, now)
+    return False, buf.read((key,), now)
+
+
+def _buf_release(buf: Any, key: tuple[Any, ...], now: int, *, notify_aqm: bool = False) -> None:
+    try:
+        buf.release(key, now=now, notify_aqm=notify_aqm)
+    except TypeError:
+        try:
+            buf.release(key, now=now)
+        except TypeError:
+            buf.release(key)
 
 
 @dataclasses.dataclass
@@ -125,7 +150,7 @@ class DecoderPool:
         self._ready_q.clear()
         self._stalled_q.clear()
         self._async_meta.clear()
-        if self.buffer is not None:
+        if self.buffer is not None and hasattr(self.buffer, "reset_for_shot"):
             self.buffer.reset_for_shot()
         if hasattr(self.decoder, "reset_pipeline"):
             self.decoder.reset_pipeline()
@@ -140,19 +165,22 @@ class DecoderPool:
         self.buffer_drops = 0
         self.total_busy_ticks = 0
         self.service_samples_us.clear()
-        if self.buffer is not None:
+        if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
             self.buffer.reset_stats()
 
     def _compute_result(self, job: DecodeJob) -> DecodeResult:
-        # Optional pre-decoder fast path
-        if self.predecoder is not None:
-            pre_res = self.predecoder.predecode(job)
-            if not pre_res.escalated and pre_res.converged:
-                res = pre_res
-            else:
-                res = self.decoder.decode(job)
+        def _run_decode() -> DecodeResult:
+            if self.predecoder is not None:
+                pre_res = self.predecoder.predecode(job)
+                if not pre_res.escalated and pre_res.converged:
+                    return pre_res
+            return self.decoder.decode(job)
+
+        # Support MeasuredHostTiming.time_call() automatically!
+        if self.timing is not None and hasattr(self.timing, "time_call"):
+            res = self.timing.time_call(_run_decode)
         else:
-            res = self.decoder.decode(job)
+            res = _run_decode()
 
         # Compute confidence BEFORE timing so HeliosFpgaCycleModel sees
         # result.confidence.compute_ticks in StageCycles.confidence cleanly!
@@ -238,16 +266,19 @@ class DecoderPool:
 
         effective_ready = now
         if self.buffer is not None:
+            size_bits = max(1, int(job.syndrome.size))
             unit = BufferUnit(
                 unit_key=unit_key,
                 stream_id=job.stream_id,
-                size_bits=max(1, int(job.syndrome.size)),
+                size_bits=size_bits,
                 arrival_ticks=now,
                 deadline_ticks=job.deadline_ticks,
             )
+            had_room = _buf_has_room(self.buffer, size_bits)
             admitted, buf_ready = self.buffer.write(unit, now)
             if not admitted:
-                if self.buffer.on_full == "stall":
+                # Only stall when physically full; AQM drops while room exists drop cleanly!
+                if getattr(self.buffer, "on_full", "drop") == "stall" and not had_room:
                     self._stalled_q.append((job, arrival_ticks, link_ticks, on_complete))
                     return
                 on_complete(self._dropped_record(job, jid, arrival_ticks, link_ticks))
@@ -278,7 +309,7 @@ class DecoderPool:
         }
 
         def _make_ready() -> None:
-            if isinstance(self.scheduler, WorkStealingScheduler):
+            if hasattr(self.scheduler, "enqueue_for_worker"):
                 self.scheduler.enqueue_for_worker(jid % self.num_units, qjob)
             else:
                 self._ready_q.append(qjob)
@@ -294,7 +325,7 @@ class DecoderPool:
             return
         while self._stalled_q:
             job, arr_t, link_t, cb = self._stalled_q[0]
-            if not self.buffer.has_room(size_bits=max(1, int(job.syndrome.size)), units=1):
+            if not _buf_has_room(self.buffer, max(1, int(job.syndrome.size))):
                 break
             self._stalled_q.popleft()
             self.submit_async(
@@ -306,14 +337,13 @@ class DecoderPool:
             )
 
     def _dispatch_async(self, engine: Engine) -> None:
-        is_ws = isinstance(self.scheduler, WorkStealingScheduler)
-        is_preempt = isinstance(self.scheduler, PreemptiveScheduler)
+        is_ws = hasattr(self.scheduler, "pop_for_worker")
+        is_preempt = hasattr(self.scheduler, "slice_service")
 
         for unit_idx in range(self.num_units):
             if self._unit_busy[unit_idx]:
                 continue
             if is_ws:
-                assert isinstance(self.scheduler, WorkStealingScheduler)
                 qjob = self.scheduler.pop_for_worker(unit_idx)
                 if qjob is None:
                     continue
@@ -326,11 +356,12 @@ class DecoderPool:
             if meta is None:
                 continue
 
-            # On first dispatch, inspect dequeue-time AQM (CoDel drop mode) & decode
             if meta["result"] is None:
                 read_ready = engine.now
-                if self.buffer is not None and self.buffer.contains(meta["unit_key"]):
-                    dropped, read_ready = self.buffer.dequeue_check(meta["unit_key"], engine.now)
+                if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
+                    dropped, read_ready = _buf_dequeue_check(
+                        self.buffer, meta["unit_key"], engine.now
+                    )
                     if dropped:
                         self._async_meta.pop(qjob.job_id, None)
                         meta["on_complete"](
@@ -351,7 +382,6 @@ class DecoderPool:
             self._unit_busy[unit_idx] = True
             rem = int(meta["remaining"])
             if is_preempt and rem > 0:
-                assert isinstance(self.scheduler, PreemptiveScheduler)
                 run_t, left_t, preempted = self.scheduler.slice_service(rem)
             else:
                 run_t, left_t, preempted = rem, 0, False
@@ -370,7 +400,6 @@ class DecoderPool:
                 if was_pre and left > 0:
                     m["remaining"] = left
                     if is_ws:
-                        assert isinstance(self.scheduler, WorkStealingScheduler)
                         self.scheduler.enqueue_for_worker(u_idx, qj)
                     else:
                         self._ready_q.append(qj)
@@ -379,21 +408,23 @@ class DecoderPool:
 
                 finish = engine.now
                 self._async_meta.pop(qj.job_id, None)
-                if self.buffer is not None and self.buffer.contains(m["unit_key"]):
-                    self.buffer.release(m["unit_key"], now=finish, notify_aqm=False)
+                if self.buffer is not None and _buf_contains(self.buffer, m["unit_key"]):
+                    _buf_release(self.buffer, m["unit_key"], finish, notify_aqm=False)
                 self._drain_stalled_async(engine)
 
                 svc_total = int(m["total_service"])
                 final_res = dataclasses.replace(m["result"], service_ticks=svc_total)
                 self.jobs_executed += 1
                 self.service_samples_us.append(ticks_to_us(svc_total))
+                # Include both initial queue wait AND inter-slice preemption wait!
+                total_q_wait = max(0, (finish - int(m["arrival_ticks"])) - svc_total)
                 rec = TierExecutionRecord(
                     tier_name=self.name,
                     job_id=qj.job_id,
                     arrival_ticks=int(m["arrival_ticks"]),
                     start_ticks=int(m["first_start"]),
                     finish_ticks=finish,
-                    queue_wait_ticks=max(0, int(m["first_start"]) - int(m["arrival_ticks"])),
+                    queue_wait_ticks=total_q_wait,
                     service_ticks=svc_total,
                     link_ticks=int(m["link_ticks"]),
                     dropped=False,
@@ -722,9 +753,9 @@ class DecodeHierarchy:
                     edge.link.attach_engine(engine)
 
     def notify_congestion(self, signal: Any) -> None:
-        """Forward an AQM CongestionSignal to any `AimdThreshold` edge policy."""
+        """Forward an AQM CongestionSignal to any edge policy with `on_congestion`."""
         for edge in self.edges:
-            if isinstance(edge.policy, AimdThreshold):
+            if edge.policy is not None and hasattr(edge.policy, "on_congestion"):
                 edge.policy.on_congestion(signal)
 
     def _triggered_edges(
@@ -744,6 +775,8 @@ class DecodeHierarchy:
                 pol = edge.policy if edge.policy is not None else FixedThreshold(threshold=0.0)
                 if pol.should_escalate(job, result, now):
                     triggered.append(edge)
+                elif hasattr(pol, "observe_outcome"):
+                    pol.observe_outcome(escalated=False, probed=False, disagreed=False)
         return triggered
 
     @staticmethod
@@ -762,13 +795,24 @@ class DecodeHierarchy:
             size_bits=max(1, size_bits),
             header_bits=64,
         )
-        box = {"tick": now, "dropped": False}
+        box = {"tick": now, "dropped": False, "called": False}
 
         def _cb(_it: TransferItem, t: int, dropped: bool) -> None:
             box["tick"] = t
             box["dropped"] = dropped
+            box["called"] = True
 
-        link.send(item, now, _cb)
+        # If link has a previously attached Engine, drive a local mini-engine cleanly
+        prev_eng = getattr(link, "engine", None)
+        if prev_eng is not None and hasattr(link, "attach_engine"):
+            mini = Engine()
+            mini.now = now
+            link.attach_engine(mini)
+            link.send(item, now, _cb)
+            mini.run()
+            link.attach_engine(prev_eng)
+        else:
+            link.send(item, now, _cb)
         return int(box["tick"]), bool(box["dropped"])
 
     @staticmethod
@@ -783,7 +827,12 @@ class DecodeHierarchy:
         """Apply the edge's `TierContract` and `scope` to build the downstream `DecodeJob`."""
         next_job = upstream_job
 
-        if edge.scope is not None and slice_builder is not None and window_bounds is not None:
+        if (
+            edge.contract != TierContract.RESIDUAL_SYNDROME
+            and edge.scope is not None
+            and slice_builder is not None
+            and window_bounds is not None
+        ):
             w_s, w_e, c_s, c_e, total_r = window_bounds
             esc_slice = edge.scope.build_slice(
                 start_round=w_s,
@@ -795,7 +844,10 @@ class DecodeHierarchy:
             next_job = slice_builder(esc_slice)
 
         if edge.contract == TierContract.RESIDUAL_SYNDROME:
-            if upstream_result.residual_syndrome is not None:
+            if (
+                upstream_result.residual_syndrome is not None
+                and upstream_result.residual_syndrome.shape == next_job.syndrome.shape
+            ):
                 next_job = dataclasses.replace(next_job, syndrome=upstream_result.residual_syndrome)
         elif edge.contract == TierContract.PRIOR_STEERING:
             if upstream_result.updated_weights is not None:
@@ -827,14 +879,24 @@ class DecodeHierarchy:
         upstream: DecodeResult,
         downstream: DecodeResult,
     ) -> DecodeResult:
-        """Combine upstream and downstream logical flips according to `TierContract`."""
+        """Combine upstream and downstream logical flips & physical edges per `TierContract`."""
         if contract == TierContract.RESIDUAL_SYNDROME:
+            merged_flips = downstream.logical_flips
             if len(upstream.logical_flips) == len(downstream.logical_flips):
-                merged = tuple(
+                merged_flips = tuple(
                     (a ^ b) & 1
                     for a, b in zip(upstream.logical_flips, downstream.logical_flips, strict=True)
                 )
-                return dataclasses.replace(downstream, logical_flips=merged)
+            merged_edges = downstream.physical_edges
+            if (
+                upstream.physical_edges is not None
+                and downstream.physical_edges is not None
+                and upstream.physical_edges.shape == downstream.physical_edges.shape
+            ):
+                merged_edges = np.bitwise_xor(upstream.physical_edges, downstream.physical_edges)
+            return dataclasses.replace(
+                downstream, logical_flips=merged_flips, physical_edges=merged_edges
+            )
         return downstream
 
     @staticmethod
@@ -912,7 +974,7 @@ class DecodeHierarchy:
         ) -> None:
             # Consume any NEW tier-buffer congestion signals once; AI when uncongested
             t_buf = self.pools[cur_tier].buffer
-            if t_buf is not None:
+            if t_buf is not None and hasattr(t_buf, "consume_signals"):
                 new_sigs = t_buf.consume_signals()
                 if new_sigs:
                     for sig in new_sigs:
@@ -956,6 +1018,11 @@ class DecodeHierarchy:
             ) -> None:
                 race_state["resolved"] = True
                 combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
+                # Update IPW online-threshold estimator (Toshio Eq. 4) if attached!
+                if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
+                    probed = getattr(edge.policy, "last_propensity", 1.0) < 1.0
+                    disagreed = combined.logical_flips != cur_result.logical_flips
+                    edge.policy.observe_outcome(escalated=True, probed=probed, disagreed=disagreed)
                 escalated_tiers.append(edge.dst)
                 acc["link"] += link_lat
                 acc["queue"] += ds_rec.queue_wait_ticks

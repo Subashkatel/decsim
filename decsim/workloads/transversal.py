@@ -144,8 +144,8 @@ class IterativeTransversalDecoder:
         cur_c_job = control_job
         cur_t_job = target_job
         prev_state: tuple[tuple[int, ...], tuple[int, ...], bytes, bytes] | None = None
-        c_res = self.base_decoder.decode(cur_c_job)
-        t_res = self.base_decoder.decode(cur_t_job)
+        c_res: DecodeResult | None = None
+        t_res: DecodeResult | None = None
         iters = 0
         prop = 0
 
@@ -165,6 +165,7 @@ class IterativeTransversalDecoder:
                 break
             prev_state = state
 
+        assert c_res is not None and t_res is not None
         return TransversalResult(
             control_result=c_res,
             target_result=t_res,

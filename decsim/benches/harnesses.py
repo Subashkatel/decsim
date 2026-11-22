@@ -32,17 +32,32 @@ from decsim.interfaces import (
     LinkModel,
     QueueJob,
     Scheduler,
+    SyndromeBufferProtocol,
     TimingModel,
     TransferItem,
 )
-from decsim.microarch.chip import DecoderChip, TechLibrary
-from decsim.schedulers.policies import (
-    FifoScheduler,
-    PreemptiveScheduler,
-    WorkStealingScheduler,
-)
-from decsim.windows.schemes import SlidingWindow
+from decsim.links.channels import LinkStats
+from decsim.microarch.chip import TechLibrary
+from decsim.schedulers.policies import FifoScheduler
+from decsim.windows.schemes import ParallelWindow, SlidingWindow, SpeculativeWindow
 from decsim.workloads.workloads import Workload
+
+
+def _bench_has_room(buf: Any, size_bits: int) -> bool:
+    try:
+        return bool(buf.has_room(size_bits=size_bits, units=1))
+    except TypeError:
+        return bool(buf.has_room(size_bits))
+
+
+def _bench_release(buf: Any, key: Any, now: int) -> None:
+    try:
+        buf.release(key, now=now, notify_aqm=False)
+    except TypeError:
+        try:
+            buf.release(key, now)
+        except TypeError:
+            buf.release(key)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -65,18 +80,19 @@ class BufferBenchResult:
 
 
 class BufferBench:
-    """Standalone micro-bench for any `SyndromeBuffer` / `PortedSRAM` / `RegionBuffer`."""
+    """Standalone micro-bench for any `SyndromeBufferProtocol` implementation."""
 
     def __init__(
         self,
         *,
-        buffer: SyndromeBuffer,
+        buffer: SyndromeBufferProtocol | SyndromeBuffer,
         driver: Any,
         service_ticks_fn: Callable[[ArrivalEvent], int] | None = None,
         service_us: float = 1.0,
     ) -> None:
         self.buffer = buffer
         self.driver = driver
+        self._explicit_service_fn = service_ticks_fn is not None
         self._service_fn = (
             service_ticks_fn
             if service_ticks_fn is not None
@@ -86,6 +102,11 @@ class BufferBench:
     def run(self) -> BufferBenchResult:
         """Execute exact discrete-event buffer benchmark with stall backpressure & CoDel drops."""
         import collections
+
+        if hasattr(self.buffer, "reset_stats"):
+            self.buffer.reset_stats()
+        elif hasattr(self.buffer, "reset_for_shot"):
+            self.buffer.reset_for_shot()
 
         events: list[ArrivalEvent] = self.driver.generate()
         eng = Engine()
@@ -97,6 +118,9 @@ class BufferBench:
         # Upstream backpressure stall queue when buffer.on_full == "stall"
         stalled_q: collections.deque[ArrivalEvent] = collections.deque()
         consumer_busy = [False]
+        on_full = getattr(self.buffer, "on_full", "drop")
+        # Fallback telemetry for minimal custom `SyndromeBufferProtocol` classes
+        fb = {"admitted": 0, "dropped": 0, "stalled": 0, "cur_units": 0, "peak_units": 0}
 
         def _try_drain_stalled() -> None:
             while stalled_q:
@@ -109,13 +133,18 @@ class BufferBench:
                     arrival_ticks=ev.arrival_ticks,
                     deadline_ticks=ev.deadline_ticks,
                 )
-                if not self.buffer.has_room(size_bits=unit.size_bits, units=1):
+                if not _bench_has_room(self.buffer, unit.size_bits):
                     break
                 stalled_q.popleft()
                 ok, ready = self.buffer.write(unit, eng.now)
                 if ok:
+                    fb["admitted"] += 1
+                    fb["cur_units"] += 1
+                    fb["peak_units"] = max(fb["peak_units"], fb["cur_units"])
                     service_q.append((key, ev, ev.arrival_ticks, ready))
                     _schedule_consumer()
+                else:
+                    fb["dropped"] += 1
 
         def _schedule_consumer() -> None:
             if consumer_busy[0] or not service_q:
@@ -130,17 +159,26 @@ class BufferBench:
                     return
                 k, e, arr, _ = service_q.popleft()
                 # Check dequeue-time AQM (e.g. CoDel drop mode) in chronological eng.now!
-                dropped, read_ready = self.buffer.dequeue_check(k, eng.now)
+                if hasattr(self.buffer, "dequeue_check"):
+                    dropped, read_ready = self.buffer.dequeue_check(k, eng.now)
+                else:
+                    dropped, read_ready = False, eng.now
                 if dropped:
+                    fb["dropped"] += 1
+                    fb["cur_units"] = max(0, fb["cur_units"] - 1)
                     consumer_busy[0] = False
                     _try_drain_stalled()
                     _schedule_consumer()
                     return
-                svc = e.service_ticks if e.service_ticks is not None else self._service_fn(e)
+                if self._explicit_service_fn or e.service_ticks is None:
+                    svc = self._service_fn(e)
+                else:
+                    svc = e.service_ticks
                 done = read_ready + max(1, svc)
 
                 def _finish(uk: tuple[Any, ...] = k, oa: int = arr) -> None:
-                    self.buffer.release(uk, now=eng.now, notify_aqm=False)
+                    _bench_release(self.buffer, uk, eng.now)
+                    fb["cur_units"] = max(0, fb["cur_units"] - 1)
                     sojourns_us.append(ticks_to_us(max(0, eng.now - oa)))
                     consumer_busy[0] = False
                     _try_drain_stalled()
@@ -162,9 +200,15 @@ class BufferBench:
             )
             ok, ready = self.buffer.write(unit, now)
             if not ok:
-                if self.buffer.on_full == "stall":
+                if on_full == "stall":
+                    fb["stalled"] += 1
                     stalled_q.append(ev)
+                else:
+                    fb["dropped"] += 1
                 return
+            fb["admitted"] += 1
+            fb["cur_units"] += 1
+            fb["peak_units"] = max(fb["peak_units"], fb["cur_units"])
             service_q.append((key, ev, now, ready))
             _schedule_consumer()
 
@@ -176,23 +220,49 @@ class BufferBench:
             )
 
         end_tick = eng.run()
-        st = self.buffer.stats
+        st = getattr(self.buffer, "stats", None)
         mean_soj = float(np.mean(sojourns_us)) if sojourns_us else 0.0
         p99_soj = float(np.percentile(sojourns_us, 99)) if sojourns_us else 0.0
+        if st is not None:
+            mean_occ = (
+                self.buffer.mean_occupancy(max(1, end_tick))
+                if hasattr(self.buffer, "mean_occupancy")
+                else 0.0
+            )
+            occ_hist = (
+                self.buffer.occupancy_histogram(max(1, end_tick))
+                if hasattr(self.buffer, "occupancy_histogram")
+                else {}
+            )
+            return BufferBenchResult(
+                arrivals=len(events),
+                admitted=st.writes_admitted,
+                dropped=st.writes_dropped,
+                stalled=st.writes_stalled,
+                spilled=st.writes_spilled,
+                ecn_marks=st.ecn_marks,
+                peak_units=st.peak_units,
+                mean_occupancy=mean_occ,
+                mean_sojourn_us=mean_soj,
+                p99_sojourn_us=p99_soj,
+                port_wait_us=ticks_to_us(st.total_port_wait_ticks),
+                spill_us=ticks_to_us(st.total_spill_ticks),
+                occupancy_histogram=occ_hist,
+            )
         return BufferBenchResult(
             arrivals=len(events),
-            admitted=st.writes_admitted,
-            dropped=st.writes_dropped,
-            stalled=st.writes_stalled,
-            spilled=st.writes_spilled,
-            ecn_marks=st.ecn_marks,
-            peak_units=st.peak_units,
-            mean_occupancy=self.buffer.mean_occupancy(max(1, end_tick)),
+            admitted=fb["admitted"],
+            dropped=fb["dropped"],
+            stalled=fb["stalled"],
+            spilled=0,
+            ecn_marks=0,
+            peak_units=fb["peak_units"],
+            mean_occupancy=0.0,
             mean_sojourn_us=mean_soj,
             p99_sojourn_us=p99_soj,
-            port_wait_us=ticks_to_us(st.total_port_wait_ticks),
-            spill_us=ticks_to_us(st.total_spill_ticks),
-            occupancy_histogram=self.buffer.occupancy_histogram(max(1, end_tick)),
+            port_wait_us=0.0,
+            spill_us=0.0,
+            occupancy_histogram={},
         )
 
 
@@ -231,6 +301,10 @@ class LinkBench:
         """Execute exact discrete-event link benchmark."""
         events: list[ArrivalEvent] = self.driver.generate()
         eng = Engine()
+        if hasattr(self.link, "reset_for_shot"):
+            self.link.reset_for_shot()
+        if hasattr(self.link, "stats"):
+            self.link.stats = LinkStats()
         if hasattr(self.link, "attach_engine"):
             self.link.attach_engine(eng)
 
@@ -340,16 +414,17 @@ class QueueBench:
         total_busy_ticks = [0]
         per_stream_done: dict[Any, int] = {}
 
-        is_ws = isinstance(self.scheduler, WorkStealingScheduler)
-        is_preempt = isinstance(self.scheduler, PreemptiveScheduler)
+        is_ws = hasattr(self.scheduler, "enqueue_for_worker") and hasattr(
+            self.scheduler, "pop_for_worker"
+        )
+        is_preempt = hasattr(self.scheduler, "slice_service")
 
         def _dispatch() -> None:
             for srv in range(self.num_servers):
                 if busy[srv]:
                     continue
                 if is_ws:
-                    assert isinstance(self.scheduler, WorkStealingScheduler)
-                    job = self.scheduler.pop_for_worker(srv)
+                    job = self.scheduler.pop_for_worker(srv)  # type: ignore[attr-defined]
                     if job is None:
                         continue
                 else:
@@ -363,8 +438,7 @@ class QueueBench:
                 rem = remaining[job.job_id]
 
                 if is_preempt:
-                    assert isinstance(self.scheduler, PreemptiveScheduler)
-                    run_t, left_t, preempted = self.scheduler.slice_service(rem)
+                    run_t, left_t, preempted = self.scheduler.slice_service(rem)  # type: ignore[attr-defined]
                 else:
                     run_t, left_t, preempted = rem, 0, False
 
@@ -412,8 +486,7 @@ class QueueBench:
             def _on_arr(qj: QueueJob = qjob, s: int = svc) -> None:
                 remaining[qj.job_id] = s
                 if is_ws:
-                    assert isinstance(self.scheduler, WorkStealingScheduler)
-                    self.scheduler.enqueue_for_worker(qj.job_id % self.num_servers, qj)
+                    self.scheduler.enqueue_for_worker(qj.job_id % self.num_servers, qj)  # type: ignore[attr-defined]
                 else:
                     ready_q.append(qj)
                 _dispatch()
@@ -422,10 +495,8 @@ class QueueBench:
 
         end_tick = eng.run()
         util = min(1.0, total_busy_ticks[0] / max(1, end_tick * self.num_servers))
-        preempts = (
-            self.scheduler.preemptions if isinstance(self.scheduler, PreemptiveScheduler) else 0
-        )
-        steals = self.scheduler.steals if isinstance(self.scheduler, WorkStealingScheduler) else 0
+        preempts = int(getattr(self.scheduler, "preemptions", 0))
+        steals = int(getattr(self.scheduler, "steals", 0))
         fair = jain_fairness_index([float(v) for v in per_stream_done.values()])
         return QueueBenchResult(
             completed=len(sojourns_us),
@@ -498,8 +569,20 @@ class DecoderBench:
                 patch.total_rounds
             )
         )
+        use_seam_prop = not isinstance(wm_mgr, (ParallelWindow, SpeculativeWindow))
         models = [
-            patch.catalog.slice_window(sp.start_round, sp.end_round, sp.commit_start, sp.commit_end)
+            patch.catalog.slice_window(
+                sp.start_round,
+                sp.end_round,
+                sp.commit_start,
+                sp.commit_end,
+                pin_past_face=(
+                    use_seam_prop
+                    and sp.start_round > 0
+                    and sp.start_round == sp.commit_start
+                    and bool(sp.depends_on)
+                ),
+            )
             for sp in plans
         ]
 
@@ -511,23 +594,38 @@ class DecoderBench:
 
         for s in range(shots):
             acc = [0] * max(1, patch.catalog.num_observables)
+            residual_dets = dets[s].copy()
             for sp, wm in zip(plans, models, strict=True):
+                src_dets = residual_dets if use_seam_prop else dets[s]
                 job = DecodeJob(
                     stream_id=patch.patch_id,
                     window_id=sp.window_id,
-                    syndrome=wm.extract_syndrome(dets[s]),
+                    syndrome=wm.extract_syndrome(src_dets),
                     num_rounds=sp.num_rounds,
                     window_model=wm,
                 )
-                res = self.decoder.decode(job)
-                stages = res.stage_cycles
-                svc_ticks = res.service_ticks
-                if self.timing is not None:
-                    stages = self.timing.estimate(job, res)
+                if self.timing is not None and hasattr(self.timing, "time_call"):
+                    res, stages = self.timing.time_call(lambda j=job: self.decoder.decode(j))  # type: ignore[attr-defined]
                     svc_ticks = stages.total_ticks()
+                else:
+                    res = self.decoder.decode(job)
+                    stages = res.stage_cycles
+                    svc_ticks = res.service_ticks
+
+                # Match DecoderPool order: score confidence BEFORE timing so timing sees it
+                conf_ticks = 0
                 if self.confidence is not None and res.confidence is None:
                     c = self.confidence.score(job, res)
-                    svc_ticks += c.compute_ticks
+                    res = dataclasses.replace(res, confidence=c)
+                    conf_ticks = c.compute_ticks
+
+                if self.timing is not None and not hasattr(self.timing, "time_call"):
+                    stages = self.timing.estimate(job, res)
+                    svc_ticks = stages.total_ticks()
+                svc_ticks += conf_ticks
+
+                if use_seam_prop and sp.commit_end < patch.total_rounds:
+                    wm.apply_commit_seam(res.physical_edges, residual_dets)
 
                 cycles_list.append(stages.total_cycles if stages is not None else 0)
                 bank_list.append(stages.bank_conflict_cycles if stages is not None else 0)
@@ -543,7 +641,7 @@ class DecoderBench:
                 logical_errors += 1
 
         q_pct = min(99.99, 100.0 * (1.0 - 10.0 ** (-self.k_tolerance)))
-        fp = self.decoder.footprint if isinstance(self.decoder, DecoderChip) else None
+        fp = getattr(self.decoder, "footprint", None)
         feasible = (
             TechLibrary.is_4k_feasible(fp, budget_mw=self.budget_4k_mw) if fp is not None else True
         )

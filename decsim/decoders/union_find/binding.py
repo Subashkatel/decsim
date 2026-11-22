@@ -237,7 +237,10 @@ def cluster_gap_c(
         and evidence.buffer_boundary_edges is not None
         and evidence.buffer_boundary_edges.any()
     ):
-        keep = ~((evidence.buffer_boundary_edges == 1) & (evidence.interval_is_closed == 0))
+        # Mishima et al. (2605.14637 Sec. III-B2): exclude ALL buffer-boundary
+        # edges (open or closed) so quotient walks cannot shortcut through the
+        # future/past time cut back to spatial boundary_node (-1).
+        keep = evidence.buffer_boundary_edges == 0
         ep_a = np.ascontiguousarray(evidence.endpoint_a[keep], dtype=np.int32)
         ep_b = np.ascontiguousarray(evidence.endpoint_b[keep], dtype=np.int32)
         lengths = np.ascontiguousarray(evidence.length_half_ticks[keep], dtype=np.int64)

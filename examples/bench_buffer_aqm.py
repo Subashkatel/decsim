@@ -10,7 +10,6 @@ from decsim.engine import Clock
 
 def main() -> None:
     driver = PoissonDriver(count=400, rate_per_us=0.9, size_bits=1024, seed=7)
-    consumer = HeavyTailConsumer(fast_us=0.8, tail_us=6.0, tail_prob=0.05, seed=7)
 
     configs = [
         ("Drop-Tail (cap=8)", SyndromeBuffer(capacity_units=8, on_full="drop")),
@@ -30,6 +29,8 @@ def main() -> None:
     print("| Buffer Config | Admitted | Dropped | Spilled | ECN | Peak | p99 Sojourn (us) |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for label, buf in configs:
+        # Paired common random numbers across every buffer configuration
+        consumer = HeavyTailConsumer(fast_us=0.8, tail_us=6.0, tail_prob=0.05, seed=7)
         res = BufferBench(buffer=buf, driver=driver, service_ticks_fn=consumer).run()
         print(
             f"| {label} | {res.admitted} | {res.dropped} | {res.spilled} | "

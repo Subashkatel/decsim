@@ -194,7 +194,12 @@ class Engine:
         until_ticks: int | None = None,
         max_events: int | None = None,
     ) -> int:
-        """Execute events in timestamp order until empty, `until_ticks`, or cap."""
+        """Execute events in timestamp order until empty, `until_ticks`, or per-call cap."""
+        if max_events is not None and max_events <= 0:
+            return self.now
+        if until_ticks is not None and until_ticks < self.now:
+            return self.now
+        processed = 0
         while self._queue:
             tick, _, _, event = self._queue[0]
             if until_ticks is not None and tick > until_ticks:
@@ -205,8 +210,9 @@ class Engine:
                 continue
             self.now = tick
             self._events_processed += 1
+            processed += 1
             event.action()
-            if max_events is not None and self._events_processed >= max_events:
+            if max_events is not None and processed >= max_events:
                 break
         return self.now
 

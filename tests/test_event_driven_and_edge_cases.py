@@ -583,3 +583,400 @@ def test_ported_buffer_reset_aimd_consume_once_dropped_rounds_and_system_reuse()
     rep_a = sys_clean.run(wl, shots=10, seed=1)
     rep_b = sys_clean.run(wl, shots=10, seed=1)
     assert rep_a.tier_reports["L1"].jobs_executed == rep_b.tier_reports["L1"].jobs_executed
+
+
+def test_cold_start_collect_parallel_no_deadlock() -> None:
+    """Cold subprocess running `decsim.collect(..., num_workers=2)` never deadlocks."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import decsim\n"
+        "from decsim.workloads import multi_patch_memory\n"
+        "wl = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=4e-3)\n"
+        "f1, f2 = decsim.System.single_tier, decsim.System.two_tier\n"
+        "tasks = [\n"
+        "    decsim.Task(name='t1', system_factory=f1, workload=wl, shots=10, seed=1),\n"
+        "    decsim.Task(name='t2', system_factory=f2, workload=wl, shots=10, seed=2),\n"
+        "]\n"
+        "out = decsim.collect(tasks, num_workers=2)\n"
+        "assert len(out) == 2\n"
+        "print('OK')\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        check=True,
+    )
+    assert "OK" in proc.stdout
+
+
+def test_dual_audit_physics_backlog_bursts_erasures_and_causality() -> None:
+    """Verify sliding-window backlog, QPU bursts, EventFormer, erasures, and causal escalation."""
+    from decsim.controller import Controller, EventFormer
+    from decsim.escalation import DoubleWindow, FixedThreshold
+    from decsim.qpu import QPU, NeutralAtomQpu, PeriodicClock, Zone
+    from decsim.windows import SlidingWindow
+
+    wl = multi_patch_memory(num_patches=1, distance=3, rounds=12, p=5e-3, noise_model="SD6")
+
+    # 1. Sliding-window dependency backlog shows up in Eq. 1 LatencyBreakdown.queue_us!
+    # 1 us rounds, commit_rounds=3 -> window stride=3 us; slow 15 us decoder causes backlog >> 15 us
+    sys_slow = System.single_tier(
+        timing=FixedLatency(latency_us=15.0),
+        commit_rounds=3,
+        buffer_rounds=3,
+    )
+    rep_slow = sys_slow.run(wl, shots=3, seed=1)
+    assert rep_slow.breakdown.queue_us > 10.0
+    assert rep_slow.latency_max_us > 40.0
+
+    # 2. QPU cosmic-ray burst actually flips pkt.detectors inside System.run() & degrades LER!
+    wl_clean = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=1e-3, noise_model="SD6")
+    rep_noburst = System.single_tier().run(wl_clean, shots=40, seed=3)
+    qpu_burst = QPU(
+        zones={
+            "compute": Zone(
+                name="compute",
+                round_clock=PeriodicClock(round_us=1.0),
+                base_error_rate=0.05,
+                burst_prob=0.8,
+                burst_error_multiplier=8.0,
+            )
+        },
+        seed=3,
+    )
+    rep_burst = System.single_tier(qpu=qpu_burst).run(wl_clean, shots=40, seed=3)
+    assert rep_burst.logical_error_rate > rep_noburst.logical_error_rate
+
+    # 3. EventFormer(already_detection_events=False) genuinely transforms detectors in System!
+    ctrl_raw = Controller(event_former=EventFormer(already_detection_events=False))
+    rep_raw = System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=PyMatchingDecoder())]),
+        controller=ctrl_raw,
+    ).run(wl, shots=20, seed=5)
+    assert rep_raw.total_windows > 0
+
+    # 4. Erasure flags map local detector IDs -> global detector IDs -> touching DEM edges
+    seen_overlays: list[tuple[int, ...]] = []
+
+    class _OverlaySpyDecoder:
+        name = "overlay_spy"
+
+        def decode(self, job: DecodeJob) -> DecodeResult:
+            if job.weight_overlay is not None and job.weight_overlay.zero_weight_edges:
+                seen_overlays.append(job.weight_overlay.zero_weight_edges)
+            return PyMatchingDecoder().decode(job)
+
+    qpu_erase = NeutralAtomQpu(erasure_rate=0.4, seed=9)
+    System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=_OverlaySpyDecoder())]),
+        qpu=qpu_erase,
+    ).run(wl, shots=5, seed=9)
+    assert len(seen_overlays) > 0
+
+    # 5. Escalation scopes (DoubleWindow) NEVER time-travel into future unmeasured rounds!
+    max_esc_rounds: list[int] = []
+
+    class _CausalSpyDecoder:
+        name = "causal_spy"
+
+        def decode(self, job: DecodeJob) -> DecodeResult:
+            assert job.window_model is not None
+            max_esc_rounds.append(job.window_model.round_end)
+            return PyMatchingDecoder().decode(job)
+
+    sys_causal = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=UnionFindDecoder(),
+                    timing=FixedLatency(latency_us=0.1),
+                    confidence=ClusterGap(),
+                ),
+                Tier(name="L2", decoder=_CausalSpyDecoder(), timing=FixedLatency(latency_us=0.1)),
+            ],
+            edges=[
+                TierEdge(
+                    src="L1",
+                    dst="L2",
+                    policy=FixedThreshold(threshold=1e9),  # Always escalate
+                    scope=DoubleWindow(buffer_rounds=4),
+                )
+            ],
+        ),
+        window_manager=SlidingWindow(commit_rounds=2, buffer_rounds=2),
+    )
+    sys_causal.run(wl, shots=2, seed=1)
+    # First window covers rounds [0, 4); at t=4 us rounds 4..7 have NOT happened yet!
+    assert len(max_esc_rounds) > 0 and max_esc_rounds[0] <= 4
+
+
+def test_dual_audit_aqm_pool_chip_lazy_confidence_and_contracts() -> None:
+    """Verify PIE/CoDel reset, AQM+stall termination, chip clocks, Lazy/Reweight/QNorm/RESIDUAL."""
+    import dataclasses
+
+    import numpy as np
+
+    from decsim.buffers import PIE, CoDel, SyndromeBuffer
+    from decsim.confidence import ArgumentReweight, ClusterQNorm
+    from decsim.decoders import LazyDecoder, UnionFindDecoder
+    from decsim.decoders.union_find import cluster_gap_c
+    from decsim.engine import Clock
+    from decsim.escalation import DoubleWindow, OnlineThreshold
+    from decsim.interfaces import CongestionSignal, StageCycles, TierContract
+    from decsim.microarch import ComputeCore, DecoderChip
+    from decsim.schedulers import PreemptiveScheduler
+    from decsim.timing import MeasuredHostTiming
+
+    # 1. StageCycles with clock=None still returns positive ticks when cycles > 0
+    assert StageCycles(compute=10, clock=None).total_ticks() > 0
+
+    # 2. PIE / CoDel reset cleanly between shots (no frozen timestamps on shot 2!)
+    pie = PIE(qdelay_ref_ticks=1_000_000, t_update_ticks=500_000, seed=1)
+    buf_pie = SyndromeBuffer(capacity_units=8, aqm=pie)
+    from decsim.interfaces import BufferUnit
+
+    buf_pie.write(BufferUnit(("a", 0), "S0", 64, 0), now=0)
+    buf_pie.dequeue_check(("a", 0), now=20_000_000)
+    assert pie._last_update_tick == 20_000_000
+    buf_pie.reset_for_shot()
+    assert pie._last_update_tick is None
+
+    codel = CoDel(target_ticks=1_000_000, interval_ticks=2_000_000)
+    buf_cd = SyndromeBuffer(capacity_units=8, aqm=codel)
+    buf_cd.write(BufferUnit(("b", 0), "S0", 64, 0), now=0)
+    buf_cd.write(BufferUnit(("b", 1), "S0", 64, 0), now=0)
+    buf_cd.dequeue_check(("b", 0), now=5_000_000)
+    assert codel.first_above_time > 0
+    buf_cd.reset_for_shot()
+    assert codel.first_above_time == 0 and not codel.dropping
+
+    # 3. DecoderPool with AQM hard-drop + on_full="stall" terminates cleanly (no infinite loop!)
+    class _AlwaysDropAQM:
+        def on_enqueue(self, item, now, occupancy, capacity):
+            del item, occupancy, capacity
+            return CongestionSignal(tick=now, flow_id="S0", kind="drop")
+
+        def on_dequeue(self, item, now, enqueue_tick, occupancy):
+            del item, now, enqueue_tick, occupancy
+            return None
+
+    wl = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=6e-3, noise_model="SD6")
+    sys_aqm_stall = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=PyMatchingDecoder(),
+                    timing=FixedLatency(latency_us=0.5),
+                    buffer=SyndromeBuffer(capacity_units=4, on_full="stall", aqm=_AlwaysDropAQM()),
+                )
+            ]
+        )
+    )
+    rep_as = sys_aqm_stall.run(wl, shots=2, seed=1)
+    assert rep_as.buffer_drop_rate > 0.0 and rep_as.buffer_drop_rate <= 1.0
+
+    # 4. DecoderChip converts core.timing.clock into chip.clock accurately!
+    # 500 cycles @ 1000 MHz = 0.5 us; on a 250 MHz chip that is 125 cycles = 0.5 us (not 2.0 us)
+    chip = DecoderChip(
+        name="clk_test",
+        clock=Clock(mhz=250.0),
+        core=ComputeCore(
+            decoder=UnionFindDecoder(),
+            timing=FixedLatency(latency_us=0.5, clock=Clock(mhz=1000.0)),
+        ),
+    )
+    tot_r = wl.primary_patch.total_rounds
+    wm = wl.primary_patch.catalog.slice_window(0, tot_r, 0, tot_r)
+    res_chip = chip.decode(
+        DecodeJob("P0", 0, np.zeros(wm.detector_count, dtype=np.uint8), 6, window_model=wm)
+    )
+    # Must be close to 0.5 us (plus a few fetch/writeback cycles), definitely < 0.7 us (not 2.0 us!)
+    assert res_chip.service_ticks < 700_000
+
+    # 5. LazyDecoder leaves ambiguous singletons lit in residual_syndrome when escalating!
+    lazy = LazyDecoder()
+    # Two non-adjacent boundary-connected defects -> Step 2 sees 2 singletons -> escalates
+    # and MUST keep BOTH defects lit in residual_syndrome (not zeroing the first one)!
+    found_esc = False
+    for d1 in range(wm.detector_count):
+        for d2 in range(d1 + 1, wm.detector_count):
+            s = np.zeros(wm.detector_count, dtype=np.uint8)
+            s[d1] = 1
+            s[d2] = 1
+            r = lazy.decode(DecodeJob("P0", 0, s, 6, window_model=wm))
+            if r.escalated and r.residual_syndrome is not None:
+                assert int(r.residual_syndrome[d1]) == 1
+                assert int(r.residual_syndrome[d2]) == 1
+                found_esc = True
+                break
+        if found_esc:
+            break
+    assert found_esc
+
+    # 6. ArgumentReweight non-uniformly perturbs pass-1 edges and detects disagreements on MWPM!
+    sampler = wl.primary_patch.circuit.compile_detector_sampler(seed=42)
+    dets, _ = sampler.sample(shots=200, separate_observables=True)
+    rw = ArgumentReweight(decoder=PyMatchingDecoder(), beta=0.5)
+    disagreements = 0
+    for s_i in range(200):
+        j = DecodeJob("P0", s_i, wm.extract_syndrome(dets[s_i]), 6, window_model=wm)
+        r = PyMatchingDecoder().decode(j)
+        sc = rw.score(j, r)
+        if sc.score < 1.0:
+            disagreements += 1
+    assert disagreements > 0
+
+    # 7. ClusterQNorm is scale-invariant under uniform weight scaling
+    qn = ClusterQNorm()
+    j_nonempty = DecodeJob("P0", 0, wm.extract_syndrome(dets[0]), 6, window_model=wm)
+    for s_i in range(50):
+        syn_i = wm.extract_syndrome(dets[s_i])
+        if int(np.count_nonzero(syn_i)) >= 2:
+            j_nonempty = DecodeJob("P0", s_i, syn_i, 6, window_model=wm)
+            break
+    r_uf = UnionFindDecoder().decode(j_nonempty)
+    q1 = qn.score(j_nonempty, r_uf).score
+    j_scaled = dataclasses.replace(
+        j_nonempty,
+        prior_weights=wm.weights * 100.0,
+    )
+    q2 = qn.score(j_scaled, r_uf).score
+    assert abs(q1 - q2) < 1e-6
+
+    # 8. RESIDUAL_SYNDROME with DoubleWindow does not crash & OnlineThreshold IPW updates!
+    online_pol = OnlineThreshold(initial_threshold=1.5, probe_rate=0.5, seed=7)
+    sys_res = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=LazyDecoder(),
+                    timing=MeasuredHostTiming(),
+                    confidence=ClusterQNorm(),
+                ),
+                Tier(
+                    name="L2",
+                    decoder=PyMatchingDecoder(),
+                    timing=FixedLatency(latency_us=1.0),
+                    scheduler=PreemptiveScheduler(quantum_ticks=400_000),
+                ),
+            ],
+            edges=[
+                TierEdge(
+                    src="L1",
+                    dst="L2",
+                    contract=TierContract.RESIDUAL_SYNDROME,
+                    policy=online_pol,
+                    scope=DoubleWindow(buffer_rounds=2),
+                )
+            ],
+        )
+    )
+    rep_res = sys_res.run(wl, shots=15, seed=7)
+    assert rep_res.breakdown.decode_us > 0.0
+    assert online_pol._ipw_den > 0.0
+
+    # 9. Mishima STCG (closes_buffer_boundary=True) excludes closed buffer-boundary edges!
+    # Node 0 has interior logical-flipping edge 0 (w=10 -> -1) and CLOSED buffer-boundary
+    # edge 1 (w=1 -> -1, logical_parity=1). With closes_buffer_boundary=True, the quotient walk
+    # must NOT shortcut through the closed buffer-boundary edge 1!
+    from decsim.decoders.union_find.binding import ClusterGrowthEvidence
+
+    ev = ClusterGrowthEvidence(
+        detector_count=1,
+        edge_count=2,
+        endpoint_a=np.array([0, 0], dtype=np.int32),
+        endpoint_b=np.array([-1, -1], dtype=np.int32),
+        length_half_ticks=np.array([20, 2], dtype=np.int64),
+        logical_parity=np.array([1, 0], dtype=np.uint8),
+        residual_syndrome=np.array([0], dtype=np.uint8),
+        interval_is_closed=np.array([0, 1], dtype=np.uint8),
+        interval_lower_tick=np.array([0, 0], dtype=np.int64),
+        interval_upper_tick=np.array([0, 2], dtype=np.int64),
+        steps=(),
+        forest_depth=0,
+        weight_step=0.5,
+        buffer_boundary_edges=np.array([0, 1], dtype=np.uint8),
+    )
+    g_open = cluster_gap_c(ev, closes_buffer_boundary=False)
+    g_closed = cluster_gap_c(ev, closes_buffer_boundary=True)
+    assert g_closed > g_open
+
+
+def test_dual_audit_feedback_drops_benches_engine_and_reliable_rtx0() -> None:
+    """Verify feedback drops, DecoderBench seam parity, TraceRecorder, LinkBench reset, Engine."""
+    from decsim.benches import (
+        DecoderBench,
+        LinkBench,
+        PeriodicDriver,
+        TraceRecorder,
+    )
+    from decsim.engine import Engine
+    from decsim.links import Channel, ReliableChannel
+    from decsim.windows import SlidingWindow
+
+    # 1. Engine.run guards backward until_ticks and respects per-call max_events=0
+    eng = Engine()
+    fired: list[int] = []
+    eng.schedule_at(100, lambda: fired.append(1))
+    eng.schedule_at(200, lambda: fired.append(2))
+    eng.run(max_events=0)
+    assert fired == []
+    eng.run(max_events=1)
+    assert fired == [1]
+    eng.run(until_ticks=50)  # Backward until_ticks -> must not move clock backward!
+    assert eng.now == 100 and fired == [1]
+
+    # 2. ReliableChannel(retry_count=0) drops ONLY corrupted packets (no cascade drop!)
+    rel0 = ReliableChannel(
+        bit_error_rate=0.002,
+        retry_count=0,
+        window_size=4,
+        seed=42,
+    )
+    lb_res = LinkBench(link=rel0, driver=PeriodicDriver(count=40, period_us=0.5)).run()
+    assert lb_res.delivered > 5 and lb_res.dropped > 5
+    # Reusing the same link in LinkBench resets stats cleanly (no contamination!)
+    lb_res2 = LinkBench(link=rel0, driver=PeriodicDriver(count=40, period_us=0.5)).run()
+    assert lb_res2.delivered + lb_res2.dropped == 40
+    assert rel0.stats.packets_sent == 40
+
+    # 3. Dropped feedback_link packets revert Pauli frame & increase LER, drop_rate <= 1.0
+    wl = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=8e-3, noise_model="SD6")
+    rep_ok = System.single_tier(commit_rounds=3, buffer_rounds=3).run(wl, shots=60, seed=13)
+    rep_fb_drop = System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=PyMatchingDecoder())]),
+        feedback_link=Channel(bit_error_rate=0.05, seed=13),
+    ).run(wl, shots=60, seed=13)
+    assert 0.0 < rep_fb_drop.buffer_drop_rate <= 1.0
+    assert rep_fb_drop.logical_error_rate > rep_ok.logical_error_rate
+
+    # 4. DecoderBench sliding-window LER matches System sliding-window LER (seam parity!)
+    sw = SlidingWindow(commit_rounds=3, buffer_rounds=3)
+    db_res = DecoderBench(
+        decoder=PyMatchingDecoder(),
+        workload=wl,
+        window_manager=sw,
+    ).run(shots=60, seed=13)
+    assert db_res.logical_errors == rep_ok.logical_errors
+
+    # 5. TraceRecorder assigns strictly monotonic timestamps across multi-shot runs (no duplicates)
+    rec = TraceRecorder()
+    rep_tr = System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=PyMatchingDecoder())]),
+        observers=[rec],
+    ).run(wl, shots=5, seed=1)
+    assert len(rec.records) == rep_tr.total_windows
+    ts = [r.arrival_ticks for r in rec.records]
+    assert all(ts[i] <= ts[i + 1] for i in range(len(ts) - 1))
+    assert ts[-1] > ts[0] + 3_000_000

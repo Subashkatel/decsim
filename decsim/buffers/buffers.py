@@ -106,6 +106,8 @@ class SyndromeBuffer:
         self._occupancy_hist.clear()
         self.signals.clear()
         self._signal_cursor = 0
+        if hasattr(self.aqm, "reset"):
+            self.aqm.reset()
         if self.spill_target is not None:
             self.spill_target.reset_for_shot()
 

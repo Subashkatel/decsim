@@ -21,6 +21,9 @@ from decsim.interfaces import CongestionSignal
 class NoAQM:
     """Pass-through AQM policy that never drops or ECN-marks."""
 
+    def reset(self) -> None:
+        """Reset per-shot internal state."""
+
     def on_enqueue(
         self, item: Any, now: int, occupancy: int, capacity: int
     ) -> CongestionSignal | None:
@@ -37,7 +40,7 @@ class NoAQM:
 
 
 class TailDrop:
-    """Threshold drop or ECN marking when buffer occupancy hits capacity."""
+    """Threshold drop or ECN marking when buffer occupancy reaches a fraction."""
 
     def __init__(
         self,
@@ -51,6 +54,9 @@ class TailDrop:
         self.ecn_mode = ecn_mode
         self.drops: int = 0
         self.marks: int = 0
+
+    def reset(self) -> None:
+        """Reset per-shot internal state (counters preserved)."""
 
     def on_enqueue(
         self, item: Any, now: int, occupancy: int, capacity: int
@@ -122,6 +128,14 @@ class PIE:
         self.marks: int = 0
         self.updates: int = 0
 
+    def reset(self) -> None:
+        """Reset per-shot PIE timestamps and probability state."""
+        self.drop_prob = 0.0
+        self.qdelay_old_ticks = 0.0
+        self.current_qdelay_ticks = 0.0
+        self.burst_allowance_ticks = self.max_burst_ticks
+        self._last_update_tick = None
+
     def _scale_delta(self, delta: float) -> float:
         """RFC 8033 Sec. 4.2 auto-tuning scaling of probability step."""
         p = self.drop_prob
@@ -187,16 +201,8 @@ class PIE:
         self, item: Any, now: int, occupancy: int, capacity: int
     ) -> CongestionSignal | None:
         """Probabilistically ECN-mark or drop on arrival per RFC 8033."""
+        del capacity
         flow_id = getattr(item, "stream_id", getattr(item, "flow_id", 0))
-        if occupancy >= capacity:
-            self.drops += 1
-            return CongestionSignal(
-                tick=now,
-                flow_id=flow_id,
-                kind="drop",
-                sojourn_ticks=int(self.current_qdelay_ticks),
-                occupancy=occupancy,
-            )
         if (
             self.burst_allowance_ticks > 0
             or (self.current_qdelay_ticks < 0.5 * self.qdelay_ref_ticks and self.drop_prob < 0.2)
@@ -263,6 +269,14 @@ class CoDel:
         self.drops: int = 0
         self.marks: int = 0
 
+    def reset(self) -> None:
+        """Reset per-shot CoDel sojourn and drop-schedule timestamps."""
+        self.first_above_time = 0
+        self.drop_next = 0
+        self.count = 0
+        self.last_count = 0
+        self.dropping = False
+
     def _control_law(self, t: int) -> int:
         """RFC 8289 Sec. 4.3 control law: t + interval / sqrt(count)."""
         denom = math.sqrt(max(1, self.count))
@@ -271,11 +285,8 @@ class CoDel:
     def on_enqueue(
         self, item: Any, now: int, occupancy: int, capacity: int
     ) -> CongestionSignal | None:
-        """CoDel acts on dequeue; only hard-drops if physically full."""
-        if occupancy >= capacity:
-            flow_id = getattr(item, "stream_id", getattr(item, "flow_id", 0))
-            self.drops += 1
-            return CongestionSignal(tick=now, flow_id=flow_id, kind="drop", occupancy=occupancy)
+        """CoDel acts strictly on dequeue; physical overflow is handled by the buffer."""
+        del item, now, occupancy, capacity
         return None
 
     def on_dequeue(

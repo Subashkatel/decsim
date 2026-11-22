@@ -225,12 +225,12 @@ def precision_normalized_ler(
     distance: int,
     rounds: int,
 ) -> float:
-    """Per-logical-cycle (`d` rounds) precision-normalized logical error rate."""
+    """Per-logical-cycle (`d` rounds) mod-2 parity LER: 0.5*(1 - (1 - 2*LER)^(1/N))."""
     if rounds <= 0 or distance <= 0:
         raise ValueError("distance and rounds must be > 0")
-    if ler >= 1.0:
-        return 1.0
+    if ler >= 0.5:
+        return 0.5
     if ler <= 0.0:
         return 0.0
     logical_cycles = rounds / float(distance)
-    return 1.0 - (1.0 - ler) ** (1.0 / max(1e-9, logical_cycles))
+    return 0.5 * (1.0 - (1.0 - 2.0 * ler) ** (1.0 / max(1e-9, logical_cycles)))

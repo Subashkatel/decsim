@@ -71,13 +71,19 @@ class Distillation15To1:
         self.p_in = p_in
         self.cycle_ticks = cycle_ticks
         self.buffer_capacity = max(1, buffer_capacity)
-        self.ready_states = min(self.buffer_capacity, max(0, initial_states))
+        self._initial_states = min(self.buffer_capacity, max(0, initial_states))
+        self.ready_states = self._initial_states
         self._rng = np.random.default_rng(seed)
         self._last_prod_tick: int = 0
         self.states_produced: int = self.ready_states
         self.states_consumed: int = 0
         self.failed_attempts: int = 0
         self.total_wait_ticks: int = 0
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot distillation clock & buffer level between shots."""
+        self._last_prod_tick = 0
+        self.ready_states = self._initial_states
 
     @property
     def output_error_rate(self) -> float:

@@ -107,28 +107,49 @@ class PerfettoTraceObserver:
         """Handle one timestamped simulation event (spans, counters, flows, chip stages)."""
         if not self._can_append():
             return
+        pid = int(data.get("shot", 0)) + 1
         # Counter events: `counter:buffer_occupancy`, `counter:queue_depth`
         if kind.startswith("counter:"):
             c_name = kind.split(":", 1)[1]
-            vals = {k: v for k, v in data.items() if isinstance(v, (int, float))}
-            self.record_counter(c_name, tick, vals)
+            vals = {k: v for k, v in data.items() if isinstance(v, (int, float)) and k != "shot"}
+            self._events.append(
+                {
+                    "name": c_name,
+                    "cat": "counter",
+                    "ph": "C",
+                    "ts": ticks_to_us(tick),
+                    "pid": pid,
+                    "args": vals,
+                }
+            )
             return
 
         # Causal flow arrows: `flow_start` / `flow_end`
         if kind == "flow_start":
-            self.record_flow_start(
-                data.get("flow_id", 0),
-                tick,
-                str(data.get("lane", "system")),
-                str(data.get("name", "qec_flow")),
+            self._events.append(
+                {
+                    "name": str(data.get("name", "qec_flow")),
+                    "cat": "flow",
+                    "ph": "s",
+                    "id": str(data.get("flow_id", 0)),
+                    "ts": ticks_to_us(tick),
+                    "pid": pid,
+                    "tid": self._tid_for(str(data.get("lane", "system"))),
+                }
             )
             return
         if kind == "flow_end":
-            self.record_flow_end(
-                data.get("flow_id", 0),
-                tick,
-                str(data.get("lane", "system")),
-                str(data.get("name", "qec_flow")),
+            self._events.append(
+                {
+                    "name": str(data.get("name", "qec_flow")),
+                    "cat": "flow",
+                    "ph": "f",
+                    "bp": "e",
+                    "id": str(data.get("flow_id", 0)),
+                    "ts": ticks_to_us(tick),
+                    "pid": pid,
+                    "tid": self._tid_for(str(data.get("lane", "system"))),
+                }
             )
             return
 
@@ -145,7 +166,7 @@ class PerfettoTraceObserver:
                     "ph": "X",
                     "ts": ts_us,
                     "dur": ticks_to_us(int(dur_ticks)),
-                    "pid": 1,
+                    "pid": pid,
                     "tid": tid,
                     "args": scalar_args,
                 }
@@ -161,7 +182,7 @@ class PerfettoTraceObserver:
                     "ph": "i",
                     "s": "t",
                     "ts": ts_us,
-                    "pid": 1,
+                    "pid": pid,
                     "tid": tid,
                     "args": scalar_args,
                 }
@@ -174,7 +195,7 @@ class PerfettoTraceObserver:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the complete Perfetto JSON document dictionary."""
-        return {"traceEvents": list(self._events), "displayTimeUnit": "ns"}
+        return {"traceEvents": list(self._events), "displayTimeUnit": "us"}
 
     def write_json(self, path: str | Path) -> Path:
         """Write Perfetto trace JSON to `path`."""

@@ -86,8 +86,8 @@ class PinballPredecoder:
         self.hp_invocations: int = 0
         self.local_resolves: int = 0
 
-    def predecode(self, job: DecodeJob) -> tuple[DecodeResult, int, Clock, float]:
-        """Run Pinball pre-decode; return `(result, cycles, active_clock, power_mw)`."""
+    def predecode(self, job: DecodeJob) -> DecodeResult:
+        """Run Pinball DVFS pre-decode and return `DecodeResult` with `StageCycles`."""
         is_hp = job.defect_weight > self.hp_defect_threshold
         if is_hp:
             self.hp_invocations += 1
@@ -100,7 +100,20 @@ class PinballPredecoder:
         res = self._lazy.decode(job)
         if not res.escalated and res.converged:
             self.local_resolves += 1
-        return res, self.pipeline_stages, clk, mw
+        stages = StageCycles(
+            compute=self.pipeline_stages,
+            writeback=1,
+            clock=clk,
+            evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
+        )
+        ticks = stages.total_ticks()
+        return dataclasses.replace(
+            res,
+            service_ticks=ticks,
+            stage_cycles=stages,
+            energy_pj=mw * (ticks / 1_000.0),
+            tier_name=self.name,
+        )
 
 
 class PromatchPredecoder:
@@ -108,49 +121,91 @@ class PromatchPredecoder:
 
     name = "promatch"
 
-    def __init__(self, *, match_cycles: int = 3, max_local_defects: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        match_cycles: int = 3,
+        max_local_defects: int = 4,
+        clock: Clock | None = None,
+        power_mw: float = 5.0,
+    ) -> None:
         self.match_cycles = max(1, match_cycles)
         self.max_local_defects = max_local_defects
-        self._lazy = LazyDecoder()
-        self.local_resolves: int = 0
-
-    def predecode(self, job: DecodeJob) -> tuple[DecodeResult, int, Clock | None, float]:
-        """Resolve sparse patterns locally in `match_cycles`, else pass to core."""
-        if job.defect_weight > self.max_local_defects:
-            n_obs = job.window_model.observable_count if job.window_model is not None else 1
-            return (
-                DecodeResult(
-                    logical_flips=tuple(0 for _ in range(n_obs)),
-                    converged=False,
-                    escalated=True,
-                ),
-                self.match_cycles,
-                None,
-                5.0,
-            )
-        res = self._lazy.decode(job)
-        if not res.escalated and res.converged:
-            self.local_resolves += 1
-        return res, self.match_cycles, None, 5.0
-
-
-class LazyPredecoder:
-    """Single-cycle hardware wrapper around Delfosse `LazyDecoder`."""
-
-    name = "lazy_hw"
-
-    def __init__(self, *, cycles: int = 2, power_mw: float = 4.0) -> None:
-        self.cycles = max(1, cycles)
+        self.clock = clock or FRIDGE_CLOCK_250MHZ
         self.power_mw = power_mw
         self._lazy = LazyDecoder()
         self.local_resolves: int = 0
 
-    def predecode(self, job: DecodeJob) -> tuple[DecodeResult, int, Clock | None, float]:
-        """Run hardware Lazy pre-decode."""
+    def predecode(self, job: DecodeJob) -> DecodeResult:
+        """Resolve sparse patterns locally in `match_cycles`, else signal escalation."""
+        stages = StageCycles(
+            compute=self.match_cycles,
+            writeback=1,
+            clock=self.clock,
+            evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
+        )
+        ticks = stages.total_ticks()
+        energy = self.power_mw * (ticks / 1_000.0)
+        if job.defect_weight > self.max_local_defects:
+            n_obs = job.window_model.observable_count if job.window_model is not None else 1
+            return DecodeResult(
+                logical_flips=tuple(0 for _ in range(n_obs)),
+                converged=False,
+                escalated=True,
+                service_ticks=ticks,
+                stage_cycles=stages,
+                energy_pj=energy,
+                tier_name=self.name,
+            )
         res = self._lazy.decode(job)
         if not res.escalated and res.converged:
             self.local_resolves += 1
-        return res, self.cycles, None, self.power_mw
+        return dataclasses.replace(
+            res,
+            service_ticks=ticks,
+            stage_cycles=stages,
+            energy_pj=energy,
+            tier_name=self.name,
+        )
+
+
+class LazyPredecoder:
+    """Hardware wrapper around Delfosse `LazyDecoder` satisfying `PreDecoder`."""
+
+    name = "lazy_hw"
+
+    def __init__(
+        self,
+        *,
+        cycles: int = 2,
+        power_mw: float = 4.0,
+        clock: Clock | None = None,
+    ) -> None:
+        self.cycles = max(1, cycles)
+        self.power_mw = power_mw
+        self.clock = clock or FRIDGE_CLOCK_250MHZ
+        self._lazy = LazyDecoder()
+        self.local_resolves: int = 0
+
+    def predecode(self, job: DecodeJob) -> DecodeResult:
+        """Run hardware Lazy pre-decode and return `DecodeResult` with `StageCycles`."""
+        res = self._lazy.decode(job)
+        if not res.escalated and res.converged:
+            self.local_resolves += 1
+        stages = StageCycles(
+            compute=self.cycles,
+            writeback=1,
+            clock=self.clock,
+            evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
+        )
+        ticks = stages.total_ticks()
+        return dataclasses.replace(
+            res,
+            service_ticks=ticks,
+            stage_cycles=stages,
+            energy_pj=self.power_mw * (ticks / 1_000.0),
+            tier_name=self.name,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -488,11 +543,14 @@ class DecoderChip:
         active_clock = self.clock
         active_mw = self.footprint.total_mw
 
-        # Stage 1: optional pre-decoder fast path (Pinball DVFS / Promatch / Lazy)
+        # Stage 1: optional PreDecoder fast path (supports built-in & custom PreDecoder!)
         if self.predecoder is not None:
-            pre_res, pre_cycles, pre_clk, pre_mw = self.predecoder.predecode(job)
-            if pre_clk is not None:
-                active_clock = pre_clk
+            pre_res = self.predecoder.predecode(job)
+            pre_sc = pre_res.stage_cycles
+            pre_cycles = pre_sc.compute if pre_sc is not None else 1
+            pre_clk = (
+                pre_sc.clock if (pre_sc is not None and pre_sc.clock is not None) else active_clock
+            )
             if not pre_res.escalated and pre_res.converged:
                 self.predecoder_hits += 1
                 self._prev_compute_cycles = pre_cycles
@@ -500,11 +558,13 @@ class DecoderChip:
                     fetch=fetch_c,
                     compute=pre_cycles,
                     writeback=1,
-                    clock=active_clock,
+                    clock=pre_clk,
                     evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
                 )
                 ticks = stages.total_ticks()
-                energy_pj = pre_mw * (ticks / 1_000.0)
+                energy_pj = (
+                    pre_res.energy_pj if pre_res.energy_pj > 0.0 else active_mw * (ticks / 1_000.0)
+                )
                 return dataclasses.replace(
                     pre_res,
                     service_ticks=ticks,
@@ -512,19 +572,35 @@ class DecoderChip:
                     tier_name=self.name,
                     energy_pj=energy_pj,
                 )
-            fetch_c += pre_cycles
+            # Predecoder miss: charge predecode check time converted into main chip clock
+            pre_ticks = pre_clk.cycles_to_ticks(pre_cycles)
+            fetch_c += max(1, int(math.ceil(pre_ticks / active_clock.period_ticks)))
 
         # Stage 2: on-chip memory access cost (bank conflicts & RAW hazards)
         lit_addrs = [int(i) for i in np.flatnonzero(job.syndrome)]
         mem_cost = self.memory.estimate_access(lit_addrs)
 
-        # Stage 3: main compute core + decoupled timing model
+        # Stage 3: main compute core + decoupled timing model (respects core.timing.clock!)
         core_res = self.core.decoder.decode(job)
         overlap_mem = False
         if self.core.timing is not None:
             base_stages = self.core.timing.estimate(job, core_res)
-            compute_c = max(self.core.ii_cycles, base_stages.compute + self.core.pipe_depth)
-            conf_c = base_stages.confidence
+            src_clk = base_stages.clock if base_stages.clock is not None else active_clock
+            if src_clk.period_ticks != active_clock.period_ticks:
+                base_comp_c = int(
+                    math.ceil(
+                        src_clk.cycles_to_ticks(base_stages.compute) / active_clock.period_ticks
+                    )
+                )
+                conf_c = int(
+                    math.ceil(
+                        src_clk.cycles_to_ticks(base_stages.confidence) / active_clock.period_ticks
+                    )
+                )
+            else:
+                base_comp_c = base_stages.compute
+                conf_c = base_stages.confidence
+            compute_c = max(self.core.ii_cycles, base_comp_c + self.core.pipe_depth)
             spill_t = base_stages.memory_spill_ticks
             overlap_mem = base_stages.overlap_memory
             ev = base_stages.evidence

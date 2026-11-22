@@ -60,9 +60,12 @@ class PauliFrame:
         # (patch_id, window_id) -> committed flips & finalized status
         self._window_flips: dict[tuple[object, int], tuple[int, ...]] = {}
         self._finalized: set[tuple[object, int]] = set()
-        # patch_id -> latest window_id crossed by a non-Clifford T-barrier
-        self._crossed_barrier_window: dict[object, int] = {}
+        # patch_id -> set of window_ids crossed by a non-Clifford T-barrier
+        self._crossed_barrier_windows: dict[object, set[int]] = {}
         self.stats = PauliFrameStats()
+
+    def _is_barrier_crossed(self, patch_id: object, window_id: int) -> bool:
+        return window_id in self._crossed_barrier_windows.get(patch_id, ())
 
     def _claim_write_port(self, now: int) -> int:
         best_idx = min(range(len(self._port_free)), key=lambda i: self._port_free[i])
@@ -115,8 +118,7 @@ class PauliFrame:
             self._window_flips[key] = f_tuple
             if any(delta):
                 self.stats.repair_deltas += 1
-                barrier_w = self._crossed_barrier_window.get(patch_id, -1)
-                if window_id <= barrier_w:
+                if self._is_barrier_crossed(patch_id, window_id):
                     self.stats.barrier_violations += 1
                     self.stats.total_rollback_ticks += self.rollback_penalty_ticks
                 else:
@@ -151,8 +153,7 @@ class PauliFrame:
         violated = False
         if any(d_tuple):
             self.stats.repair_deltas += 1
-            barrier_w = self._crossed_barrier_window.get(patch_id, -1)
-            if window_id <= barrier_w:
+            if self._is_barrier_crossed(patch_id, window_id):
                 violated = True
                 self.stats.barrier_violations += 1
                 self.stats.total_rollback_ticks += self.rollback_penalty_ticks
@@ -165,24 +166,26 @@ class PauliFrame:
         patch_id: object,
         up_to_window_id: int,
         *,
+        window_ids: Sequence[int] | None = None,
         stall_ticks: int = 0,
     ) -> bool:
-        """Record a non-Clifford T-gate barrier on `patch_id` through `up_to_window_id`.
+        """Record a non-Clifford T-gate barrier on `patch_id`.
 
-        Returns True if all windows `<= up_to_window_id` are already finalized,
-        False if any window is still provisional (meaning the barrier crossed
-        speculatively or had to stall).
+        When `window_ids` is supplied (e.g. non-monotonic `ParallelWindow` IDs),
+        marks those exact window IDs as barrier-crossed; otherwise marks
+        `0..up_to_window_id`. Returns True iff every crossed window is finalized.
         """
         self.stats.barrier_checks += 1
-        prev_b = self._crossed_barrier_window.get(patch_id, -1)
-        if up_to_window_id > prev_b:
-            self._crossed_barrier_window[patch_id] = up_to_window_id
+        targets = (
+            tuple(int(w) for w in window_ids)
+            if window_ids is not None
+            else tuple(range(up_to_window_id + 1))
+        )
+        crossed = self._crossed_barrier_windows.setdefault(patch_id, set())
+        crossed.update(targets)
         if stall_ticks > 0:
             self.stats.barrier_stalls += 1
             self.stats.total_barrier_stall_ticks += stall_ticks
-        all_final = all(
-            (patch_id, wid) in self._finalized
-            for wid in range(up_to_window_id + 1)
-            if (patch_id, wid) in self._window_flips
-        )
-        return all_final
+        if not targets:
+            return True
+        return all((patch_id, wid) in self._finalized for wid in targets)

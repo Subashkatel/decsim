@@ -191,17 +191,48 @@ class HeavyTailConsumer:
 
 
 class TraceRecorder:
-    """Observer capturing real closed-loop `System` events for open-loop sweeps."""
+    """Observer capturing real closed-loop `System` events for open-loop sweeps.
 
-    def __init__(self, *, event_kind: str = "window_complete") -> None:
+    Automatically assigns monotonic timestamps across multi-shot `System.run()`
+    calls so replaying a recorded trace into `BufferBench`, `LinkBench`, or
+    `QueueBench` never piles multiple shots on top of `t = 0`.
+    """
+
+    def __init__(
+        self, *, event_kind: str = "window_complete", inter_shot_gap_ticks: int = 1_000_000
+    ) -> None:
         self.event_kind = event_kind
+        self.inter_shot_gap_ticks = max(1, inter_shot_gap_ticks)
         self.records: list[ArrivalEvent] = []
         self._seq: int = 0
+        self._last_shot: int | None = None
+        self._last_tick: int = -1
+        self._shot_offset: int = 0
+        self._max_tick_in_shot: int = 0
 
     def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
         """Capture matching events into portable `ArrivalEvent` records."""
-        if kind != self.event_kind and not kind.startswith("decode:"):
+        if self.event_kind.endswith("*"):
+            if not kind.startswith(self.event_kind[:-1]):
+                return
+        elif kind != self.event_kind:
             return
+
+        shot = data.get("shot")
+        if shot is not None:
+            shot_i = int(shot)
+            if self._last_shot is not None and shot_i != self._last_shot:
+                self._shot_offset += self._max_tick_in_shot + self.inter_shot_gap_ticks
+                self._max_tick_in_shot = 0
+            self._last_shot = shot_i
+        elif tick < self._last_tick:
+            self._shot_offset += self._max_tick_in_shot + self.inter_shot_gap_ticks
+            self._max_tick_in_shot = 0
+
+        self._last_tick = tick
+        if tick > self._max_tick_in_shot:
+            self._max_tick_in_shot = tick
+
         self._seq += 1
         dur = int(data.get("dur_ticks", 0))
         if dur == 0 and "latency_us" in data:
@@ -210,7 +241,7 @@ class TraceRecorder:
             ArrivalEvent(
                 seq_id=self._seq,
                 stream_id=data.get("patch", data.get("tier", "P0")),
-                arrival_ticks=tick,
+                arrival_ticks=self._shot_offset + tick,
                 size_bits=int(data.get("size_bits", 256)),
                 service_ticks=dur if dur > 0 else None,
             )

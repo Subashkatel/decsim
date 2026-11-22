@@ -1,14 +1,30 @@
-"""Syndrome round retention policies (`pin_until_landed` vs `shadow_stream`)."""
+"""Syndrome round retention policies (`pin_until_landed` vs `shadow_stream`).
+
+Supports both built-in `SyndromeBuffer` subclasses AND any minimal custom
+4-method `SyndromeBufferProtocol` implementation.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from decsim.buffers.buffers import SyndromeBuffer
 from decsim.interfaces import BufferUnit
 
 RetentionMode = Literal["pin_until_landed", "shadow_stream"]
+
+
+def _buf_release(buf: Any, key: tuple[Any, ...], now: int) -> None:
+    try:
+        buf.release(key, now=now)
+    except TypeError:
+        buf.release(key)
+
+
+def _buf_contains(buf: Any, key: tuple[Any, ...]) -> bool:
+    if hasattr(buf, "contains"):
+        return bool(buf.contains(key))
+    return True
 
 
 class RoundRetention:
@@ -17,16 +33,17 @@ class RoundRetention:
     - `pin_until_landed`: keeps rounds pinned in `primary_buffer` until every
       referencing window (including escalated L2/L3 windows) releases its hold.
     - `shadow_stream`: mirrors incoming rounds into `shadow_buffer` (e.g. host
-      DRAM) so `primary_buffer` (e.g. cryo/FPGA SRAM) releases immediately once
-      L1 finishes, while L2/L3 read from `shadow_buffer`.
+      DRAM) so `primary_buffer` releases once ALL L1 holds finish (never
+      prematurely evicting a round still pinned by an overlapping L1 window!),
+      while L2/L3 read from `shadow_buffer`.
     """
 
     def __init__(
         self,
-        primary_buffer: SyndromeBuffer,
+        primary_buffer: Any,
         *,
         mode: RetentionMode = "pin_until_landed",
-        shadow_buffer: SyndromeBuffer | None = None,
+        shadow_buffer: Any | None = None,
     ) -> None:
         if mode not in ("pin_until_landed", "shadow_stream"):
             raise ValueError(f"invalid retention mode: {mode!r}")
@@ -72,21 +89,23 @@ class RoundRetention:
             if holders is not None:
                 holders.discard(token)
             if self.mode == "shadow_stream" and holder_tier == "L1":
-                if self.primary_buffer.contains(key):
-                    self.primary_buffer.release(key, now=now)
+                # Only release primary once NO remaining L1 windows pin `key`!
+                has_l1_hold = bool(holders and any(t == "L1" for t, _ in holders))
+                if not has_l1_hold and _buf_contains(self.primary_buffer, key):
+                    _buf_release(self.primary_buffer, key, now)
                     freed += 1
                 if holders is not None and not holders:
                     self._holds.pop(key, None)
                     if self.shadow_buffer is not None:
-                        self.shadow_buffer.release(key, now=now)
+                        _buf_release(self.shadow_buffer, key, now)
             else:
                 if not holders:
                     self._holds.pop(key, None)
-                    if self.primary_buffer.contains(key):
-                        self.primary_buffer.release(key, now=now)
+                    if _buf_contains(self.primary_buffer, key):
+                        _buf_release(self.primary_buffer, key, now)
                         freed += 1
                     if self.shadow_buffer is not None:
-                        self.shadow_buffer.release(key, now=now)
+                        _buf_release(self.shadow_buffer, key, now)
         return freed
 
     def active_hold_count(self, key: tuple[Any, ...]) -> int:
@@ -96,13 +115,15 @@ class RoundRetention:
     def reset_for_shot(self) -> None:
         """Clear per-shot retention holds and reset primary/shadow buffers."""
         self._holds.clear()
-        self.primary_buffer.reset_for_shot()
-        if self.shadow_buffer is not None:
+        if hasattr(self.primary_buffer, "reset_for_shot"):
+            self.primary_buffer.reset_for_shot()
+        if self.shadow_buffer is not None and hasattr(self.shadow_buffer, "reset_for_shot"):
             self.shadow_buffer.reset_for_shot()
 
     def reset_stats(self) -> None:
         """Reset cumulative stats on primary and shadow buffers for a new run."""
         self._holds.clear()
-        self.primary_buffer.reset_stats()
-        if self.shadow_buffer is not None:
+        if hasattr(self.primary_buffer, "reset_stats"):
+            self.primary_buffer.reset_stats()
+        if self.shadow_buffer is not None and hasattr(self.shadow_buffer, "reset_stats"):
             self.shadow_buffer.reset_stats()

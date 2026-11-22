@@ -225,6 +225,15 @@ def test_all_ten_plugin_contracts_and_end_to_end_system() -> None:
     assert ok and ready == 5_000 and ring.read([("k", 0)], ready) == 6_000
     ring.release(("k", 0))
 
+    # Minimal 4-method SyndromeBufferProtocol dropped directly into BufferBench!
+    ring_bench = MyRingBuffer(cap=4)
+    rb_res = BufferBench(
+        buffer=ring_bench,
+        driver=PeriodicDriver(count=15, period_us=0.2),
+        service_us=1.0,
+    ).run()
+    assert rb_res.arrivals == 15 and rb_res.admitted > 0 and rb_res.dropped > 0
+
     b_res = BufferBench(
         buffer=SyndromeBuffer(capacity_units=8, aqm=aqm),
         driver=PeriodicDriver(count=20, period_us=0.2),
@@ -243,13 +252,27 @@ def test_all_ten_plugin_contracts_and_end_to_end_system() -> None:
     ).run()
     assert q_res.completed == 20
 
+    # Unified PreDecoder Protocol works in BOTH Tier AND DecoderChip!
+    from decsim.microarch import ComputeCore, DecoderChip, PinballPredecoder
+
+    chip_custom_pre = DecoderChip(
+        name="chip_with_custom_pre",
+        predecoder=MyPreDecoder(),
+        core=ComputeCore(decoder=dec, timing=tm),
+    )
+
     # Wire ALL custom plug-ins together into a 2-tier closed-loop System!
     hierarchy = DecodeHierarchy(
         tiers=[
             Tier(
                 name="L1", decoder=dec, timing=tm, predecoder=pre, confidence=conf, scheduler=sched
             ),
-            Tier(name="L2", decoder=dec, timing=tm, scheduler=sched),
+            Tier(
+                name="L2",
+                decoder=chip_custom_pre,
+                predecoder=PinballPredecoder(),
+                scheduler=sched,
+            ),
         ],
         edges=[TierEdge(src="L1", dst="L2", policy=esc, link=link)],
     )
@@ -268,3 +291,31 @@ def test_all_ten_plugin_contracts_and_end_to_end_system() -> None:
     assert rep.total_windows == 75
     assert len(obs.events) > 0
     assert link.sent > 0
+
+    # Minimal 4-method SyndromeBufferProtocol dropped directly into closed-loop System!
+    sys_ring = System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=dec, timing=tm)]),
+        window_manager=win,
+        syndrome_buffer=MyRingBuffer(cap=64),
+    )
+    rep_ring = sys_ring.run(wl, shots=5, seed=7)
+    assert rep_ring.num_shots == 5 and rep_ring.total_windows == 15
+
+    # Verify all 11 Protocol contracts + WindowSpec are lazily exported at top-level `decsim`
+    import decsim
+
+    for sym in (
+        "Decoder",
+        "TimingModel",
+        "PreDecoder",
+        "SyndromeBufferProtocol",
+        "AQMPolicy",
+        "WindowManagerProtocol",
+        "ConfidenceSignal",
+        "EscalationPolicy",
+        "Scheduler",
+        "LinkModel",
+        "Observer",
+        "WindowSpec",
+    ):
+        assert hasattr(decsim, sym)

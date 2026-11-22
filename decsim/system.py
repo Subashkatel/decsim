@@ -70,6 +70,45 @@ from decsim.windows.schemes import (
 from decsim.workloads.workloads import PatchStream, Workload
 
 
+def _sys_buf_has_room(buf: Any, size_bits: int) -> bool:
+    try:
+        return bool(buf.has_room(size_bits=size_bits, units=1))
+    except TypeError:
+        return bool(buf.has_room(size_bits))
+
+
+def _sys_buf_occupancy(buf: Any) -> int:
+    if hasattr(buf, "occupancy_units"):
+        return int(buf.occupancy_units)
+    store = getattr(buf, "store", None)
+    if store is not None:
+        return len(store)
+    try:
+        return len(buf)
+    except TypeError:
+        return 0
+
+
+def _erased_detectors_to_edges(
+    erased_global_dets: Sequence[int], wm: WindowErrorModel
+) -> tuple[int, ...]:
+    """Map global erased detector IDs onto local window fault/edge indices touching them."""
+    if not erased_global_dets or wm.fault_count == 0 or wm.detector_count == 0:
+        return ()
+    erased_set = set(erased_global_dets)
+    local_dets = [
+        local_i for local_i, g_id in enumerate(wm.global_detector_ids) if int(g_id) in erased_set
+    ]
+    if not local_dets:
+        return ()
+    h_csr = wm.check_matrix.tocsr()
+    edge_ids: set[int] = set()
+    for ld in local_dets:
+        cols = h_csr.indices[h_csr.indptr[ld] : h_csr.indptr[ld + 1]]
+        edge_ids.update(int(c) for c in cols)
+    return tuple(sorted(edge_ids))
+
+
 class System:
     """Closed-loop event-driven QEC systems & microarchitecture simulator."""
 
@@ -202,8 +241,10 @@ class System:
 
         logical_errors = 0
         total_windows = 0
+        total_rounds_emitted = 0
         deadline_misses = 0
-        buffer_drops = 0
+        round_drops = 0
+        window_drops = 0
         total_barrier_violations = 0
         latencies_us: list[float] = []
         breakdowns: list[LatencyBreakdown] = []
@@ -229,8 +270,10 @@ class System:
             if st["failed"]:
                 logical_errors += 1
             total_windows += st["windows"]
+            total_rounds_emitted += st["rounds_emitted"]
             deadline_misses += st["dl_misses"]
-            buffer_drops += st["drops"]
+            round_drops += st["round_drops"]
+            window_drops += st["window_drops"]
             total_stall_ticks += st["stall_ticks"]
             total_barrier_violations += st["barrier_violations"]
             peak_buf_units = max(peak_buf_units, st["peak_buf"])
@@ -239,11 +282,13 @@ class System:
         ler = logical_errors / shots
         ci_lo, ci_hi = wilson_ci(logical_errors, shots)
         primary = workload.primary_patch
-        ler_per_round = (
-            1.0 - (1.0 - min(0.999999, ler)) ** (1.0 / max(1, primary.total_rounds))
-            if ler < 1.0
-            else 1.0
-        )
+        # Standard QEC mod-2 parity per-round LER: 0.5 * (1 - (1 - 2*LER)^(1/R))
+        if ler >= 0.5:
+            ler_per_round = 0.5
+        elif ler <= 0.0:
+            ler_per_round = 0.0
+        else:
+            ler_per_round = 0.5 * (1.0 - (1.0 - 2.0 * ler) ** (1.0 / max(1, primary.total_rounds)))
 
         mean_us, p50_us, p99_us, p999_us, max_us, overall_bd, p99_bd = compute_latency_summary(
             latencies_us, breakdowns
@@ -269,6 +314,11 @@ class System:
 
         tier_reports = self.hierarchy.build_tier_reports(total_horizon_ticks)
         thermal_summary = self._build_thermal_summary()
+        # Normalize round drops by rounds emitted and window drops by windows (bounded in [0, 1])
+        drop_rate = min(
+            1.0,
+            (round_drops / max(1, total_rounds_emitted)) + (window_drops / max(1, total_windows)),
+        )
 
         return ShotReport(
             workload_name=workload.name,
@@ -292,7 +342,7 @@ class System:
             breakdown=overall_bd,
             p99_breakdown=p99_bd,
             deadline_miss_rate=deadline_misses / max(1, total_windows),
-            buffer_drop_rate=buffer_drops / max(1, total_windows),
+            buffer_drop_rate=drop_rate,
             buffer_peak_units=peak_buf_units,
             barrier_violations=total_barrier_violations,
             total_stall_us=ticks_to_us(total_stall_ticks),
@@ -323,9 +373,14 @@ class System:
         self.hierarchy.attach_engine(eng)
         self._bind_link(self.uplink, eng)
         self._bind_link(self.feedback_link, eng)
+        if hasattr(self.qpu.magic_factory, "reset_for_shot"):
+            self.qpu.magic_factory.reset_for_shot()
 
         shot_frame = PauliFrame(
             num_observables=max(1, max(p.catalog.num_observables for p in workload.patches)),
+            write_ports=len(self.pauli_frame._port_free),
+            clock=self.pauli_frame.clock,
+            write_cycles=self.pauli_frame.write_cycles,
             rollback_penalty_ticks=self.pauli_frame.rollback_penalty_ticks,
         )
         commit_stage = CommitStage(shot_frame)
@@ -338,14 +393,18 @@ class System:
             "failed": False,
             "max_tick": 0,
             "windows": 0,
+            "rounds_emitted": 0,
             "dl_misses": 0,
-            "drops": 0,
+            "round_drops": 0,
+            "window_drops": 0,
             "stall_ticks": 0,
             "peak_buf": 0,
             "barrier_violations": 0,
         }
 
-        stalled_rounds: list[tuple[str, int, Any, BufferUnit, int, int, int, Any]] = []
+        stalled_rounds: list[
+            tuple[str, int, Any, BufferUnit, int, int, int, Any, tuple[int, ...]]
+        ] = []
         patch_ctx: dict[str, dict[str, Any]] = {}
         for patch in workload.patches:
             dets_shot = patch_samples[patch.patch_id][0][shot_idx]
@@ -379,26 +438,49 @@ class System:
                 "window_landed_at": {},
             }
 
+        def _apply_pkt_detectors(
+            c: dict[str, Any], r_indices: tuple[int, ...], pkt_det: np.ndarray
+        ) -> None:
+            n_det = int(pkt_det.size)
+            for idx, gd in enumerate(r_indices):
+                if idx < n_det:
+                    new_v = int(pkt_det[idx]) & 1
+                    old_v = int(c["raw_dets"][gd]) & 1
+                    if new_v != old_v:
+                        c["raw_dets"][gd] = new_v
+                        c["residual_dets"][gd] = (int(c["residual_dets"][gd]) ^ 1) & 1
+
+        def _map_global_erasures(
+            r_indices: tuple[int, ...], local_erasures: tuple[int, ...]
+        ) -> tuple[int, ...]:
+            if not local_erasures or not r_indices:
+                return ()
+            return tuple(r_indices[idx] for idx in local_erasures if 0 <= idx < len(r_indices))
+
         def _drain_stalled_rounds() -> None:
             if not stalled_rounds:
                 return
             remaining = []
             woke_pids: set[str] = set()
             for entry in stalled_rounds:
-                pid_s, r_s, ukey_s, unit_s, tq_s, tc_s, tl_s, pkt_s = entry
-                if self.syndrome_buffer.has_room(size_bits=unit_s.size_bits, units=1):
+                pid_s, r_s, ukey_s, unit_s, tq_s, tc_s, tl_s, pkt_s, r_idx_s = entry
+                if _sys_buf_has_room(self.syndrome_buffer, unit_s.size_bits):
                     admitted, t_buf = self.retention.ingest(unit_s, eng.now)
                     if admitted:
                         c = patch_ctx[pid_s]
+                        _apply_pkt_detectors(c, r_idx_s, pkt_s.detectors)
                         c["round_keys"][r_s] = ukey_s
                         c["round_ready_at"][r_s] = t_buf
                         c["round_readout_lat"][r_s] = max(0, tc_s - tq_s)
                         c["round_uplink_lat"][r_s] = max(0, tl_s - tc_s)
                         c["round_buf_lat"][r_s] = max(0, t_buf - tl_s)
-                        c["round_erasures"][r_s] = pkt_s.erasure_flags
+                        c["round_erasures"][r_s] = _map_global_erasures(
+                            r_idx_s, pkt_s.erasure_flags
+                        )
                         c["landed_rounds"].add(r_s)
-                        if self.syndrome_buffer.occupancy_units > shot_state["peak_buf"]:
-                            shot_state["peak_buf"] = self.syndrome_buffer.occupancy_units
+                        occ = _sys_buf_occupancy(self.syndrome_buffer)
+                        if occ > shot_state["peak_buf"]:
+                            shot_state["peak_buf"] = occ
                         woke_pids.add(pid_s)
                         continue
                 remaining.append(entry)
@@ -427,7 +509,9 @@ class System:
             shot_state["windows"] += 1
             last_r = max(spec.start_round, spec.end_round - 1)
             t_window_qpu = ctx["round_ts"][last_r]
-            t_window_arr = max(eng.now, ctx["round_ready_at"][last_r])
+            t_round_ready = ctx["round_ready_at"][last_r]
+            t_window_arr = max(eng.now, t_round_ready)
+            dep_wait_ticks = max(0, t_window_arr - t_round_ready)
             r_keys = [
                 ctx["round_keys"][r]
                 for r in range(spec.start_round, spec.end_round)
@@ -454,10 +538,11 @@ class System:
             src_dets = ctx["residual_dets"] if use_seam_prop else ctx["raw_dets"]
             w_syn = wm.extract_syndrome(src_dets)
 
-            win_erasures: list[int] = []
+            win_erased_dets: list[int] = []
             for r in range(spec.start_round, spec.end_round):
-                win_erasures.extend(ctx["round_erasures"].get(r, ()))
-            overlay = self.qpu.build_erasure_overlay(tuple(win_erasures), wm.num_edges)
+                win_erased_dets.extend(ctx["round_erasures"].get(r, ()))
+            erased_edges = _erased_detectors_to_edges(win_erased_dets, wm)
+            overlay = self.qpu.build_erasure_overlay(erased_edges, wm.num_edges)
 
             deadline = (
                 t_window_qpu + self.deadline_ticks if self.deadline_ticks is not None else None
@@ -471,7 +556,7 @@ class System:
                 arrival_ticks=t_window_arr,
                 deadline_ticks=deadline,
                 weight_overlay=overlay,
-                erasure_flags=tuple(win_erasures),
+                erasure_flags=erased_edges,
                 is_critical=patch.is_critical,
                 is_multi_patch=patch.is_multi_patch,
                 speculation_depth=spec.window_id if is_speculative else 0,
@@ -504,6 +589,11 @@ class System:
                 else:
                     s_r, e_r = esc.start_round, esc.end_round
                     cs_r, ce_r = esc.commit_start, esc.commit_end
+                # Enforce causality: never peek into future QPU rounds that have not landed yet.
+                if _ctx["landed_rounds"]:
+                    causal_end = max(_ctx["landed_rounds"]) + 1
+                    e_r = min(e_r, causal_end)
+                    ce_r = min(ce_r, e_r)
                 esc_pin = use_seam_prop and s_r > 0 and s_r == cs_r
                 ewm = self._get_window_model(
                     _patch,
@@ -515,10 +605,11 @@ class System:
                 )
                 esrc = _ctx["residual_dets"] if esc_pin else _ctx["raw_dets"]
                 esyn = ewm.extract_syndrome(esrc)
-                esc_erasures: list[int] = []
+                esc_erased_dets: list[int] = []
                 for r in range(s_r, e_r):
-                    esc_erasures.extend(_ctx["round_erasures"].get(r, ()))
-                e_overlay = self.qpu.build_erasure_overlay(tuple(esc_erasures), ewm.num_edges)
+                    esc_erased_dets.extend(_ctx["round_erasures"].get(r, ()))
+                e_erased_edges = _erased_detectors_to_edges(esc_erased_dets, ewm)
+                e_overlay = self.qpu.build_erasure_overlay(e_erased_edges, ewm.num_edges)
                 return DecodeJob(
                     stream_id=_patch.patch_id,
                     window_id=_spec.window_id,
@@ -528,7 +619,7 @@ class System:
                     arrival_ticks=_arr,
                     deadline_ticks=_dl,
                     weight_overlay=e_overlay,
-                    erasure_flags=tuple(esc_erasures),
+                    erasure_flags=e_erased_edges,
                     is_critical=_patch.is_critical,
                     is_multi_patch=_patch.is_multi_patch,
                 )
@@ -547,7 +638,7 @@ class System:
 
             def _on_final(outcome: HierarchyOutcome) -> None:
                 if outcome.dropped:
-                    shot_state["drops"] += 1
+                    shot_state["window_drops"] += 1
 
                 esc_happened = bool(outcome.escalated_tiers)
                 if esc_happened:
@@ -595,7 +686,13 @@ class System:
                 )
 
                 def _on_fb_delivered(_it: TransferItem, t_fb_link: int, _drop: bool) -> None:
-                    t_landed = self.controller.send_feedback(t_fb_link)
+                    if _drop:
+                        shot_state["window_drops"] += 1
+                        zeros = tuple(0 for _ in outcome.final_result.logical_flips)
+                        shot_frame.commit(pid, spec.window_id, zeros, t_fb_link, provisional=False)
+                        t_landed = t_fb_link
+                    else:
+                        t_landed = self.controller.send_feedback(t_fb_link)
                     fb_ticks = max(0, t_landed - t_fb_start)
                     ctx["window_landed_at"][spec.window_id] = t_landed
 
@@ -616,8 +713,13 @@ class System:
                         if m_out.wait_ticks > 0:
                             stall_ticks += m_out.wait_ticks
                             shot_state["stall_ticks"] += m_out.wait_ticks
+                            if self.qpu.apply_stall(m_out.wait_ticks, zone_name=patch.zone_name):
+                                shot_state["failed"] = True
                         shot_frame.cross_non_clifford_barrier(
-                            pid, spec.window_id, stall_ticks=stall_ticks
+                            pid,
+                            spec.window_id,
+                            window_ids=(spec.window_id,),
+                            stall_ticks=stall_ticks,
                         )
 
                     self.retention.release(
@@ -634,7 +736,7 @@ class System:
                     bd = LatencyBreakdown(
                         readout_us=ticks_to_us(readout_t),
                         link_us=ticks_to_us(link_t),
-                        queue_us=ticks_to_us(outcome.total_queue_ticks + buf_t),
+                        queue_us=ticks_to_us(outcome.total_queue_ticks + buf_t + dep_wait_ticks),
                         decode_us=ticks_to_us(outcome.total_decode_ticks),
                         feedback_us=ticks_to_us(fb_ticks),
                         stall_us=ticks_to_us(stall_ticks),
@@ -655,6 +757,7 @@ class System:
                             "window_id": spec.window_id,
                             "final_tier": outcome.final_tier,
                             "latency_us": bd.total_us,
+                            "dropped": _drop or outcome.dropped,
                         },
                     )
 
@@ -668,6 +771,7 @@ class System:
                     "flow_start",
                     t_window_arr,
                     {
+                        "shot": shot_idx,
                         "flow_id": f"{pid}:{spec.window_id}:buf->{self.hierarchy.entry_tier}",
                         "lane": "Buffer",
                         "name": f"Buffer->{self.hierarchy.entry_tier}",
@@ -704,6 +808,7 @@ class System:
                     _patch: PatchStream = patch,
                     _dets: np.ndarray = dets_shot,
                 ) -> None:
+                    shot_state["rounds_emitted"] += 1
                     c = patch_ctx[_pid]
                     r_det_indices = _patch.catalog.round_detector_indices(_r)
                     r_dets = (
@@ -739,7 +844,11 @@ class System:
                             )
                             admitted, t_buf = self.retention.ingest(unit, t_link)
                             # Consume NEW AQM signals once; AI when uncongested!
-                            new_sigs = self.syndrome_buffer.consume_signals()
+                            new_sigs = (
+                                self.syndrome_buffer.consume_signals()
+                                if hasattr(self.syndrome_buffer, "consume_signals")
+                                else ()
+                            )
                             if new_sigs:
                                 for sig in new_sigs:
                                     self.hierarchy.notify_congestion(sig)
@@ -748,37 +857,53 @@ class System:
 
                             if not admitted:
                                 if (
-                                    self.syndrome_buffer.on_full == "stall"
-                                    and self.syndrome_buffer.occupancy_units > 0
+                                    getattr(self.syndrome_buffer, "on_full", "drop") == "stall"
+                                    and _sys_buf_occupancy(self.syndrome_buffer) > 0
                                 ):
                                     stalled_rounds.append(
-                                        (_pid, _r, ukey, unit, _t_qpu, _tc, t_link, _pkt)
+                                        (
+                                            _pid,
+                                            _r,
+                                            ukey,
+                                            unit,
+                                            _t_qpu,
+                                            _tc,
+                                            t_link,
+                                            _pkt,
+                                            _r_indices,
+                                        )
                                     )
                                     return
                                 dropped_round = True
 
                         if dropped_round:
-                            shot_state["drops"] += 1
+                            shot_state["round_drops"] += 1
                             # Lost syndrome bits genuinely erase that round's detectors!
                             for gd in _r_indices:
                                 c["residual_dets"][gd] = 0
                                 c["raw_dets"][gd] = 0
                         else:
+                            _apply_pkt_detectors(c, _r_indices, _pkt.detectors)
                             c["round_keys"][_r] = ukey
 
                         c["round_ready_at"][_r] = t_buf
                         c["round_readout_lat"][_r] = max(0, _tc - _t_qpu)
                         c["round_uplink_lat"][_r] = max(0, t_link - _tc)
                         c["round_buf_lat"][_r] = max(0, t_buf - t_link)
-                        c["round_erasures"][_r] = () if dropped_round else _pkt.erasure_flags
+                        c["round_erasures"][_r] = (
+                            ()
+                            if dropped_round
+                            else _map_global_erasures(_r_indices, _pkt.erasure_flags)
+                        )
                         c["landed_rounds"].add(_r)
-                        if self.syndrome_buffer.occupancy_units > shot_state["peak_buf"]:
-                            shot_state["peak_buf"] = self.syndrome_buffer.occupancy_units
+                        occ = _sys_buf_occupancy(self.syndrome_buffer)
+                        if occ > shot_state["peak_buf"]:
+                            shot_state["peak_buf"] = occ
                         if self.observers:
                             self._emit(
                                 "counter:buffer_occupancy",
                                 t_buf,
-                                {"units": self.syndrome_buffer.occupancy_units},
+                                {"shot": shot_idx, "units": occ},
                             )
                         _try_launch_ready_windows(_pid)
 
@@ -798,7 +923,9 @@ class System:
                             c = patch_ctx[_pid]
                             wids = [sp.window_id for sp in c["plans"] if sp.commit_start <= _br]
                             if wids:
-                                shot_frame.cross_non_clifford_barrier(_pid, max(wids))
+                                shot_frame.cross_non_clifford_barrier(
+                                    _pid, max(wids), window_ids=wids
+                                )
 
                         eng.schedule_at(t_bar, _on_barrier, label=f"tbar:{pid}:r{b_r}")
 
@@ -1004,8 +1131,26 @@ def collect(
     *,
     num_workers: int = 1,
 ) -> list[tuple[str, ShotReport]]:
-    """Execute a sweep of `Task`s sequentially or across `num_workers` threads."""
+    """Execute a sweep of `Task`s sequentially or across `num_workers` threads.
+
+    Pre-imports compiled C++ extensions (`stim`, `pymatching`) on the main
+    thread before starting worker threads to prevent CPython import-lock
+    deadlocks on cold starts.
+    """
     if num_workers <= 1 or len(tasks) <= 1:
         return [_run_task(t) for t in tasks]
+    # Warm C++ extension imports & compile one sampler on main thread to avoid cold-start deadlock
+    import stim
+
+    try:
+        import pymatching  # noqa: F401
+    except ImportError:
+        pass
+    for t in tasks:
+        for p in t.workload.patches:
+            p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
+            break
+        break
+    del stim
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
         return list(pool.map(_run_task, tasks))

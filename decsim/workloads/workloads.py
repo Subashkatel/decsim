@@ -171,7 +171,7 @@ def from_lightstim(
                 distance=distance,
                 total_rounds=cat.num_rounds,
                 role="data" if i > 0 else "compute_critical",
-                is_critical=(i == 0 or bool(t_rounds)),
+                is_critical=(i == 0),
                 is_multi_patch=bool(ent),
                 t_barrier_rounds=t_rounds if i % 2 == 0 else (),
                 entangled_with=ent,

@@ -84,11 +84,71 @@ class BufferBench:
         )
 
     def run(self) -> BufferBenchResult:
-        """Execute exact discrete-event buffer benchmark."""
+        """Execute exact discrete-event buffer benchmark with stall backpressure & CoDel drops."""
+        import collections
+
         events: list[ArrivalEvent] = self.driver.generate()
         eng = Engine()
-        consumer_free = [0]
         sojourns_us: list[float] = []
+        # Ready-for-consumer FIFO of (unit_key, event, orig_arrival_ticks, write_ready_tick)
+        service_q: collections.deque[tuple[tuple[Any, ...], ArrivalEvent, int, int]] = (
+            collections.deque()
+        )
+        # Upstream backpressure stall queue when buffer.on_full == "stall"
+        stalled_q: collections.deque[ArrivalEvent] = collections.deque()
+        consumer_busy = [False]
+
+        def _try_drain_stalled() -> None:
+            while stalled_q:
+                ev = stalled_q[0]
+                key = ("bench", ev.seq_id)
+                unit = BufferUnit(
+                    unit_key=key,
+                    stream_id=ev.stream_id,
+                    size_bits=ev.size_bits,
+                    arrival_ticks=ev.arrival_ticks,
+                    deadline_ticks=ev.deadline_ticks,
+                )
+                if not self.buffer.has_room(size_bits=unit.size_bits, units=1):
+                    break
+                stalled_q.popleft()
+                ok, ready = self.buffer.write(unit, eng.now)
+                if ok:
+                    service_q.append((key, ev, ev.arrival_ticks, ready))
+                    _schedule_consumer()
+
+        def _schedule_consumer() -> None:
+            if consumer_busy[0] or not service_q:
+                return
+            key, ev, orig_arr, write_ready = service_q[0]
+            start_at = max(eng.now, write_ready)
+            consumer_busy[0] = True
+
+            def _begin_service() -> None:
+                if not service_q:
+                    consumer_busy[0] = False
+                    return
+                k, e, arr, _ = service_q.popleft()
+                # Check dequeue-time AQM (e.g. CoDel drop mode) in chronological eng.now!
+                dropped, read_ready = self.buffer.dequeue_check(k, eng.now)
+                if dropped:
+                    consumer_busy[0] = False
+                    _try_drain_stalled()
+                    _schedule_consumer()
+                    return
+                svc = e.service_ticks if e.service_ticks is not None else self._service_fn(e)
+                done = read_ready + max(1, svc)
+
+                def _finish(uk: tuple[Any, ...] = k, oa: int = arr) -> None:
+                    self.buffer.release(uk, now=eng.now, notify_aqm=False)
+                    sojourns_us.append(ticks_to_us(max(0, eng.now - oa)))
+                    consumer_busy[0] = False
+                    _try_drain_stalled()
+                    _schedule_consumer()
+
+                eng.schedule_at(done, _finish, label=f"rel:{e.seq_id}")
+
+            eng.schedule_at(start_at, _begin_service, label=f"svc:{ev.seq_id}")
 
         def _handle_arrival(ev: ArrivalEvent) -> None:
             now = eng.now
@@ -102,17 +162,11 @@ class BufferBench:
             )
             ok, ready = self.buffer.write(unit, now)
             if not ok:
+                if self.buffer.on_full == "stall":
+                    stalled_q.append(ev)
                 return
-            svc = ev.service_ticks if ev.service_ticks is not None else self._service_fn(ev)
-            read_ready = self.buffer.read((key,), max(ready, consumer_free[0]))
-            done = read_ready + max(1, svc)
-            consumer_free[0] = done
-
-            def _release(k: tuple[Any, ...] = key, arr: int = now) -> None:
-                self.buffer.release(k, now=eng.now)
-                sojourns_us.append(ticks_to_us(max(0, eng.now - arr)))
-
-            eng.schedule_at(done, _release, label=f"rel:{ev.seq_id}")
+            service_q.append((key, ev, now, ready))
+            _schedule_consumer()
 
         for ev in events:
             eng.schedule_at(

@@ -261,6 +261,7 @@ class StageCycles:
     bank_conflict_cycles: int = 0
     raw_hazard_cycles: int = 0
     memory_spill_ticks: int = 0
+    overlap_memory: bool = False
     clock: Clock | None = None
     evidence: EvidenceTag = EvidenceTag.SIMULATED_CYCLE_MODEL
 
@@ -276,10 +277,11 @@ class StageCycles:
             + self.raw_hazard_cycles
         )
 
-    def total_ticks(self, overlap_memory: bool = False) -> int:
+    def total_ticks(self, overlap_memory: bool | None = None) -> int:
         """Total wall-clock ticks (DART-Q SUM vs MAX compute/memory overlap)."""
         clk_ticks = self.clock.cycles_to_ticks(self.total_cycles) if self.clock is not None else 0
-        if overlap_memory:
+        use_max = self.overlap_memory if overlap_memory is None else overlap_memory
+        if use_max:
             return max(clk_ticks, self.memory_spill_ticks)
         return clk_ticks + self.memory_spill_ticks
 

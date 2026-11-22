@@ -162,6 +162,19 @@ class PyMatchingDecoder:
             )
 
 
+def _effective_channel_probs(model: WindowErrorModel, job: DecodeJob) -> np.ndarray | None:
+    """Convert job.prior_weights or job.weight_overlay into channel probabilities."""
+    if job.prior_weights is not None:
+        w = np.clip(np.asarray(job.prior_weights, dtype=np.float64), -30.0, 30.0)
+        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 0.5)
+    if job.weight_overlay is not None and (
+        job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
+    ):
+        w = np.clip(model.apply_overlay(job.weight_overlay), -30.0, 30.0)
+        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 0.5)
+    return None
+
+
 class BPOSDDecoder:
     """Belief Propagation + Ordered Statistics Decoding via `ldpc` (Panteleev 1904.02703)."""
 
@@ -182,24 +195,36 @@ class BPOSDDecoder:
         self._cache: dict[int, Any] = {}
 
     def decode(self, job: DecodeJob) -> DecodeResult:
-        """Decode using lazy-imported `ldpc.BpOsdDecoder`."""
+        """Decode using lazy-imported `ldpc.BpOsdDecoder`, honoring overlays & priors."""
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("BPOSDDecoder requires job.window_model")
         syn = np.asarray(job.syndrome, dtype=np.uint8)
-        key = id(model)
-        dec = self._cache.get(key)
-        if dec is None:
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
             ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
             dec = ldpc_mod.BpOsdDecoder(
                 model.check_matrix,
-                error_channel=model.priors.tolist(),
+                error_channel=custom_probs.tolist(),
                 max_iter=self.max_iter,
                 bp_method=self.bp_method,
                 osd_method=self.osd_method,
                 osd_order=self.osd_order,
             )
-            self._cache[key] = dec
+        else:
+            key = id(model)
+            dec = self._cache.get(key)
+            if dec is None:
+                ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
+                dec = ldpc_mod.BpOsdDecoder(
+                    model.check_matrix,
+                    error_channel=model.priors.tolist(),
+                    max_iter=self.max_iter,
+                    bp_method=self.bp_method,
+                    osd_method=self.osd_method,
+                    osd_order=self.osd_order,
+                )
+                self._cache[key] = dec
         selected = np.asarray(dec.decode(syn), dtype=np.uint8)
         converged = bool(getattr(dec, "converge", True))
         return DecodeResult(
@@ -220,22 +245,32 @@ class BeliefMatchingDecoder:
         self._mwpm = PyMatchingDecoder()
 
     def decode(self, job: DecodeJob) -> DecodeResult:
-        """Run BP to get posterior LLRs, then steer MWPM edge weights."""
+        """Run BP to get posterior LLRs, then steer MWPM edge weights (honoring overlays)."""
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("BeliefMatchingDecoder requires job.window_model")
         syn = np.asarray(job.syndrome, dtype=np.uint8)
-        key = id(model)
-        bp = self._bp_cache.get(key)
-        if bp is None:
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
             bp_mod = importlib.import_module("ldpc.bp_decoder")
             bp = bp_mod.BpDecoder(
                 model.check_matrix,
-                error_channel=model.priors.tolist(),
+                error_channel=custom_probs.tolist(),
                 max_iter=self.max_bp_iters,
                 bp_method="minimum_sum",
             )
-            self._bp_cache[key] = bp
+        else:
+            key = id(model)
+            bp = self._bp_cache.get(key)
+            if bp is None:
+                bp_mod = importlib.import_module("ldpc.bp_decoder")
+                bp = bp_mod.BpDecoder(
+                    model.check_matrix,
+                    error_channel=model.priors.tolist(),
+                    max_iter=self.max_bp_iters,
+                    bp_method="minimum_sum",
+                )
+                self._bp_cache[key] = bp
         selected = np.asarray(bp.decode(syn), dtype=np.uint8)
         if bool(getattr(bp, "converge", False)):
             return DecodeResult(
@@ -296,13 +331,51 @@ class TesseractDecoder:
 
     name = "tesseract"
 
+    def __init__(self, *, det_beam: int = 15, pqlimit: int = 200_000) -> None:
+        self.det_beam = det_beam
+        self.pqlimit = pqlimit
+        self._cache: dict[int, Any] = {}
+
+    def _compile_dem(self, model: WindowErrorModel) -> Any:
+        import stim
+
+        dem = stim.DetectorErrorModel()
+        h = model.check_matrix.tocsc()
+        for col in range(model.fault_count):
+            dets = h.indices[h.indptr[col] : h.indptr[col + 1]]
+            obs = np.flatnonzero(model.owned_observable_matrix[:, col])
+            targets = [stim.target_relative_detector_id(int(d)) for d in dets]
+            targets.extend(stim.target_logical_observable_id(int(o)) for o in obs)
+            if targets:
+                dem.append("error", float(model.priors[col]), targets)
+        return dem
+
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using optional `tesseract_decoder` package."""
         try:
             td = importlib.import_module("tesseract_decoder")
         except ImportError as exc:
-            raise ImportError("TesseractDecoder requires optional `tesseract-decoder`") from exc
-        raise NotImplementedError(f"Loaded {td.__name__}; pass full Stim DEM to decode.")
+            raise ImportError(
+                "TesseractDecoder requires optional `tesseract-decoder` "
+                "(`pip install '.[bb-decoders]'`)"
+            ) from exc
+        model: WindowErrorModel | None = job.window_model
+        if model is None:
+            raise ValueError("TesseractDecoder requires job.window_model")
+        key = id(model)
+        dec = self._cache.get(key)
+        if dec is None:
+            cfg = td.TesseractConfig(
+                dem=self._compile_dem(model),
+                det_beam=self.det_beam,
+                pqlimit=self.pqlimit,
+            )
+            dec = cfg.compile_decoder()
+            self._cache[key] = dec
+        syn = np.asarray(job.syndrome, dtype=bool)
+        pred_mask = int(dec.decode(syn))
+        flips = tuple((pred_mask >> i) & 1 for i in range(model.observable_count))
+        return DecodeResult(logical_flips=flips, converged=True)
 
 
 class ReplayDecoder:
@@ -364,14 +437,22 @@ class PipelineDecoder:
             res = stage.decode(current_job)
             last_res = res
             total_ticks += res.service_ticks
-            if res.logical_flips:
+            is_last = idx + 1 >= len(self.stages)
+            solved = res.converged and not res.escalated
+            passed_residual = res.residual_syndrome is not None and not np.array_equal(
+                res.residual_syndrome, current_job.syndrome
+            )
+            # Only accumulate flips when stage solved, is final, or emitted a true residual!
+            # On a failed non-residual fallback, discard stage's failed guess so downstream
+            # re-decodes the unmodified syndrome cleanly without corrupting parity.
+            if res.logical_flips and (solved or is_last or passed_residual):
                 if total_flips is None:
                     total_flips = list(res.logical_flips)
                 else:
                     total_flips = [
                         (a ^ b) for a, b in zip(total_flips, res.logical_flips, strict=True)
                     ]
-            if res.converged and not res.escalated:
+            if solved:
                 return DecodeResult(
                     logical_flips=tuple(total_flips or ()),
                     physical_edges=res.physical_edges,
@@ -381,13 +462,9 @@ class PipelineDecoder:
                     service_ticks=total_ticks,
                     tier_name=res.tier_name,
                 )
-            if idx + 1 < len(self.stages):
+            if not is_last:
                 total_ticks += self.transfer_ticks
-                next_syn = (
-                    res.residual_syndrome
-                    if res.residual_syndrome is not None
-                    else current_job.syndrome
-                )
+                next_syn = res.residual_syndrome if passed_residual else current_job.syndrome
                 current_job = DecodeJob(
                     stream_id=current_job.stream_id,
                     window_id=current_job.window_id,

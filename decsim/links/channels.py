@@ -16,6 +16,7 @@ import collections
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -79,8 +80,9 @@ class Channel:
         self.stats = LinkStats()
 
     def attach_engine(self, engine: Engine) -> None:
-        """Bind this channel to a discrete-event Engine."""
+        """Bind this channel to a discrete-event Engine and reset wire clock."""
         self.engine = engine
+        self._tx_free_at = 0
 
     def serialization_ticks(self, total_bits: int) -> int:
         """Exact serialization time for `total_bits` at `bandwidth_bps`."""
@@ -248,14 +250,35 @@ class ReliableChannel:
             name=f"{name}_phy",
         )
         self.stats = LinkStats()
+        self.nak_count: int = 0
+        self.window_stalls: int = 0
         self._next_psn: int = 0
         self._expected_rx_psn: int = 0
         self._acked_psn: int = -1
+        # psn -> [item, origin_time, retries_left, on_delivered, last_epoch_sent]
+        self._in_flight: dict[int, list] = {}
+        self._send_queue: collections.deque[
+            tuple[int, TransferItem, int, Callable[[TransferItem, int, bool], None]]
+        ] = collections.deque()
+        self._rtx_epoch: int = 0
+        self._gbn_guard_until: int = -1
 
     def attach_engine(self, engine: Engine) -> None:
         """Bind both reliable transport and physical channel to `engine`."""
         self.engine = engine
         self._phy.attach_engine(engine)
+        self._phy._tx_free_at = 0
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot PSN / in-flight state while keeping cumulative stats."""
+        self._phy._tx_free_at = 0
+        self._next_psn = 0
+        self._expected_rx_psn = 0
+        self._acked_psn = -1
+        self._in_flight.clear()
+        self._send_queue.clear()
+        self._rtx_epoch = 0
+        self._gbn_guard_until = -1
 
     def send(
         self,
@@ -263,73 +286,176 @@ class ReliableChannel:
         now: int,
         on_delivered: Callable[[TransferItem, int, bool], None],
     ) -> None:
-        """Transmit `item` with Soft-RoCE go-back-N retries up to `retry_count`."""
+        """Transmit `item` with Soft-RoCE sliding window and Go-Back-N retries."""
         psn = self._next_psn
         self._next_psn += 1
         self.stats.packets_sent += 1
-        self._transmit_attempt(
-            item=item,
-            psn=psn,
-            send_time=now,
-            origin_time=now,
-            retries_left=self.retry_count,
-            on_delivered=on_delivered,
-        )
 
-    def _transmit_attempt(
+        if self.engine is None:
+            # Synchronous fallback when no discrete-event Engine is attached
+            self._sync_transmit(item, psn, now, on_delivered)
+            return
+
+        if self._send_queue or len(self._in_flight) >= self.window_size:
+            self.window_stalls += 1
+            self._send_queue.append((psn, item, now, on_delivered))
+            return
+
+        self._launch_psn(psn, item, now, now, on_delivered)
+
+    def _sync_transmit(
         self,
-        *,
         item: TransferItem,
         psn: int,
-        send_time: int,
-        origin_time: int,
-        retries_left: int,
+        now: int,
         on_delivered: Callable[[TransferItem, int, bool], None],
     ) -> None:
-        def _on_phy_rx(_item: TransferItem, arrive_tick: int, corrupted: bool) -> None:
+        t = now
+        for attempt in range(self.retry_count + 1):
+            box: dict[str, Any] = {"arrive": t, "corrupted": False}
+
+            def _cb(_it: TransferItem, arr: int, corr: bool, _b: dict[str, Any] = box) -> None:
+                _b["arrive"] = arr
+                _b["corrupted"] = corr
+
+            self._phy.send(item, t, _cb)
             self.stats.total_bits += item.total_bits
             self.stats.total_energy_pj += item.total_bits * self._phy.energy_pj_per_bit
-            if not corrupted:
-                if psn >= self._expected_rx_psn:
-                    self._expected_rx_psn = psn + 1
+            arrive = int(box["arrive"])
+            if not box["corrupted"]:
+                self._expected_rx_psn = max(self._expected_rx_psn, psn + 1)
                 self._acked_psn = max(self._acked_psn, psn)
+                self.stats.packets_delivered += 1
+                lat = arrive - now
+                self.stats.total_latency_ticks += lat
+                if lat > self.stats.max_latency_ticks:
+                    self.stats.max_latency_ticks = lat
+                on_delivered(item, arrive, False)
+                return
+            if attempt < self.retry_count:
+                self.stats.retransmissions += 1
+                t = max(t + self.retransmit_timeout_ticks, arrive + self.ack_latency_ticks)
+            else:
+                self.stats.packets_dropped += 1
+                on_delivered(item, arrive, True)
+
+    def _launch_psn(
+        self,
+        psn: int,
+        item: TransferItem,
+        send_time: int,
+        origin_time: int,
+        on_delivered: Callable[[TransferItem, int, bool], None],
+    ) -> None:
+        self._in_flight[psn] = [item, origin_time, self.retry_count, on_delivered, self._rtx_epoch]
+        self._send_wire_copy(psn, send_time, self._rtx_epoch)
+        self._schedule_timeout(psn, send_time, self._rtx_epoch)
+
+    def _schedule_timeout(self, psn: int, send_time: int, epoch: int) -> None:
+        assert self.engine is not None
+        to_tick = send_time + self.retransmit_timeout_ticks
+
+        def _on_timeout() -> None:
+            entry = self._in_flight.get(psn)
+            if entry is None or entry[4] != epoch:
+                return
+            # Only trigger Go-Back-N if this PSN is still the oldest unacked head
+            if psn == min(self._in_flight):
+                self._trigger_go_back_n(psn, to_tick, from_nak=False)
+
+        self.engine.schedule_at(to_tick, _on_timeout, label=f"{self.name}:to:{psn}")
+
+    def _send_wire_copy(self, psn: int, send_time: int, epoch: int) -> None:
+        entry = self._in_flight.get(psn)
+        if entry is None:
+            return
+        item: TransferItem = entry[0]
+        origin_time: int = entry[1]
+        on_delivered: Callable[[TransferItem, int, bool], None] = entry[3]
+
+        def _on_phy_rx(_it: TransferItem, arrive_tick: int, corrupted: bool) -> None:
+            self.stats.total_bits += item.total_bits
+            self.stats.total_energy_pj += item.total_bits * self._phy.energy_pj_per_bit
+            if psn < self._expected_rx_psn or psn not in self._in_flight:
+                return  # Duplicate from prior epoch
+            if corrupted:
+                return  # Wait for out-of-order NAK or retransmit timeout
+
+            if psn == self._expected_rx_psn:
+                # Strict in-order delivery -> advance window & send ACK
+                self._expected_rx_psn += 1
+                self._acked_psn = max(self._acked_psn, psn)
+                self._in_flight.pop(psn, None)
                 self.stats.packets_delivered += 1
                 lat = arrive_tick - origin_time
                 self.stats.total_latency_ticks += lat
                 if lat > self.stats.max_latency_ticks:
                     self.stats.max_latency_ticks = lat
                 on_delivered(item, arrive_tick, False)
-                return
-
-            # Corrupted on wire -> timeout/NAK and go-back-N retry
-            if retries_left <= 0:
-                self.stats.packets_dropped += 1
-                on_delivered(item, arrive_tick, True)
-                return
-
-            self.stats.retransmissions += 1
-            retry_at = send_time + self.retransmit_timeout_ticks
-            if retry_at < arrive_tick:
-                retry_at = arrive_tick + self.ack_latency_ticks
-
-            def _do_retry() -> None:
-                self._transmit_attempt(
-                    item=item,
-                    psn=psn,
-                    send_time=retry_at,
-                    origin_time=origin_time,
-                    retries_left=retries_left - 1,
-                    on_delivered=on_delivered,
-                )
-
-            if self.engine is not None:
+                ack_t = arrive_tick + self.ack_latency_ticks
+                assert self.engine is not None
                 self.engine.schedule_at(
-                    retry_at, _do_retry, label=f"{self.name}:rtx:{item.item_id}"
+                    ack_t,
+                    lambda t=ack_t: self._drain_send_queue(t),
+                    label=f"{self.name}:ack:{psn}",
                 )
-            else:
-                _do_retry()
+                # RFC 6298 / Soft-RoCE: re-arm head retransmit timer for new oldest unacked PSN
+                if self._in_flight:
+                    new_head = min(self._in_flight)
+                    self._schedule_timeout(new_head, arrive_tick, int(self._in_flight[new_head][4]))
+                return
+
+            # Out-of-order arrival (psn > expected_rx_psn): Soft-RoCE receiver
+            # discards out-of-order packet and emits immediate NAK for expected PSN!
+            self.nak_count += 1
+            nak_psn = self._expected_rx_psn
+            nak_arrive = arrive_tick + self.ack_latency_ticks
+            assert self.engine is not None
+            self.engine.schedule_at(
+                nak_arrive,
+                lambda p=nak_psn, t=nak_arrive: self._trigger_go_back_n(p, t, from_nak=True),
+                label=f"{self.name}:nak:{nak_psn}",
+            )
 
         self._phy.send(item, send_time, _on_phy_rx)
+
+    def _drain_send_queue(self, now: int) -> None:
+        while self._send_queue and len(self._in_flight) < self.window_size:
+            psn, item, origin_t, cb = self._send_queue.popleft()
+            self._launch_psn(psn, item, now, origin_t, cb)
+
+    def _trigger_go_back_n(self, from_psn: int, now: int, *, from_nak: bool) -> None:
+        if from_psn not in self._in_flight:
+            return
+        if from_nak and now < self._gbn_guard_until:
+            return  # Suppress duplicate NAK storm during an active GBN burst
+        head = self._in_flight[from_psn]
+        if head[2] <= 0:
+            # Retry budget exhausted on head PSN -> declare fatal drop & advance past it
+            self._in_flight.pop(from_psn, None)
+            if self._expected_rx_psn == from_psn:
+                self._expected_rx_psn = from_psn + 1
+            self.stats.packets_dropped += 1
+            head[3](head[0], now, True)
+            self._drain_send_queue(now)
+            if self._in_flight:
+                next_head = min(self._in_flight)
+                self._trigger_go_back_n(next_head, now, from_nak=False)
+            return
+
+        head[2] -= 1
+        self._rtx_epoch += 1
+        epoch = self._rtx_epoch
+        self._gbn_guard_until = now + self.latency_ticks + self.ack_latency_ticks
+
+        # Go-Back-N: retransmit EVERY unacked PSN >= from_psn in order
+        unacked = sorted(p for p in self._in_flight if p >= from_psn)
+        for p in unacked:
+            self._in_flight[p][4] = epoch
+            self.stats.retransmissions += 1
+            self._send_wire_copy(p, now, epoch)
+        if unacked:
+            self._schedule_timeout(unacked[0], now, epoch)
 
 
 class PacketReplication:
@@ -337,7 +463,7 @@ class PacketReplication:
 
     Sends `copies` independent replicas over parallel Channel lanes and invokes
     `on_delivered` once on the earliest uncorrupted arrival (or drops only if
-    all `copies` are corrupted).
+    all `copies` are corrupted). Aggregates wire bits & energy across all lanes.
     """
 
     def __init__(
@@ -367,6 +493,11 @@ class PacketReplication:
         self.stats.packets_sent += 1
         state = {"done": False, "failed": 0, "last_tick": now}
         n_lanes = len(self.lanes)
+        # Charge wire bits & energy across all k replicated lanes upfront
+        self.stats.total_bits += item.total_bits * n_lanes
+        self.stats.total_energy_pj += sum(
+            item.total_bits * lane.energy_pj_per_bit for lane in self.lanes
+        )
 
         def _on_copy(it: TransferItem, tick: int, dropped: bool) -> None:
             if tick > state["last_tick"]:
@@ -376,7 +507,6 @@ class PacketReplication:
             if not dropped:
                 state["done"] = True
                 self.stats.packets_delivered += 1
-                self.stats.total_bits += it.total_bits * n_lanes
                 lat = tick - now
                 self.stats.total_latency_ticks += lat
                 if lat > self.stats.max_latency_ticks:

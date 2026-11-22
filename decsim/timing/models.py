@@ -257,6 +257,7 @@ class ChmSramSpillModel:
         return StageCycles(
             compute=cmp_cycles,
             memory_spill_ticks=mem_ticks,
+            overlap_memory=(self.overlap_mode == "max"),
             clock=self.clock,
             evidence=self.evidence,
         )

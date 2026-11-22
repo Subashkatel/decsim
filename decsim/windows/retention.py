@@ -92,3 +92,17 @@ class RoundRetention:
     def active_hold_count(self, key: tuple[Any, ...]) -> int:
         """Number of active tier/window holds pinning `key`."""
         return len(self._holds.get(key, ()))
+
+    def reset_for_shot(self) -> None:
+        """Clear per-shot retention holds and reset primary/shadow buffers."""
+        self._holds.clear()
+        self.primary_buffer.reset_for_shot()
+        if self.shadow_buffer is not None:
+            self.shadow_buffer.reset_for_shot()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative stats on primary and shadow buffers for a new run."""
+        self._holds.clear()
+        self.primary_buffer.reset_stats()
+        if self.shadow_buffer is not None:
+            self.shadow_buffer.reset_stats()

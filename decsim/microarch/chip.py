@@ -470,11 +470,21 @@ class DecoderChip:
         self.total_decodes: int = 0
         self.predecoder_hits: int = 0
         self.timeouts: int = 0
+        self._prev_compute_cycles: int = 0
+
+    def reset_pipeline(self) -> None:
+        """Reset inter-window ping-pong pipeline state between independent shots."""
+        self._prev_compute_cycles = 0
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Execute full microarchitectural pipeline and return `DecodeResult` + `StageCycles`."""
         self.total_decodes += 1
-        fetch_c = self.input_stage.fetch_cycles(job)
+        raw_fetch_c = self.input_stage.fetch_cycles(job)
+        # Double/N-buffered A/B ping-pong hides input fetch behind prior compute
+        if self.input_stage.num_slots >= 2 and self._prev_compute_cycles > 0:
+            fetch_c = max(0, raw_fetch_c - self._prev_compute_cycles)
+        else:
+            fetch_c = raw_fetch_c
         active_clock = self.clock
         active_mw = self.footprint.total_mw
 
@@ -485,6 +495,7 @@ class DecoderChip:
                 active_clock = pre_clk
             if not pre_res.escalated and pre_res.converged:
                 self.predecoder_hits += 1
+                self._prev_compute_cycles = pre_cycles
                 stages = StageCycles(
                     fetch=fetch_c,
                     compute=pre_cycles,
@@ -493,7 +504,7 @@ class DecoderChip:
                     evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
                 )
                 ticks = stages.total_ticks()
-                energy_pj = pre_mw * (ticks / 1_000_000.0) * 1_000.0
+                energy_pj = pre_mw * (ticks / 1_000.0)
                 return dataclasses.replace(
                     pre_res,
                     service_ticks=ticks,
@@ -509,11 +520,13 @@ class DecoderChip:
 
         # Stage 3: main compute core + decoupled timing model
         core_res = self.core.decoder.decode(job)
+        overlap_mem = False
         if self.core.timing is not None:
             base_stages = self.core.timing.estimate(job, core_res)
-            compute_c = base_stages.compute + self.core.pipe_depth
+            compute_c = max(self.core.ii_cycles, base_stages.compute + self.core.pipe_depth)
             conf_c = base_stages.confidence
             spill_t = base_stages.memory_spill_ticks
+            overlap_mem = base_stages.overlap_memory
             ev = base_stages.evidence
         else:
             compute_c = self.core.pipe_depth + max(1, len(lit_addrs) * self.core.ii_cycles)
@@ -524,32 +537,42 @@ class DecoderChip:
         # Stage 4: on-chip interconnect sync + writeback
         sync_c = self.interconnect.sync_cycles(len(lit_addrs))
         writeback_c = 1 + sync_c
+        comp_total = compute_c + mem_cost.access_cycles
+        bank_c = mem_cost.bank_conflict_cycles
+        raw_c = mem_cost.raw_hazard_cycles
 
-        total_c = (
-            fetch_c
-            + compute_c
-            + conf_c
-            + writeback_c
-            + mem_cost.bank_conflict_cycles
-            + mem_cost.raw_hazard_cycles
-        )
+        total_c = fetch_c + comp_total + conf_c + writeback_c + bank_c + raw_c
         timed_out = False
         escalated = core_res.escalated
         if self.core.timeout_cycles is not None and total_c > self.core.timeout_cycles:
             timed_out = True
             self.timeouts += 1
-            compute_c = max(0, self.core.timeout_cycles - fetch_c - writeback_c)
+            # Strictly cap total_cycles <= timeout_cycles by truncating active compute/stalls
+            cap = max(0, self.core.timeout_cycles)
+            fetch_c = min(fetch_c, cap)
+            rem = cap - fetch_c
+            writeback_c = min(writeback_c, rem)
+            rem -= writeback_c
+            conf_c = min(conf_c, rem)
+            rem -= conf_c
+            bank_c = min(bank_c, rem)
+            rem -= bank_c
+            raw_c = min(raw_c, rem)
+            rem -= raw_c
+            comp_total = min(comp_total, rem)
             if self.core.timeout_policy == "abort_escalate":
                 escalated = True
 
+        self._prev_compute_cycles = comp_total
         stages = StageCycles(
             fetch=fetch_c,
-            compute=compute_c + mem_cost.access_cycles,
+            compute=comp_total,
             confidence=conf_c,
             writeback=writeback_c,
-            bank_conflict_cycles=mem_cost.bank_conflict_cycles,
-            raw_hazard_cycles=mem_cost.raw_hazard_cycles,
+            bank_conflict_cycles=bank_c,
+            raw_hazard_cycles=raw_c,
             memory_spill_ticks=spill_t,
+            overlap_memory=overlap_mem,
             clock=active_clock,
             evidence=ev,
         )

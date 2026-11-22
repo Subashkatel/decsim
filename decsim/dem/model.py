@@ -60,6 +60,28 @@ class WindowErrorModel:
     endpoint_a: np.ndarray  # int32 [fault_count]
     endpoint_b: np.ndarray  # int32 [fault_count], -1 = boundary
     is_graphlike: bool
+    owned_seam_detectors: tuple[tuple[int, ...], ...] = ()
+
+    def apply_commit_seam(
+        self, selected_edges: np.ndarray | None, residual_detectors: np.ndarray
+    ) -> int:
+        """XOR committed owned faults' future-seam parities into `residual_detectors`.
+
+        Implements Bombin (2303.04846) / Skoric (2209.08552) pinned past-face
+        propagation so window k+1 does not double-count faults straddling the
+        commit boundary `commit_end`. Returns the number of seam flips applied.
+        """
+        if selected_edges is None or not self.owned_seam_detectors:
+            return 0
+        lit = np.flatnonzero(selected_edges)
+        flips = 0
+        for col in lit:
+            c = int(col)
+            if c < len(self.owned_seam_detectors) and self.fault_is_owned[c]:
+                for g_det in self.owned_seam_detectors[c]:
+                    residual_detectors[g_det] ^= 1
+                    flips += 1
+        return flips
 
     def apply_overlay(self, overlay: EdgeWeightOverlay | None) -> np.ndarray:
         """Return effective edge weights with per-shot erasure/leakage overlay."""
@@ -162,17 +184,28 @@ class FaultCatalog:
         round_end: int,
         commit_start: int,
         commit_end: int,
+        *,
+        pin_past_face: bool | None = None,
     ) -> WindowErrorModel:
         """Build a restricted WindowErrorModel for [round_start, round_end).
 
         Faults touching at least one in-window detector are retained; faults
         whose earliest round lies in [commit_start, commit_end) are owned by
         this window's commit region (Bombin 2303.04846; Skoric 2209.08552).
-        Faults crossing out into future buffer rounds (>= round_end) become
-        boundary edges flagged in `buffer_boundary_edges` for window-aware
-        cluster/complementary gaps (Mishima 2605.14637).
+        When `pin_past_face` is True (default for forward sliding windows where
+        `round_start == commit_start > 0`), faults with `round_min < round_start`
+        were already committed by the previous window and are omitted so the
+        past face is pinned cleanly.
+        Faults crossing out into future buffer rounds (`>= round_end`) OR past
+        buffer rounds (`< round_start` when unpinned) become boundary edges
+        flagged in `buffer_boundary_edges` for Mishima window-aware STCG.
         """
-        key = (round_start, round_end, commit_start, commit_end)
+        pin_past = (
+            pin_past_face
+            if pin_past_face is not None
+            else (round_start > 0 and round_start == commit_start)
+        )
+        key = (round_start, round_end, commit_start, commit_end, pin_past)
         cached = self._window_cache.get(key)
         if cached is not None:
             return cached
@@ -182,24 +215,37 @@ class FaultCatalog:
         )[0].astype(np.int32)
         det_map = {int(g): local for local, g in enumerate(global_dets)}
 
-        # Merge distinct faults that collapse onto the same (local_dets, obs, owned)
-        # key with independent error combination p_comb = p1(1-p2) + p2(1-p1).
-        merged: dict[tuple[tuple[int, ...], tuple[int, ...], bool], list] = {}
+        # Merge distinct faults that collapse onto the same
+        # (local_dets, obs, owned, seam_dets) key via independent combination.
+        merged: dict[tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...]], list] = {}
         for fault in self.faults:
+            if pin_past and fault.round_min < round_start:
+                continue
             local_dets = tuple(sorted(det_map[d] for d in fault.detectors if d in det_map))
             if not local_dets:
                 continue
             crosses_future = any(int(self.detector_rounds[d]) >= round_end for d in fault.detectors)
+            crosses_past = (not pin_past) and any(
+                int(self.detector_rounds[d]) < round_start for d in fault.detectors
+            )
+            crosses_buf = crosses_future or crosses_past
             owned = commit_start <= fault.round_min < commit_end
             obs = fault.observables if owned else ()
-            mkey = (local_dets, obs, owned)
+            seam_dets = (
+                tuple(
+                    sorted(d for d in fault.detectors if int(self.detector_rounds[d]) >= commit_end)
+                )
+                if owned
+                else ()
+            )
+            mkey = (local_dets, obs, owned, seam_dets)
             if mkey not in merged:
-                merged[mkey] = [fault.probability, crosses_future]
+                merged[mkey] = [fault.probability, crosses_buf]
             else:
                 p_old = merged[mkey][0]
                 p_new = fault.probability
                 merged[mkey][0] = p_old * (1.0 - p_new) + p_new * (1.0 - p_old)
-                merged[mkey][1] = merged[mkey][1] or crosses_future
+                merged[mkey][1] = merged[mkey][1] or crosses_buf
 
         n_dets = len(global_dets)
         n_faults = len(merged)
@@ -213,9 +259,12 @@ class FaultCatalog:
         weights = np.zeros(n_faults, dtype=np.float64)
         ep_a = np.full(n_faults, -1, dtype=np.int32)
         ep_b = np.full(n_faults, -1, dtype=np.int32)
+        seam_table: list[tuple[int, ...]] = []
         graphlike = True
 
-        for col, ((local_dets, obs, owned), (prob, crosses_future)) in enumerate(merged.items()):
+        for col, ((local_dets, obs, owned, seam_dets), (prob, crosses_buf)) in enumerate(
+            merged.items()
+        ):
             for r in local_dets:
                 rows.append(r)
                 cols.append(col)
@@ -233,7 +282,8 @@ class FaultCatalog:
             priors[col] = p_clamped
             weights[col] = math.log((1.0 - p_clamped) / p_clamped)
             owned_mask[col] = owned
-            if crosses_future and len(local_dets) == 1:
+            seam_table.append(seam_dets)
+            if crosses_buf and len(local_dets) == 1:
                 buf_bnd[col] = 1
             for o in obs:
                 if 0 <= o < self.observable_count:
@@ -264,6 +314,7 @@ class FaultCatalog:
             endpoint_a=ep_a,
             endpoint_b=ep_b,
             is_graphlike=graphlike,
+            owned_seam_detectors=tuple(seam_table),
         )
         self._window_cache[key] = wm
         return wm

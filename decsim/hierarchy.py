@@ -1,20 +1,18 @@
 """Generic L1/L2/L3... DecodeHierarchy DAG, DecoderPool, TierEdge, and CommitStage.
 
-Replaces hardcoded two-tier weak/strong pipelines with a validated directed
-acyclic graph of arbitrary named tiers (`L1`, `L2`, `L3`, ...), supporting:
-- 1-tier baselines (`L1` only)
-- 2-tier (`L1 -> L2`), 3-tier (`L1 -> L2 -> L3`), or N-tier cascades
-- Parallel racing / branching tiers via `race_group`
-- All 5 typed inter-tier contracts (`TierContract`):
-  1. `all_or_fallback`: full/widened window re-decode replacing upstream flips
-  2. `residual_syndrome`: downstream decodes residual syndrome & XORs flips
-  3. `prior_steering`: upstream emits updated LLR/weights steering downstream
-  4. `timeout_fallback`: upstream aborts at `timeout_ticks` and hands off
-  5. `code_concatenation`: inner-code logical outputs feed outer-code syndrome
+Supports both synchronous single-window calls (`process_window`) and full
+continuous-time discrete-event `Engine`-driven concurrent multi-patch execution
+(`submit_window_async`), with:
+- 1-tier baselines, 2-tier, 3-tier, or arbitrary acyclic N-tier DAGs
+- Parallel racing tiers via `race_group`
+- All 5 typed inter-tier contracts (`TierContract`)
+- Real per-tier bounded input buffer occupancy, AQM congestion signals, and
+  pluggable `Scheduler` competition across concurrent patches
 """
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -22,9 +20,10 @@ from typing import Any
 import numpy as np
 
 from decsim.buffers.buffers import SyndromeBuffer
-from decsim.engine import ticks_to_us
+from decsim.engine import Engine, ticks_to_us
+from decsim.escalation.aimd import AimdThreshold
 from decsim.escalation.policies import FixedThreshold, KeepTable
-from decsim.escalation.scopes import EscalationSlice, RedoWindow
+from decsim.escalation.scopes import EscalationSlice
 from decsim.interfaces import (
     BufferUnit,
     ConfidenceSignal,
@@ -35,6 +34,7 @@ from decsim.interfaces import (
     EvidenceTag,
     HardwareFootprint,
     LinkModel,
+    Observer,
     PreDecoder,
     QueueJob,
     Scheduler,
@@ -46,7 +46,11 @@ from decsim.interfaces import (
 )
 from decsim.observe.metrics import TierReport
 from decsim.pauli_frame.frame import PauliFrame
-from decsim.schedulers.policies import FifoScheduler, PreemptiveScheduler
+from decsim.schedulers.policies import (
+    FifoScheduler,
+    PreemptiveScheduler,
+    WorkStealingScheduler,
+)
 
 
 @dataclasses.dataclass
@@ -99,6 +103,13 @@ class DecoderPool:
         self.thermal_domain = thermal_domain or ThermalDomain()
 
         self._unit_free_at: list[int] = [0] * num_units
+        self._unit_busy: list[bool] = [False] * num_units
+        self._ready_q: list[QueueJob] = []
+        self._stalled_q: collections.deque[
+            tuple[DecodeJob, int, int, Callable[[TierExecutionRecord], None]]
+        ] = collections.deque()
+        self._async_meta: dict[int, dict[str, Any]] = {}
+
         self._job_seq: int = 0
         self.jobs_executed: int = 0
         self.escalations_out: int = 0
@@ -106,11 +117,31 @@ class DecoderPool:
         self.buffer_drops: int = 0
         self.total_busy_ticks: int = 0
         self.service_samples_us: list[float] = []
-        self._pending_batch: list[QueueJob] = []
 
     def reset_timing(self) -> None:
-        """Reset server free timestamps between independent shots."""
+        """Reset per-shot server/queue state while preserving cumulative telemetry."""
         self._unit_free_at = [0] * self.num_units
+        self._unit_busy = [False] * self.num_units
+        self._ready_q.clear()
+        self._stalled_q.clear()
+        self._async_meta.clear()
+        if self.buffer is not None:
+            self.buffer.reset_for_shot()
+        if hasattr(self.decoder, "reset_pipeline"):
+            self.decoder.reset_pipeline()
+
+    def reset_run_stats(self) -> None:
+        """Reset cumulative run statistics so reusing a `System` starts fresh."""
+        self.reset_timing()
+        self._job_seq = 0
+        self.jobs_executed = 0
+        self.escalations_out = 0
+        self.timeouts = 0
+        self.buffer_drops = 0
+        self.total_busy_ticks = 0
+        self.service_samples_us.clear()
+        if self.buffer is not None:
+            self.buffer.reset_stats()
 
     def _compute_result(self, job: DecodeJob) -> DecodeResult:
         # Optional pre-decoder fast path
@@ -123,17 +154,26 @@ class DecoderPool:
         else:
             res = self.decoder.decode(job)
 
-        # Attach decoupled timing model if configured
+        # Compute confidence BEFORE timing so HeliosFpgaCycleModel sees
+        # result.confidence.compute_ticks in StageCycles.confidence cleanly!
+        conf = res.confidence
+        conf_added = False
+        if self.confidence is not None and conf is None:
+            conf = self.confidence.score(job, res)
+            res = dataclasses.replace(res, confidence=conf)
+            conf_added = True
+
+        # Attach decoupled timing model if configured; preserve DecoderChip
+        # StageCycles intact when self.timing is None!
         service_ticks = res.service_ticks
         stage_cycles = res.stage_cycles
         if self.timing is not None:
             stage_cycles = self.timing.estimate(job, res)
             service_ticks = stage_cycles.total_ticks()
-
-        # Attach confidence signal if configured and not already computed
-        conf = res.confidence
-        if self.confidence is not None and conf is None:
-            conf = self.confidence.score(job, res)
+            # If timing model didn't fold confidence ticks into stage_cycles, add them
+            if conf_added and conf is not None and stage_cycles.confidence == 0:
+                service_ticks += conf.compute_ticks
+        elif conf_added and conf is not None:
             service_ticks += conf.compute_ticks
 
         # Timeout enforcement (for timeout_fallback contracts)
@@ -151,6 +191,225 @@ class DecoderPool:
             timed_out=timed_out,
             tier_name=self.name,
         )
+
+    def _dropped_record(
+        self, job: DecodeJob, jid: int, arrival_ticks: int, link_ticks: int
+    ) -> TierExecutionRecord:
+        self.buffer_drops += 1
+        n_obs = job.window_model.observable_count if job.window_model is not None else 1
+        res = DecodeResult(
+            logical_flips=tuple(0 for _ in range(n_obs)),
+            converged=False,
+            service_ticks=0,
+            tier_name=self.name,
+        )
+        return TierExecutionRecord(
+            tier_name=self.name,
+            job_id=jid,
+            arrival_ticks=arrival_ticks,
+            start_ticks=arrival_ticks,
+            finish_ticks=arrival_ticks,
+            queue_wait_ticks=0,
+            service_ticks=0,
+            link_ticks=link_ticks,
+            dropped=True,
+            result=res,
+            escalated=False,
+        )
+
+    # ------------------------------------------------------------------
+    # True Continuous-Time Discrete-Event Async Execution (Engine-driven)
+    # ------------------------------------------------------------------
+
+    def submit_async(
+        self,
+        engine: Engine,
+        job: DecodeJob,
+        *,
+        arrival_ticks: int,
+        link_ticks: int = 0,
+        on_complete: Callable[[TierExecutionRecord], None],
+    ) -> None:
+        """Enqueue `job` into this pool's live buffer & scheduler on `engine`."""
+        self._job_seq += 1
+        jid = self._job_seq
+        unit_key = (self.name, job.stream_id, job.window_id, jid)
+        now = max(engine.now, arrival_ticks)
+
+        effective_ready = now
+        if self.buffer is not None:
+            unit = BufferUnit(
+                unit_key=unit_key,
+                stream_id=job.stream_id,
+                size_bits=max(1, int(job.syndrome.size)),
+                arrival_ticks=now,
+                deadline_ticks=job.deadline_ticks,
+            )
+            admitted, buf_ready = self.buffer.write(unit, now)
+            if not admitted:
+                if self.buffer.on_full == "stall":
+                    self._stalled_q.append((job, arrival_ticks, link_ticks, on_complete))
+                    return
+                on_complete(self._dropped_record(job, jid, arrival_ticks, link_ticks))
+                return
+            effective_ready = buf_ready
+
+        qjob = QueueJob(
+            job_id=jid,
+            stream_id=job.stream_id,
+            arrival_ticks=arrival_ticks,
+            deadline_ticks=job.deadline_ticks,
+            defect_weight=job.defect_weight,
+            is_critical=job.is_critical,
+            is_multi_patch=job.is_multi_patch,
+            speculation_depth=job.speculation_depth,
+            payload=job,
+        )
+        self._async_meta[jid] = {
+            "job": job,
+            "unit_key": unit_key,
+            "arrival_ticks": arrival_ticks,
+            "link_ticks": link_ticks,
+            "on_complete": on_complete,
+            "result": None,
+            "remaining": None,
+            "first_start": None,
+            "total_service": 0,
+        }
+
+        def _make_ready() -> None:
+            if isinstance(self.scheduler, WorkStealingScheduler):
+                self.scheduler.enqueue_for_worker(jid % self.num_units, qjob)
+            else:
+                self._ready_q.append(qjob)
+            self._dispatch_async(engine)
+
+        if effective_ready > engine.now:
+            engine.schedule_at(effective_ready, _make_ready, label=f"{self.name}:ready:{jid}")
+        else:
+            _make_ready()
+
+    def _drain_stalled_async(self, engine: Engine) -> None:
+        if self.buffer is None:
+            return
+        while self._stalled_q:
+            job, arr_t, link_t, cb = self._stalled_q[0]
+            if not self.buffer.has_room(size_bits=max(1, int(job.syndrome.size)), units=1):
+                break
+            self._stalled_q.popleft()
+            self.submit_async(
+                engine,
+                job,
+                arrival_ticks=arr_t,
+                link_ticks=link_t,
+                on_complete=cb,
+            )
+
+    def _dispatch_async(self, engine: Engine) -> None:
+        is_ws = isinstance(self.scheduler, WorkStealingScheduler)
+        is_preempt = isinstance(self.scheduler, PreemptiveScheduler)
+
+        for unit_idx in range(self.num_units):
+            if self._unit_busy[unit_idx]:
+                continue
+            if is_ws:
+                assert isinstance(self.scheduler, WorkStealingScheduler)
+                qjob = self.scheduler.pop_for_worker(unit_idx)
+                if qjob is None:
+                    continue
+            else:
+                if not self._ready_q:
+                    break
+                qjob = self.scheduler.pop_next(self._ready_q, engine.now)
+
+            meta = self._async_meta.get(qjob.job_id)
+            if meta is None:
+                continue
+
+            # On first dispatch, inspect dequeue-time AQM (CoDel drop mode) & decode
+            if meta["result"] is None:
+                read_ready = engine.now
+                if self.buffer is not None and self.buffer.contains(meta["unit_key"]):
+                    dropped, read_ready = self.buffer.dequeue_check(meta["unit_key"], engine.now)
+                    if dropped:
+                        self._async_meta.pop(qjob.job_id, None)
+                        meta["on_complete"](
+                            self._dropped_record(
+                                meta["job"],
+                                qjob.job_id,
+                                meta["arrival_ticks"],
+                                meta["link_ticks"],
+                            )
+                        )
+                        self._drain_stalled_async(engine)
+                        continue
+                res = self._compute_result(meta["job"])
+                meta["result"] = res
+                meta["remaining"] = res.service_ticks + max(0, read_ready - engine.now)
+                meta["first_start"] = engine.now
+
+            self._unit_busy[unit_idx] = True
+            rem = int(meta["remaining"])
+            if is_preempt and rem > 0:
+                assert isinstance(self.scheduler, PreemptiveScheduler)
+                run_t, left_t, preempted = self.scheduler.slice_service(rem)
+            else:
+                run_t, left_t, preempted = rem, 0, False
+
+            meta["total_service"] += run_t
+            self.total_busy_ticks += run_t
+
+            def _on_slice_done(
+                u_idx: int = unit_idx,
+                qj: QueueJob = qjob,
+                m: dict[str, Any] = meta,
+                left: int = left_t,
+                was_pre: bool = preempted,
+            ) -> None:
+                self._unit_busy[u_idx] = False
+                if was_pre and left > 0:
+                    m["remaining"] = left
+                    if is_ws:
+                        assert isinstance(self.scheduler, WorkStealingScheduler)
+                        self.scheduler.enqueue_for_worker(u_idx, qj)
+                    else:
+                        self._ready_q.append(qj)
+                    self._dispatch_async(engine)
+                    return
+
+                finish = engine.now
+                self._async_meta.pop(qj.job_id, None)
+                if self.buffer is not None and self.buffer.contains(m["unit_key"]):
+                    self.buffer.release(m["unit_key"], now=finish, notify_aqm=False)
+                self._drain_stalled_async(engine)
+
+                svc_total = int(m["total_service"])
+                final_res = dataclasses.replace(m["result"], service_ticks=svc_total)
+                self.jobs_executed += 1
+                self.service_samples_us.append(ticks_to_us(svc_total))
+                rec = TierExecutionRecord(
+                    tier_name=self.name,
+                    job_id=qj.job_id,
+                    arrival_ticks=int(m["arrival_ticks"]),
+                    start_ticks=int(m["first_start"]),
+                    finish_ticks=finish,
+                    queue_wait_ticks=max(0, int(m["first_start"]) - int(m["arrival_ticks"])),
+                    service_ticks=svc_total,
+                    link_ticks=int(m["link_ticks"]),
+                    dropped=False,
+                    result=final_res,
+                    escalated=False,
+                )
+                m["on_complete"](rec)
+                self._dispatch_async(engine)
+
+            engine.schedule_in(
+                max(0, run_t), _on_slice_done, label=f"{self.name}:u{unit_idx}:j{qjob.job_id}"
+            )
+
+    # ------------------------------------------------------------------
+    # Synchronous Direct Helpers (for unit tests & standalone batch calls)
+    # ------------------------------------------------------------------
 
     def submit_batch(
         self,
@@ -193,12 +452,11 @@ class DecoderPool:
         arrival_ticks: int,
         link_ticks: int = 0,
     ) -> TierExecutionRecord:
-        """Admit to optional input buffer, claim earliest server, and execute `job`."""
+        """Synchronously admit, claim earliest server, and execute `job`."""
         self._job_seq += 1
         jid = self._job_seq
         effective_arrival = arrival_ticks
 
-        # Bounded tier input buffer check
         unit_key = (self.name, job.stream_id, job.window_id, jid)
         if self.buffer is not None:
             size_bits = max(1, int(job.syndrome.size))
@@ -212,32 +470,7 @@ class DecoderPool:
             admitted, buf_ready = self.buffer.write(unit, arrival_ticks)
             if not admitted:
                 if self.buffer.on_full == "drop":
-                    self.buffer_drops += 1
-                    empty_flips = (
-                        tuple(0 for _ in range(job.window_model.num_observables))
-                        if job.window_model is not None
-                        else (0,)
-                    )
-                    res = DecodeResult(
-                        logical_flips=empty_flips,
-                        converged=False,
-                        service_ticks=0,
-                        tier_name=self.name,
-                    )
-                    return TierExecutionRecord(
-                        tier_name=self.name,
-                        job_id=jid,
-                        arrival_ticks=arrival_ticks,
-                        start_ticks=arrival_ticks,
-                        finish_ticks=arrival_ticks,
-                        queue_wait_ticks=0,
-                        service_ticks=0,
-                        link_ticks=link_ticks,
-                        dropped=True,
-                        result=res,
-                        escalated=False,
-                    )
-                # Stall until earliest server frees a slot
+                    return self._dropped_record(job, jid, arrival_ticks, link_ticks)
                 effective_arrival = max(arrival_ticks, min(self._unit_free_at))
             else:
                 effective_arrival = buf_ready
@@ -245,7 +478,6 @@ class DecoderPool:
         result = self._compute_result(job)
         service = result.service_ticks
 
-        # Shinjuku preemptive time-slicing overhead if configured
         if isinstance(self.scheduler, PreemptiveScheduler) and service > 0:
             rem = service
             total_sliced = 0
@@ -255,7 +487,6 @@ class DecoderPool:
             service = total_sliced
             result = dataclasses.replace(result, service_ticks=service)
 
-        # Claim earliest-free server unit
         unit_idx = min(range(self.num_units), key=lambda i: self._unit_free_at[i])
         start = max(effective_arrival, self._unit_free_at[unit_idx])
         queue_wait = max(0, start - arrival_ticks)
@@ -371,6 +602,7 @@ class HierarchyOutcome:
     provisional_result: DecodeResult
     records: list[TierExecutionRecord]
     final_tier: str
+    final_job: DecodeJob
     total_link_ticks: int
     total_queue_ticks: int
     total_decode_ticks: int
@@ -419,10 +651,7 @@ class CommitStage:
 
 
 class DecodeHierarchy:
-    """Validated generic `L1 / L2 / L3 ...` decoding DAG with parallel racing.
-
-    Supports any acyclic topology of `Tier` nodes connected by typed `TierEdge`s.
-    """
+    """Validated generic `L1 / L2 / L3 ...` decoding DAG with parallel racing."""
 
     def __init__(
         self,
@@ -478,6 +707,45 @@ class DecodeHierarchy:
         for pool in self.pools.values():
             pool.reset_timing()
 
+    def reset_run_stats(self) -> None:
+        """Reset cumulative telemetry across all tier pools for a fresh run."""
+        for pool in self.pools.values():
+            pool.reset_run_stats()
+
+    def attach_engine(self, engine: Engine) -> None:
+        """Attach all inter-tier links to `engine` and reset per-shot link state."""
+        for edge in self.edges:
+            if edge.link is not None:
+                if hasattr(edge.link, "reset_for_shot"):
+                    edge.link.reset_for_shot()
+                if hasattr(edge.link, "attach_engine"):
+                    edge.link.attach_engine(engine)
+
+    def notify_congestion(self, signal: Any) -> None:
+        """Forward an AQM CongestionSignal to any `AimdThreshold` edge policy."""
+        for edge in self.edges:
+            if isinstance(edge.policy, AimdThreshold):
+                edge.policy.on_congestion(signal)
+
+    def _triggered_edges(
+        self, tier_name: str, job: DecodeJob, result: DecodeResult, now: int
+    ) -> list[TierEdge]:
+        out_edges = self._adj.get(tier_name, [])
+        if not out_edges:
+            return []
+        triggered: list[TierEdge] = []
+        for edge in out_edges:
+            if edge.contract == TierContract.TIMEOUT_FALLBACK:
+                if result.timed_out or not result.converged:
+                    triggered.append(edge)
+            elif edge.contract == TierContract.CODE_CONCATENATION:
+                triggered.append(edge)
+            else:
+                pol = edge.policy if edge.policy is not None else FixedThreshold(threshold=0.0)
+                if pol.should_escalate(job, result, now):
+                    triggered.append(edge)
+        return triggered
+
     @staticmethod
     def _transfer_over_link(
         link: LinkModel | None,
@@ -515,7 +783,6 @@ class DecodeHierarchy:
         """Apply the edge's `TierContract` and `scope` to build the downstream `DecodeJob`."""
         next_job = upstream_job
 
-        # Scope widening (RedoWindow, DoubleWindow, ClusterHaloScope)
         if edge.scope is not None and slice_builder is not None and window_bounds is not None:
             w_s, w_e, c_s, c_e, total_r = window_bounds
             esc_slice = edge.scope.build_slice(
@@ -526,8 +793,6 @@ class DecodeHierarchy:
                 total_rounds=total_r,
             )
             next_job = slice_builder(esc_slice)
-        elif edge.scope is None and isinstance(edge.scope, RedoWindow):
-            next_job = upstream_job
 
         if edge.contract == TierContract.RESIDUAL_SYNDROME:
             if upstream_result.residual_syndrome is not None:
@@ -538,12 +803,10 @@ class DecodeHierarchy:
                     next_job, prior_weights=upstream_result.updated_weights
                 )
             elif upstream_result.confidence is not None:
-                # Propagate confidence score in metadata for downstream reweighting
                 md = dict(next_job.metadata)
                 md["upstream_confidence"] = upstream_result.confidence.score
                 next_job = dataclasses.replace(next_job, metadata=md)
         elif edge.contract == TierContract.CODE_CONCATENATION:
-            # Inner code's logical flips become outer code's detection syndrome
             inner_bits = np.asarray(upstream_result.logical_flips, dtype=np.uint8)
             md = dict(next_job.metadata)
             md["inner_tier"] = edge.src
@@ -569,14 +832,242 @@ class DecodeHierarchy:
             if len(upstream.logical_flips) == len(downstream.logical_flips):
                 merged = tuple(
                     (a ^ b) & 1
-                    for a, b in zip(
-                        upstream.logical_flips,
-                        downstream.logical_flips,
-                        strict=True,
-                    )
+                    for a, b in zip(upstream.logical_flips, downstream.logical_flips, strict=True)
                 )
                 return dataclasses.replace(downstream, logical_flips=merged)
         return downstream
+
+    @staticmethod
+    def _notify_observers(
+        observers: Sequence[Observer], kind: str, tick: int, data: dict[str, Any]
+    ) -> None:
+        for obs in observers:
+            obs.on_event(kind, tick, data)
+
+    # ------------------------------------------------------------------
+    # True Continuous-Time Discrete-Event Async DAG Traversal
+    # ------------------------------------------------------------------
+
+    def submit_window_async(
+        self,
+        engine: Engine,
+        job: DecodeJob,
+        *,
+        arrival_ticks: int,
+        slice_builder: Callable[[EscalationSlice], DecodeJob] | None = None,
+        window_bounds: tuple[int, int, int, int, int] | None = None,
+        observers: Sequence[Observer] = (),
+        on_provisional: Callable[[TierExecutionRecord, bool], None] | None = None,
+        on_final: Callable[[HierarchyOutcome], None],
+    ) -> None:
+        """Asynchronously route `job` through the L1/L2/L3... DAG on `engine`."""
+        records: list[TierExecutionRecord] = []
+        escalated_tiers: list[str] = []
+        acc = {"link": 0, "queue": 0, "decode": 0, "provisional": None}
+
+        def _finish(
+            final_tier: str,
+            final_job: DecodeJob,
+            final_res: DecodeResult,
+            finish_t: int,
+            dropped: bool = False,
+        ) -> None:
+            prov = acc["provisional"] if acc["provisional"] is not None else final_res
+            on_final(
+                HierarchyOutcome(
+                    final_result=final_res,
+                    provisional_result=prov,
+                    records=records,
+                    final_tier=final_tier,
+                    final_job=final_job,
+                    total_link_ticks=int(acc["link"]),
+                    total_queue_ticks=int(acc["queue"]),
+                    total_decode_ticks=int(acc["decode"]),
+                    finish_ticks=finish_t,
+                    escalated_tiers=tuple(escalated_tiers),
+                    dropped=dropped,
+                )
+            )
+
+        def _step_after(
+            cur_tier: str,
+            cur_job: DecodeJob,
+            cur_rec: TierExecutionRecord,
+            cur_result: DecodeResult,
+            is_entry: bool,
+        ) -> None:
+            # Consume any NEW tier-buffer congestion signals once; AI when uncongested
+            t_buf = self.pools[cur_tier].buffer
+            if t_buf is not None:
+                new_sigs = t_buf.consume_signals()
+                if new_sigs:
+                    for sig in new_sigs:
+                        self.notify_congestion(sig)
+                else:
+                    self.notify_congestion(None)
+
+            triggered = (
+                []
+                if cur_rec.dropped
+                else self._triggered_edges(cur_tier, cur_job, cur_result, cur_rec.finish_ticks)
+            )
+            will_escalate = bool(triggered)
+            if is_entry and on_provisional is not None:
+                on_provisional(cur_rec, will_escalate)
+
+            if cur_rec.dropped or not triggered:
+                _finish(
+                    cur_tier, cur_job, cur_result, cur_rec.finish_ticks, dropped=cur_rec.dropped
+                )
+                return
+
+            self.pools[cur_tier].escalations_out += 1
+            cur_rec.escalated = True
+
+            first_group = triggered[0].race_group
+            racers = (
+                [e for e in triggered if e.race_group == first_group]
+                if first_group is not None
+                else [triggered[0]]
+            )
+
+            race_state: dict[str, Any] = {
+                "resolved": False,
+                "remaining": len(racers),
+                "fallback": None,
+            }
+
+            def _accept_racer(
+                edge: TierEdge, ds_rec: TierExecutionRecord, link_lat: int, ds_job: DecodeJob
+            ) -> None:
+                race_state["resolved"] = True
+                combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
+                escalated_tiers.append(edge.dst)
+                acc["link"] += link_lat
+                acc["queue"] += ds_rec.queue_wait_ticks
+                acc["decode"] += ds_rec.service_ticks
+                _step_after(edge.dst, ds_job, ds_rec, combined, is_entry=False)
+
+            for edge in racers:
+                ds_job = self._prepare_downstream_job(
+                    edge,
+                    cur_job,
+                    cur_result,
+                    slice_builder=slice_builder,
+                    window_bounds=window_bounds,
+                )
+                send_start = cur_rec.finish_ticks
+
+                def _after_link(
+                    _it: TransferItem,
+                    rx_tick: int,
+                    link_dropped: bool,
+                    _edge: TierEdge = edge,
+                    _ds_job: DecodeJob = ds_job,
+                    _start: int = send_start,
+                ) -> None:
+                    link_lat = max(0, rx_tick - _start)
+                    if link_dropped:
+                        race_state["remaining"] -= 1
+                        if race_state["remaining"] == 0 and not race_state["resolved"]:
+                            if race_state["fallback"] is not None:
+                                _accept_racer(*race_state["fallback"])
+                            else:
+                                _finish(cur_tier, cur_job, cur_result, rx_tick)
+                        return
+
+                    def _on_ds_done(
+                        ds_rec: TierExecutionRecord,
+                        _e: TierEdge = _edge,
+                        _ll: int = link_lat,
+                        _dj: DecodeJob = _ds_job,
+                    ) -> None:
+                        records.append(ds_rec)
+                        self._notify_observers(
+                            observers,
+                            f"decode:{_e.dst}",
+                            ds_rec.start_ticks,
+                            {
+                                "tier": _e.dst,
+                                "patch": _dj.stream_id,
+                                "window_id": _dj.window_id,
+                                "dur_ticks": ds_rec.service_ticks,
+                                "contract": _e.contract.value,
+                            },
+                        )
+                        race_state["remaining"] -= 1
+                        if race_state["resolved"]:
+                            return
+                        if not ds_rec.dropped and ds_rec.result.converged:
+                            _accept_racer(_e, ds_rec, _ll, _dj)
+                        else:
+                            if not ds_rec.dropped and race_state["fallback"] is None:
+                                race_state["fallback"] = (_e, ds_rec, _ll, _dj)
+                            if race_state["remaining"] == 0:
+                                if race_state["fallback"] is not None:
+                                    _accept_racer(*race_state["fallback"])
+                                else:
+                                    _finish(cur_tier, cur_job, cur_result, ds_rec.finish_ticks)
+
+                    self.pools[_edge.dst].submit_async(
+                        engine,
+                        _ds_job,
+                        arrival_ticks=rx_tick,
+                        link_ticks=link_lat,
+                        on_complete=_on_ds_done,
+                    )
+
+                if edge.link is None:
+                    _after_link(
+                        TransferItem(
+                            0, ds_job.stream_id, send_start, max(1, int(ds_job.syndrome.size))
+                        ),
+                        send_start,
+                        False,
+                    )
+                else:
+                    edge.link.send(
+                        TransferItem(
+                            item_id=ds_job.window_id,
+                            flow_id=ds_job.stream_id,
+                            arrival_ticks=send_start,
+                            size_bits=max(1, int(ds_job.syndrome.size)),
+                            header_bits=64,
+                        ),
+                        send_start,
+                        _after_link,
+                    )
+
+        def _on_entry_done(entry_rec: TierExecutionRecord) -> None:
+            records.append(entry_rec)
+            acc["provisional"] = entry_rec.result
+            acc["queue"] += entry_rec.queue_wait_ticks
+            acc["decode"] += entry_rec.service_ticks
+            self._notify_observers(
+                observers,
+                f"decode:{self.entry_tier}",
+                entry_rec.start_ticks,
+                {
+                    "tier": self.entry_tier,
+                    "patch": job.stream_id,
+                    "window_id": job.window_id,
+                    "dur_ticks": entry_rec.service_ticks,
+                    "escalated": False,
+                },
+            )
+            _step_after(self.entry_tier, job, entry_rec, entry_rec.result, is_entry=True)
+
+        self.pools[self.entry_tier].submit_async(
+            engine,
+            job,
+            arrival_ticks=arrival_ticks,
+            link_ticks=0,
+            on_complete=_on_entry_done,
+        )
+
+    # ------------------------------------------------------------------
+    # Synchronous Direct Window Traversal
+    # ------------------------------------------------------------------
 
     def process_window(
         self,
@@ -586,8 +1077,12 @@ class DecodeHierarchy:
         slice_builder: Callable[[EscalationSlice], DecodeJob] | None = None,
         window_bounds: tuple[int, int, int, int, int] | None = None,
         observer: Any = None,
+        observers: Sequence[Observer] = (),
     ) -> HierarchyOutcome:
-        """Execute `job` starting at `entry_tier`, traversing escalation/race edges."""
+        """Synchronously execute `job` starting at `entry_tier`, traversing DAG edges."""
+        obs_list = list(observers)
+        if observer is not None:
+            obs_list.append(observer)
         records: list[TierExecutionRecord] = []
         escalated_tiers: list[str] = []
 
@@ -604,17 +1099,17 @@ class DecodeHierarchy:
         records.append(entry_rec)
         total_queue += entry_rec.queue_wait_ticks
         total_decode += entry_rec.service_ticks
-        if observer is not None:
-            observer.on_event(
-                f"decode:{cur_tier}",
-                entry_rec.start_ticks,
-                {
-                    "tier": cur_tier,
-                    "window_id": job.window_id,
-                    "dur_ticks": entry_rec.service_ticks,
-                    "escalated": False,
-                },
-            )
+        self._notify_observers(
+            obs_list,
+            f"decode:{cur_tier}",
+            entry_rec.start_ticks,
+            {
+                "tier": cur_tier,
+                "window_id": job.window_id,
+                "dur_ticks": entry_rec.service_ticks,
+                "escalated": False,
+            },
+        )
 
         provisional_result = entry_rec.result
         cur_rec = entry_rec
@@ -627,6 +1122,7 @@ class DecodeHierarchy:
                 provisional_result=provisional_result,
                 records=records,
                 final_tier=cur_tier,
+                final_job=cur_job,
                 total_link_ticks=0,
                 total_queue_ticks=total_queue,
                 total_decode_ticks=total_decode,
@@ -635,36 +1131,20 @@ class DecodeHierarchy:
                 dropped=True,
             )
 
-        # Traverse DAG edges until no outgoing edge triggers
         while True:
-            out_edges = self._adj.get(cur_tier, [])
-            if not out_edges:
-                break
-
-            triggered: list[TierEdge] = []
-            for edge in out_edges:
-                if edge.contract == TierContract.TIMEOUT_FALLBACK:
-                    if cur_result.timed_out or not cur_result.converged:
-                        triggered.append(edge)
-                elif edge.contract == TierContract.CODE_CONCATENATION:
-                    triggered.append(edge)
-                else:
-                    pol = edge.policy if edge.policy is not None else FixedThreshold(threshold=0.0)
-                    if pol.should_escalate(cur_job, cur_result, finish_ticks):
-                        triggered.append(edge)
-
+            triggered = self._triggered_edges(cur_tier, cur_job, cur_result, finish_ticks)
             if not triggered:
                 break
 
             self.pools[cur_tier].escalations_out += 1
             cur_rec.escalated = True
 
-            # Check for parallel racing group
             first_group = triggered[0].race_group
-            if first_group is not None:
-                racers = [e for e in triggered if e.race_group == first_group]
-            else:
-                racers = [triggered[0]]
+            racers = (
+                [e for e in triggered if e.race_group == first_group]
+                if first_group is not None
+                else [triggered[0]]
+            )
 
             candidates: list[tuple[TierEdge, TierExecutionRecord, int, DecodeJob]] = []
             for edge in racers:
@@ -688,24 +1168,23 @@ class DecodeHierarchy:
                     ds_job, arrival_ticks=rx_tick, link_ticks=link_lat
                 )
                 records.append(ds_rec)
-                if observer is not None:
-                    observer.on_event(
-                        f"decode:{edge.dst}",
-                        ds_rec.start_ticks,
-                        {
-                            "tier": edge.dst,
-                            "window_id": ds_job.window_id,
-                            "dur_ticks": ds_rec.service_ticks,
-                            "contract": edge.contract.value,
-                        },
-                    )
+                self._notify_observers(
+                    obs_list,
+                    f"decode:{edge.dst}",
+                    ds_rec.start_ticks,
+                    {
+                        "tier": edge.dst,
+                        "window_id": ds_job.window_id,
+                        "dur_ticks": ds_rec.service_ticks,
+                        "contract": edge.contract.value,
+                    },
+                )
                 if not ds_rec.dropped:
                     candidates.append((edge, ds_rec, link_lat, ds_job))
 
             if not candidates:
                 break
 
-            # Racing winner: earliest converged finish_ticks (tie-break highest confidence)
             def _race_key(
                 item: tuple[TierEdge, TierExecutionRecord, int, DecodeJob],
             ) -> tuple[int, int, float]:
@@ -734,6 +1213,7 @@ class DecodeHierarchy:
             provisional_result=provisional_result,
             records=records,
             final_tier=cur_tier,
+            final_job=cur_job,
             total_link_ticks=total_link,
             total_queue_ticks=total_queue,
             total_decode_ticks=total_decode,

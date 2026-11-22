@@ -82,7 +82,39 @@ class SyndromeBuffer:
         self._area_bits: float = 0.0
         self._occupancy_hist: dict[int, int] = {}
         self.signals: list[CongestionSignal] = []
+        self._signal_cursor: int = 0
         self.stats = BufferStats()
+
+    def consume_signals(self) -> list[CongestionSignal]:
+        """Return and mark consumed any new AQM congestion signals since last call."""
+        if self._signal_cursor >= len(self.signals):
+            return []
+        out = self.signals[self._signal_cursor :]
+        self._signal_cursor = len(self.signals)
+        return out
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot entries, reservations, and clock state between shots."""
+        self._entries.clear()
+        self._reservations.clear()
+        self._used_bits = 0
+        self._reserved_units = 0
+        self._reserved_bits = 0
+        self._last_tick = 0
+        self._area_units = 0.0
+        self._area_bits = 0.0
+        self._occupancy_hist.clear()
+        self.signals.clear()
+        self._signal_cursor = 0
+        if self.spill_target is not None:
+            self.spill_target.reset_for_shot()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative statistics at the start of a new `System.run()`."""
+        self.reset_for_shot()
+        self.stats = BufferStats()
+        if self.spill_target is not None:
+            self.spill_target.reset_stats()
 
     @property
     def occupancy_units(self) -> int:
@@ -192,14 +224,44 @@ class SyndromeBuffer:
         self.stats.reads += len(keys)
         return now
 
-    def release(self, unit_key: tuple[Any, ...], now: int | None = None) -> None:
-        """Free storage occupied by `unit_key` and notify AQM on dequeue."""
+    def dequeue_check(self, unit_key: tuple[Any, ...], now: int) -> tuple[bool, int]:
+        """Inspect AQM on dequeue (e.g. CoDel drop mode) before serving `unit_key`.
+
+        Returns `(dropped, read_ready_tick)`. If AQM emits `kind='drop'`, removes
+        the unit from storage immediately, increments `writes_dropped`, and
+        returns `(True, now)` so the consumer skips serving it.
+        """
+        self._advance_time(now)
+        entry = self._entries.get(unit_key)
+        if entry is None:
+            return False, self.read((unit_key,), now)
+        unit, enq_tick = entry
+        sig = self.aqm.on_dequeue(unit, now, enq_tick, len(self._entries))
+        if sig is not None:
+            self.signals.append(sig)
+            if sig.kind == "ecn_mark":
+                self.stats.ecn_marks += 1
+            elif sig.kind == "drop":
+                self._entries.pop(unit_key, None)
+                self._used_bits -= unit.size_bits
+                self.stats.writes_dropped += 1
+                return True, now
+        return False, self.read((unit_key,), now)
+
+    def release(
+        self,
+        unit_key: tuple[Any, ...],
+        now: int | None = None,
+        *,
+        notify_aqm: bool = True,
+    ) -> None:
+        """Free storage occupied by `unit_key` and optionally notify AQM."""
         t = self._last_tick if now is None else now
         self._advance_time(t)
         entry = self._entries.pop(unit_key, None)
         if entry is None:
             if self.spill_target is not None:
-                self.spill_target.release(unit_key, now=t)
+                self.spill_target.release(unit_key, now=t, notify_aqm=notify_aqm)
             return
         unit, enq_tick = entry
         self._used_bits -= unit.size_bits
@@ -207,11 +269,14 @@ class SyndromeBuffer:
         sojourn = max(0, t - enq_tick)
         self.stats.total_sojourn_ticks += sojourn
         self.stats.sojourn_samples += 1
-        sig = self.aqm.on_dequeue(unit, t, enq_tick, len(self._entries))
-        if sig is not None:
-            self.signals.append(sig)
-            if sig.kind == "ecn_mark":
-                self.stats.ecn_marks += 1
+        if notify_aqm:
+            sig = self.aqm.on_dequeue(unit, t, enq_tick, len(self._entries))
+            if sig is not None:
+                self.signals.append(sig)
+                if sig.kind == "ecn_mark":
+                    self.stats.ecn_marks += 1
+                elif sig.kind == "drop":
+                    self.stats.writes_dropped += 1
 
     def contains(self, unit_key: tuple[Any, ...]) -> bool:
         """Return True if `unit_key` is currently stored."""
@@ -284,6 +349,13 @@ class PortedSyndromeBuffer(SyndromeBuffer):
         self._r_free: list[int] = [0] * read_ports
         self._w_free: list[int] = [0] * write_ports
         self._rw_free: list[int] = [0] * rw_ports
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot port-busy timestamps along with buffer entries."""
+        super().reset_for_shot()
+        self._r_free = [0] * len(self._r_free)
+        self._w_free = [0] * len(self._w_free)
+        self._rw_free = [0] * len(self._rw_free)
 
     def _claim_port(self, pools: tuple[list[int], ...], now: int, dur_ticks: int) -> int:
         best_pool: list[int] | None = None
@@ -369,6 +441,13 @@ class RegionBuffer(SyndromeBuffer):
         self._sram_used_bits: int = 0
         self._dram_used_bits: int = 0
 
+    def reset_for_shot(self) -> None:
+        """Reset per-shot SRAM/DRAM region occupancy between shots."""
+        super().reset_for_shot()
+        self._spilled_keys.clear()
+        self._sram_used_bits = 0
+        self._dram_used_bits = 0
+
     @property
     def sram_used_bits(self) -> int:
         """Bits currently resident in on-chip SRAM."""
@@ -423,7 +502,13 @@ class RegionBuffer(SyndromeBuffer):
             self.stats.total_spill_ticks += extra
         return now + extra
 
-    def release(self, unit_key: tuple[Any, ...], now: int | None = None) -> None:
+    def release(
+        self,
+        unit_key: tuple[Any, ...],
+        now: int | None = None,
+        *,
+        notify_aqm: bool = True,
+    ) -> None:
         """Free SRAM or DRAM footprint for `unit_key`."""
         entry = self._entries.get(unit_key)
         if entry is not None:
@@ -433,4 +518,4 @@ class RegionBuffer(SyndromeBuffer):
                 self._dram_used_bits = max(0, self._dram_used_bits - bits)
             else:
                 self._sram_used_bits = max(0, self._sram_used_bits - bits)
-        super().release(unit_key, now=now)
+        super().release(unit_key, now=now, notify_aqm=notify_aqm)

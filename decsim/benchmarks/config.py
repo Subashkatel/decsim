@@ -49,9 +49,11 @@ from decsim.system import System
 from decsim.timing import (
     ChmSramSpillModel,
     CollisionClusteringModel,
+    DetectionEventTime,
     FixedLatency,
     HeliosFpgaCycleModel,
     MeasuredHostTiming,
+    PairCompareCount,
 )
 from decsim.windows import AdaptiveWindow, ParallelWindow, SlidingWindow
 
@@ -179,6 +181,16 @@ def _make_timing(spec: Any) -> Any:
         return HeliosFpgaCycleModel(**params)
     if kind == "collision_clustering":
         return CollisionClusteringModel(**params)
+    if kind == "pair_compare":
+        if not params or params == {"preset": "riverlane_2ghz_asic"}:
+            return PairCompareCount.riverlane_2ghz_asic()
+        if "clock_mhz" in params:
+            params["clock"] = Clock(mhz=float(params.pop("clock_mhz")))
+        return PairCompareCount(**params)
+    if kind == "detection_event":
+        if "epyc_distance" in params:
+            return DetectionEventTime.epyc_9654_correlated(int(params["epyc_distance"]))
+        return DetectionEventTime(**params)
     if kind == "chm_spill":
         return ChmSramSpillModel(**params)
     if kind == "measured_host":

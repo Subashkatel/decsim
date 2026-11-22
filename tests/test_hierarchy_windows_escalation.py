@@ -360,3 +360,152 @@ def test_escalation_scopes_toshio_ipw_pinpoint_deadline_and_aimd() -> None:
     at = AimdThreshold(initial_threshold=4.0, alpha=0.1, beta=0.5)
     at.on_congestion(CongestionSignal(tick=0, flow_id="S0", kind="ecn_mark"))
     assert abs(at.threshold - 2.0) < 1e-9
+
+
+def test_v1_parity_folding_absorbing_double_window_pair_compare_and_detection_event() -> None:
+    """Verify folding, absorbing DoubleWindow, PairCompareCount, and DetectionEventTime."""
+    from decsim.benchmarks.config import load_system_config
+    from decsim.decoders import CorrelatedPyMatchingDecoder
+    from decsim.escalation import decibels_to_nats, nats_to_decibels
+    from decsim.system import System
+    from decsim.timing import DetectionEventTime, PairCompareCount
+    from decsim.workloads import from_stim
+
+    # 1. dB <-> nats conversion & FixedThreshold(threshold_db=20.0)
+    nats_20 = decibels_to_nats(20.0)
+    assert abs(nats_to_decibels(nats_20) - 20.0) < 1e-12
+    assert abs(FixedThreshold(threshold_db=20.0).threshold - nats_20) < 1e-12
+
+    # 2. Final-layer folding & SlidingWindow(flush vs lookahead)
+    circ = surface_code_memory(distance=3, rounds=12, physical_error_rate=5e-3, noise_model="SD6")
+    cat_unfolded = FaultCatalog(circ)
+    cat_folded = FaultCatalog(circ, round_count=12)
+    assert cat_folded.num_rounds == 12
+    assert cat_unfolded.num_rounds == 13
+    w_flush = SlidingWindow(commit_rounds=3, buffer_rounds=3, terminal_policy="flush").plan_windows(
+        12
+    )
+    w_look = SlidingWindow(
+        commit_rounds=3, buffer_rounds=3, terminal_policy="lookahead"
+    ).plan_windows(12)
+    assert len(w_flush) == 3 and w_flush[-1].commit_end == 12
+    assert len(w_look) == 4 and w_look[-1].commit_start == 9
+
+    # 3. Toshio absorbing DoubleWindow + PairCompareCount + DetectionEventTime end-to-end
+    wl = from_stim(circ, name="d3_r12", distance=3, round_count=12)
+    dets, obs = circ.compile_detector_sampler(seed=11).sample(shots=25, separate_observables=True)
+    dets_u8 = dets.astype(np.uint8)
+    obs_u8 = obs.astype(np.uint8)
+
+    sys_weak = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=UnionFindDecoder(weight_step=1.0),
+                    timing=PairCompareCount.riverlane_2ghz_asic(),
+                )
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3, terminal_policy="flush"),
+    )
+    rep_weak = sys_weak.run(wl, shots=25, seed=0, precomputed_samples={"P0": (dets_u8, obs_u8)})
+    assert rep_weak.latency_mean_us > 0.0
+
+    sys_abs_never = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=UnionFindDecoder(weight_step=1.0),
+                    timing=PairCompareCount.riverlane_2ghz_asic(),
+                    confidence=ClusterGap(),
+                ),
+                Tier(
+                    name="L2",
+                    decoder=CorrelatedPyMatchingDecoder(),
+                    timing=DetectionEventTime.epyc_9654_correlated(5),
+                ),
+            ],
+            edges=[
+                TierEdge(
+                    src="L1",
+                    dst="L2",
+                    contract=TierContract.ALL_OR_FALLBACK,
+                    policy=FixedThreshold(threshold=-1.0),
+                    scope=DoubleWindow(buffer_rounds=3, absorbing=True),
+                )
+            ],
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3, terminal_policy="flush"),
+    )
+    rep_never = sys_abs_never.run(
+        wl, shots=25, seed=0, precomputed_samples={"P0": (dets_u8, obs_u8)}
+    )
+    assert rep_never.logical_errors == rep_weak.logical_errors
+    assert rep_never.tier_reports["L2"].jobs_executed == 0
+
+    sys_abs_20db = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="L1",
+                    decoder=UnionFindDecoder(weight_step=1.0),
+                    timing=PairCompareCount.riverlane_2ghz_asic(),
+                    confidence=ClusterGap(),
+                ),
+                Tier(
+                    name="L2",
+                    decoder=CorrelatedPyMatchingDecoder(),
+                    timing=DetectionEventTime.epyc_9654_correlated(5),
+                ),
+            ],
+            edges=[
+                TierEdge(
+                    src="L1",
+                    dst="L2",
+                    contract=TierContract.ALL_OR_FALLBACK,
+                    policy=FixedThreshold(threshold_db=20.0),
+                    scope=DoubleWindow(buffer_rounds=3, absorbing=True),
+                )
+            ],
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3, terminal_policy="flush"),
+    )
+    rep_20db = sys_abs_20db.run(wl, shots=25, seed=0, precomputed_samples={"P0": (dets_u8, obs_u8)})
+    assert rep_20db.tier_reports["L2"].jobs_executed > 0
+    # Absorbing double windows reduce total L1 jobs compared to non-absorbing 25 * 3 = 75
+    assert rep_20db.tier_reports["L1"].jobs_executed < 25 * 3
+
+    # 4. Declarative config loader supports pair_compare and detection_event timing
+    name_cfg, sys_cfg = load_system_config(
+        {
+            "name": "paper_18nov_v3",
+            "tiers": [
+                {
+                    "name": "L1",
+                    "decoder": {"type": "union_find", "weight_step": 1.0},
+                    "timing": {"type": "pair_compare"},
+                    "confidence": "cluster_gap",
+                },
+                {
+                    "name": "L2",
+                    "decoder": "correlated_pymatching",
+                    "timing": {"type": "detection_event", "epyc_distance": 5},
+                },
+            ],
+            "edges": [
+                {
+                    "src": "L1",
+                    "dst": "L2",
+                    "policy": {"type": "fixed_threshold", "threshold_db": 20.0},
+                    "scope": {"type": "double_window", "buffer_rounds": 3, "absorbing": True},
+                }
+            ],
+        }
+    )
+    assert name_cfg == "paper_18nov_v3"
+    rep_cfg = sys_cfg.run(
+        wl, shots=5, seed=0, precomputed_samples={"P0": (dets_u8[:5], obs_u8[:5])}
+    )
+    assert rep_cfg.num_shots == 5 and rep_cfg.latency_mean_us > 0.0

@@ -372,3 +372,73 @@ class MeasuredHostTiming:
         del job, result
         cycles = max(1, int(round(ns_to_ticks(self._last_ns) / self.clock.period_ticks)))
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
+
+
+class DetectionEventTime:
+    """Empirical power-law timing model in detection events (Higgott & Gidney 2303.15933).
+
+    Computes:
+        `latency_us = scale * (intercept_us + coefficient_us * (events ** exponent))`
+
+    Matches `decsim` v1's `detection_event_time.DetectionEventTime` and `strong_rule.sh`
+    (Correlated PyMatching 2.4 measured per distance on a named CPU core).
+    """
+
+    def __init__(
+        self,
+        *,
+        intercept_us: float,
+        coefficient_us: float,
+        exponent: float = 1.0,
+        scale: float = 1.0,
+        source: str = "measured",
+        clock: Clock = ROOM_CLOCK_1GHZ,
+        evidence: EvidenceTag = EvidenceTag.MEASURED_CLASSICAL_LOOP,
+    ) -> None:
+        if not math.isfinite(intercept_us) or intercept_us < 0.0:
+            raise ValueError(f"intercept_us must be finite >= 0, got {intercept_us!r}")
+        if not math.isfinite(coefficient_us) or coefficient_us < 0.0:
+            raise ValueError(f"coefficient_us must be finite >= 0, got {coefficient_us!r}")
+        if not math.isfinite(exponent) or exponent <= 0.0:
+            raise ValueError(f"exponent must be finite > 0, got {exponent!r}")
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"scale must be finite > 0, got {scale!r}")
+        self.intercept_us = float(intercept_us)
+        self.coefficient_us = float(coefficient_us)
+        self.exponent = float(exponent)
+        self.scale = float(scale)
+        self.source = str(source)
+        self.clock = clock
+        self.evidence = evidence
+
+    @classmethod
+    def epyc_9654_correlated(cls, distance: int) -> DetectionEventTime:
+        """Preset from `jobs/strong_rule.sh` (AMD EPYC 9654, PyMatching 2.4 correlated)."""
+        table: dict[int, tuple[float, float, float]] = {
+            5: (0.1069, 0.34874, 1.2729),
+            7: (0.2617, 0.22580, 1.3545),
+            9: (0.5822, 0.27690, 1.3120),
+            11: (1.0146, 0.14137, 1.3960),
+        }
+        if distance not in table:
+            raise ValueError(f"No EPYC 9654 preset for distance={distance!r}; have {sorted(table)}")
+        b, c, e = table[distance]
+        return cls(
+            intercept_us=b,
+            coefficient_us=c,
+            exponent=e,
+            scale=1.0,
+            source=f"EPYC 9654 PyMatching 2.4 correlated (d={distance})",
+        )
+
+    def latency_us(self, events: int) -> float:
+        """Return model latency in microseconds for `events` detection events."""
+        n = max(0, int(events))
+        return self.scale * (self.intercept_us + self.coefficient_us * (n**self.exponent))
+
+    def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
+        """Price `job` from its syndrome defect weight (`events`)."""
+        del result
+        us = self.latency_us(job.defect_weight)
+        cycles = max(0, int(round(us_to_ticks(us) / self.clock.period_ticks)))
+        return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)

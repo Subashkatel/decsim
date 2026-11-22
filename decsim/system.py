@@ -159,7 +159,9 @@ class System:
         self.observers: list[Observer] = list(observers)
         self.integration_scope = integration_scope
 
-        self._window_model_cache: dict[tuple[str, int, int, int, int, bool], WindowErrorModel] = {}
+        self._window_model_cache: dict[
+            tuple[str, int, int, int, int, bool, bool, bool], WindowErrorModel
+        ] = {}
 
     def _emit(self, kind: str, tick: int, data: dict[str, Any]) -> None:
         for obs in self.observers:
@@ -174,13 +176,24 @@ class System:
         commit_end: int,
         *,
         pin_past_face: bool | None = None,
+        pin_future_face: bool = False,
+        own_past_seam: bool = False,
     ) -> WindowErrorModel:
         pin = (
             pin_past_face
             if pin_past_face is not None
             else (start_r > 0 and start_r == commit_start)
         )
-        key = (patch.patch_id, start_r, end_r, commit_start, commit_end, pin)
+        key = (
+            patch.patch_id,
+            start_r,
+            end_r,
+            commit_start,
+            commit_end,
+            pin,
+            bool(pin_future_face),
+            bool(own_past_seam),
+        )
         cached = self._window_model_cache.get(key)
         if cached is not None:
             return cached
@@ -190,6 +203,8 @@ class System:
             commit_start=commit_start,
             commit_end=commit_end,
             pin_past_face=pin,
+            pin_future_face=pin_future_face,
+            own_past_seam=own_past_seam,
         )
         self._window_model_cache[key] = wm
         return wm
@@ -425,6 +440,16 @@ class System:
             SpeculativeVerifier(propagating_only_restart=True) if is_speculative else None
         )
         use_seam_prop = (not is_parallel) and (not is_speculative)
+        absorbing_edge: TierEdge | None = None
+        if use_seam_prop:
+            for _edge in self.hierarchy.edges:
+                if (
+                    _edge.src == self.hierarchy.entry_tier
+                    and isinstance(_edge.scope, DoubleWindow)
+                    and _edge.scope.absorbing
+                ):
+                    absorbing_edge = _edge
+                    break
 
         shot_state: dict[str, Any] = {
             "failed": False,
@@ -475,6 +500,10 @@ class System:
                 "round_keys": {},
                 "launched_windows": set(),
                 "committed_windows": set(),
+                "absorbed_windows": set(),
+                "restart_own_past_seam": set(),
+                "weak_committed": set(),
+                "held_double_windows": [],
                 "window_landed_at": {},
             }
 
@@ -528,17 +557,261 @@ class System:
             for pid_w in woke_pids:
                 _try_launch_ready_windows(pid_w)
 
+        def _try_release_held_double_windows(pid: str) -> None:
+            if absorbing_edge is None:
+                return
+            ctx = patch_ctx[pid]
+            patch: PatchStream = ctx["patch"]
+            dst_rt = self.hierarchy.pools[absorbing_edge.dst]
+            for h in ctx["held_double_windows"]:
+                if h["launched"]:
+                    continue
+                s0, s1 = h["strong_start"], h["strong_end"]
+                if not all(r in ctx["landed_rounds"] for r in range(s0, s1)):
+                    continue
+                rw_id = h["restart_wid"]
+                if rw_id is not None and rw_id not in ctx["weak_committed"]:
+                    continue
+                h["launched"] = True
+                pin_past = s0 > 0
+                pin_future = rw_id is not None
+                swm = self._get_window_model(
+                    patch,
+                    s0,
+                    s1,
+                    s0,
+                    s1,
+                    pin_past_face=pin_past,
+                    pin_future_face=pin_future,
+                )
+                ssyn = swm.extract_syndrome(ctx["residual_dets"])
+                s_erased_dets: list[int] = []
+                for r in range(s0, s1):
+                    s_erased_dets.extend(ctx["round_erasures"].get(r, ()))
+                s_erased_edges = _erased_detectors_to_edges(s_erased_dets, swm)
+                s_overlay = self.qpu.build_erasure_overlay(s_erased_edges, swm.num_edges)
+                t_rel = max(eng.now, h["t_esc"])
+                sjob = DecodeJob(
+                    stream_id=pid,
+                    window_id=h["owner_wid"],
+                    syndrome=ssyn,
+                    num_rounds=max(0, s1 - s0),
+                    window_model=swm,
+                    arrival_ticks=t_rel,
+                    deadline_ticks=h["deadline"],
+                    weight_overlay=s_overlay,
+                    erasure_flags=s_erased_edges,
+                    is_critical=patch.is_critical,
+                    is_multi_patch=patch.is_multi_patch,
+                    metadata={"shot_idx": shot_idx},
+                )
+                t_link_start = t_rel
+
+                def _dispatch_l2(
+                    _t_arr_l2: int,
+                    _drop_link: bool,
+                    _h: dict[str, Any] = h,
+                    _sjob: DecodeJob = sjob,
+                    _t_ls: int = t_link_start,
+                ) -> None:
+                    link_t_inter = max(0, _t_arr_l2 - _t_ls)
+                    if _drop_link:
+                        shot_state["window_drops"] += 1
+                        zeros = tuple(0 for _ in _h["l1_rec"].result.logical_flips)
+                        commit_stage.commit_final(pid, _h["owner_wid"], zeros, _t_arr_l2)
+                        _finish_window_feedback(
+                            pid=pid,
+                            spec=_h["spec"],
+                            flips=zeros,
+                            finish_ticks=_t_arr_l2,
+                            total_link_ticks=link_t_inter,
+                            total_queue_ticks=_h["l1_rec"].queue_wait_ticks,
+                            total_decode_ticks=_h["l1_rec"].service_ticks,
+                            dep_wait_ticks=_h["dep_wait_ticks"],
+                            r_keys=_h["r_keys"],
+                            last_r=_h["last_r"],
+                            deadline=_h["deadline"],
+                            final_tier=absorbing_edge.dst,
+                            dropped=True,
+                        )
+                        return
+
+                    def _on_l2_done(
+                        l2_rec: TierExecutionRecord,
+                        _h2: dict[str, Any] = _h,
+                        _lt: int = link_t_inter,
+                    ) -> None:
+                        if l2_rec.dropped:
+                            shot_state["window_drops"] += 1
+                        commit_stage.commit_final(
+                            pid,
+                            _h2["owner_wid"],
+                            l2_rec.result.logical_flips,
+                            l2_rec.finish_ticks,
+                        )
+                        _finish_window_feedback(
+                            pid=pid,
+                            spec=_h2["spec"],
+                            flips=l2_rec.result.logical_flips,
+                            finish_ticks=l2_rec.finish_ticks,
+                            total_link_ticks=_lt + l2_rec.link_ticks,
+                            total_queue_ticks=(
+                                _h2["l1_rec"].queue_wait_ticks + l2_rec.queue_wait_ticks
+                            ),
+                            total_decode_ticks=(_h2["l1_rec"].service_ticks + l2_rec.service_ticks),
+                            dep_wait_ticks=_h2["dep_wait_ticks"],
+                            r_keys=_h2["r_keys"],
+                            last_r=_h2["last_r"],
+                            deadline=_h2["deadline"],
+                            final_tier=absorbing_edge.dst,
+                            dropped=l2_rec.dropped,
+                        )
+
+                    dst_rt.submit_async(
+                        eng,
+                        _sjob,
+                        arrival_ticks=_t_arr_l2,
+                        link_ticks=link_t_inter,
+                        on_complete=_on_l2_done,
+                    )
+
+                if absorbing_edge.link is None:
+                    _dispatch_l2(t_rel, False)
+                else:
+                    l_item = TransferItem(
+                        item_id=h["owner_wid"],
+                        flow_id=f"{pid}:{absorbing_edge.src}->{absorbing_edge.dst}",
+                        arrival_ticks=t_rel,
+                        size_bits=max(1, int(ssyn.size)),
+                        header_bits=64,
+                    )
+                    absorbing_edge.link.send(
+                        l_item,
+                        t_rel,
+                        lambda _it, _ta, _dr, _fn=_dispatch_l2: _fn(_ta, _dr),
+                    )
+
+        def _finish_window_feedback(
+            *,
+            pid: str,
+            spec: WindowSpec,
+            flips: tuple[int, ...],
+            finish_ticks: int,
+            total_link_ticks: int,
+            total_queue_ticks: int,
+            total_decode_ticks: int,
+            dep_wait_ticks: int,
+            r_keys: list[Any],
+            last_r: int,
+            deadline: int | None,
+            final_tier: str,
+            dropped: bool,
+        ) -> None:
+            ctx = patch_ctx[pid]
+            patch: PatchStream = ctx["patch"]
+            t_fb_start = finish_ticks
+            fb_item = TransferItem(
+                item_id=spec.window_id,
+                flow_id=pid,
+                arrival_ticks=t_fb_start,
+                size_bits=max(1, len(flips)),
+                header_bits=32,
+            )
+
+            def _on_fb(_it: TransferItem, t_fb_link: int, _drop: bool) -> None:
+                if _drop:
+                    shot_state["window_drops"] += 1
+                    zeros = tuple(0 for _ in flips)
+                    shot_frame.commit(pid, spec.window_id, zeros, t_fb_link, provisional=False)
+                    t_landed = t_fb_link
+                else:
+                    t_landed = self.controller.send_feedback(t_fb_link)
+                fb_ticks = max(0, t_landed - t_fb_start)
+                ctx["window_landed_at"][spec.window_id] = t_landed
+
+                stall_ticks = 0
+                barriers_in_win = [
+                    b for b in patch.t_barrier_rounds if spec.commit_start <= b < spec.commit_end
+                ]
+                if barriers_in_win and self.barrier_mode == "stall":
+                    barrier_due = ctx["round_ts"][max(barriers_in_win)]
+                    if t_landed > barrier_due:
+                        stall_ticks = t_landed - barrier_due
+                        shot_state["stall_ticks"] += stall_ticks
+                        if self.qpu.apply_stall(stall_ticks, zone_name=patch.zone_name):
+                            shot_state["failed"] = True
+                    m_out = self.qpu.magic_factory.request_state(t_landed)
+                    if m_out.wait_ticks > 0:
+                        stall_ticks += m_out.wait_ticks
+                        shot_state["stall_ticks"] += m_out.wait_ticks
+                        if self.qpu.apply_stall(m_out.wait_ticks, zone_name=patch.zone_name):
+                            shot_state["failed"] = True
+                    shot_frame.cross_non_clifford_barrier(
+                        pid,
+                        spec.window_id,
+                        window_ids=(spec.window_id,),
+                        stall_ticks=stall_ticks,
+                    )
+
+                self.retention.release(
+                    r_keys,
+                    holder_tier=self.hierarchy.entry_tier,
+                    window_id=spec.window_id,
+                    now=t_landed,
+                )
+                _drain_stalled_rounds()
+
+                readout_t = ctx["round_readout_lat"][last_r]
+                link_t = ctx["round_uplink_lat"][last_r] + total_link_ticks
+                buf_t = ctx["round_buf_lat"][last_r]
+                bd = LatencyBreakdown(
+                    readout_us=ticks_to_us(readout_t),
+                    link_us=ticks_to_us(link_t),
+                    queue_us=ticks_to_us(total_queue_ticks + buf_t + dep_wait_ticks),
+                    decode_us=ticks_to_us(total_decode_ticks),
+                    feedback_us=ticks_to_us(fb_ticks),
+                    stall_us=ticks_to_us(stall_ticks),
+                )
+                breakdowns.append(bd)
+                latencies_us.append(bd.total_us)
+                if deadline is not None and t_landed > deadline:
+                    shot_state["dl_misses"] += 1
+                if t_landed > shot_state["max_tick"]:
+                    shot_state["max_tick"] = t_landed
+
+                self._emit(
+                    "window_complete",
+                    t_landed,
+                    {
+                        "shot": shot_idx,
+                        "patch": pid,
+                        "window_id": spec.window_id,
+                        "final_tier": final_tier,
+                        "latency_us": bd.total_us,
+                        "dropped": _drop or dropped,
+                    },
+                )
+
+            if self.feedback_link is None:
+                _on_fb(fb_item, t_fb_start, False)
+            else:
+                self.feedback_link.send(fb_item, t_fb_start, _on_fb)
+
         def _try_launch_ready_windows(pid: str) -> None:
+            _try_release_held_double_windows(pid)
             ctx = patch_ctx[pid]
             for spec in list(ctx["plans"]):
                 wid = spec.window_id
-                if wid in ctx["launched_windows"]:
+                if wid in ctx["launched_windows"] or wid in ctx["absorbed_windows"]:
                     continue
                 if not all(
                     r in ctx["landed_rounds"] for r in range(spec.start_round, spec.end_round)
                 ):
                     continue
-                if not all(dep in ctx["committed_windows"] for dep in spec.depends_on):
+                if not all(
+                    dep in ctx["committed_windows"] or dep in ctx["absorbed_windows"]
+                    for dep in spec.depends_on
+                ):
                     continue
                 ctx["launched_windows"].add(wid)
                 _launch_window(pid, spec)
@@ -561,8 +834,10 @@ class System:
                 r_keys, holder_tier=self.hierarchy.entry_tier, window_id=spec.window_id
             )
 
+            is_restart_win = spec.window_id in ctx["restart_own_past_seam"]
             pin_past = (
                 use_seam_prop
+                and not is_restart_win
                 and spec.start_round > 0
                 and spec.start_round == spec.commit_start
                 and bool(spec.depends_on)
@@ -574,6 +849,7 @@ class System:
                 spec.commit_start,
                 spec.commit_end,
                 pin_past_face=pin_past,
+                own_past_seam=is_restart_win,
             )
             src_dets = ctx["residual_dets"] if use_seam_prop else ctx["raw_dets"]
             w_syn = wm.extract_syndrome(src_dets)
@@ -821,6 +1097,165 @@ class System:
                         "name": f"Buffer->{self.hierarchy.entry_tier}",
                     },
                 )
+            if absorbing_edge is not None:
+                entry_rt = self.hierarchy.pools[self.hierarchy.entry_tier]
+
+                def _on_absorbing_l1_done(
+                    l1_rec: TierExecutionRecord,
+                    _pid: str = pid,
+                    _spec: WindowSpec = spec,
+                    _wm: WindowErrorModel = wm,
+                    _is_restart: bool = is_restart_win,
+                    _job: DecodeJob = job,
+                    _r_keys: list[Any] = r_keys,
+                    _last_r: int = last_r,
+                    _dep_wait: int = dep_wait_ticks,
+                    _dl: int | None = deadline,
+                ) -> None:
+                    c = patch_ctx[_pid]
+                    p_obj: PatchStream = c["patch"]
+                    edge = absorbing_edge
+                    assert edge is not None and isinstance(edge.scope, DoubleWindow)
+                    will_esc = (
+                        edge.policy.should_escalate(_job, l1_rec.result, l1_rec.finish_ticks)
+                        if edge.policy is not None
+                        else False
+                    )
+                    if not will_esc:
+                        if _is_restart or _spec.commit_end < p_obj.total_rounds:
+                            _wm.apply_commit_seam(l1_rec.result.physical_edges, c["residual_dets"])
+                        commit_stage.commit_provisional(
+                            _pid,
+                            _spec.window_id,
+                            l1_rec.result.logical_flips,
+                            l1_rec.finish_ticks,
+                            escalated=False,
+                        )
+                        c["weak_committed"].add(_spec.window_id)
+                        c["committed_windows"].add(_spec.window_id)
+                        _try_release_held_double_windows(_pid)
+                        _try_launch_ready_windows(_pid)
+                        _finish_window_feedback(
+                            pid=_pid,
+                            spec=_spec,
+                            flips=l1_rec.result.logical_flips,
+                            finish_ticks=l1_rec.finish_ticks,
+                            total_link_ticks=l1_rec.link_ticks,
+                            total_queue_ticks=l1_rec.queue_wait_ticks,
+                            total_decode_ticks=l1_rec.service_ticks,
+                            dep_wait_ticks=_dep_wait,
+                            r_keys=_r_keys,
+                            last_r=_last_r,
+                            deadline=_dl,
+                            final_tier=self.hierarchy.entry_tier,
+                            dropped=l1_rec.dropped,
+                        )
+                        return
+
+                    # Escalate via Toshio absorbing forward DoubleWindow:
+                    # If this was itself a restart window (back-to-back escalation), commit
+                    # ONLY the faults straddling its past seam so Region 1's future face AND
+                    # Region 2's past face are both pinned cleanly with zero double-counting.
+                    if (
+                        _is_restart
+                        and l1_rec.result.physical_edges is not None
+                        and _wm.past_seam_fault_mask is not None
+                    ):
+                        past_sel = (
+                            np.asarray(l1_rec.result.physical_edges, dtype=np.uint8)
+                            & _wm.past_seam_fault_mask
+                        ).astype(np.uint8)
+                        # XOR ALL detectors of committed past-seam faults (both < commit_start
+                        # into Region 1 AND >= commit_start into Region 2) so Region 2's
+                        # pin_past_face=True never sees an orphan defect at commit_start!
+                        if past_sel.any():
+                            local_flips = (_wm.check_matrix @ past_sel) % 2
+                            for ld in np.flatnonzero(local_flips):
+                                c["residual_dets"][int(_wm.global_detector_ids[int(ld)])] ^= 1
+                        past_flips = tuple(
+                            int(x) for x in ((_wm.owned_observable_matrix @ past_sel) % 2)
+                        )
+                        shot_frame.commit(
+                            _pid,
+                            (_spec.window_id, "past_seam"),
+                            past_flips,
+                            l1_rec.finish_ticks,
+                            provisional=False,
+                        )
+                    c["weak_committed"].add(_spec.window_id)
+                    entry_rt.escalations_out += 1
+
+                    r_com = max(1, _spec.commit_end - _spec.commit_start)
+                    r_buf = edge.scope.buffer_rounds
+                    strong_start = _spec.commit_start
+                    strong_end = min(p_obj.total_rounds, strong_start + r_com + 2 * r_buf)
+                    later = [w for w in c["plans"] if w.window_id > _spec.window_id]
+                    for w in later:
+                        if w.commit_start < strong_end:
+                            c["absorbed_windows"].add(w.window_id)
+                            strong_end = max(strong_end, w.commit_end)
+                    rw: WindowSpec | None = None
+                    if strong_end < p_obj.total_rounds:
+                        for w in later:
+                            if (
+                                w.window_id not in c["absorbed_windows"]
+                                and w.commit_start == strong_end
+                            ):
+                                rw = w
+                                break
+                    if rw is not None:
+                        reread = edge.scope.restart_reread_buffer_regions * r_buf
+                        new_rw = WindowSpec(
+                            window_id=rw.window_id,
+                            start_round=max(strong_start, strong_end - reread),
+                            end_round=rw.end_round,
+                            commit_start=rw.commit_start,
+                            commit_end=rw.commit_end,
+                            kind="restart",
+                            depends_on=(),
+                            is_final=rw.is_final,
+                        )
+                        c["plans"] = [
+                            new_rw if w.window_id == rw.window_id else w for w in c["plans"]
+                        ]
+                        c["plans_by_id"][rw.window_id] = new_rw
+                        c["restart_own_past_seam"].add(rw.window_id)
+
+                    zeros = tuple(0 for _ in l1_rec.result.logical_flips)
+                    commit_stage.commit_provisional(
+                        _pid,
+                        _spec.window_id,
+                        zeros,
+                        l1_rec.finish_ticks,
+                        escalated=True,
+                    )
+                    c["held_double_windows"].append(
+                        {
+                            "owner_wid": _spec.window_id,
+                            "spec": _spec,
+                            "strong_start": strong_start,
+                            "strong_end": strong_end,
+                            "restart_wid": rw.window_id if rw is not None else None,
+                            "t_esc": l1_rec.finish_ticks,
+                            "l1_rec": l1_rec,
+                            "deadline": _dl,
+                            "dep_wait_ticks": _dep_wait,
+                            "r_keys": _r_keys,
+                            "last_r": _last_r,
+                            "launched": False,
+                        }
+                    )
+                    _try_release_held_double_windows(_pid)
+                    _try_launch_ready_windows(_pid)
+
+                entry_rt.submit_async(
+                    eng,
+                    job,
+                    arrival_ticks=t_window_arr,
+                    on_complete=_on_absorbing_l1_done,
+                )
+                return
+
             self.hierarchy.submit_window_async(
                 eng,
                 job,

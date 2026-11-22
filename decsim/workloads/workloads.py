@@ -63,9 +63,11 @@ def from_stim(
     zone_name: str = "compute",
     noise_model: str = "custom",
     p: float = 0.0,
+    round_count: int | None = None,
+    fold_final_layer: bool = False,
 ) -> Workload:
     """Wrap any user-supplied `stim.Circuit` as a single-patch `Workload`."""
-    cat = FaultCatalog(circuit)
+    cat = FaultCatalog(circuit, round_count=round_count, fold_final_layer=fold_final_layer)
     patch = PatchStream(
         patch_id=patch_id,
         circuit=circuit,

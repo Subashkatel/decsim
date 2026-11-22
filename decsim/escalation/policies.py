@@ -13,10 +13,23 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import math
 
 import numpy as np
 
 from decsim.interfaces import DecodeJob, DecodeResult
+
+_LN_TEN = math.log(10.0)
+
+
+def decibels_to_nats(decibels: float) -> float:
+    """Convert a gap threshold in decibels (`10 log10(LR)`) to natural-log nats."""
+    return float(decibels) * _LN_TEN / 10.0
+
+
+def nats_to_decibels(nats: float) -> float:
+    """Convert a natural-log gap threshold in nats to decibels (`10 log10(LR)`)."""
+    return float(nats) * 10.0 / _LN_TEN
 
 
 @dataclasses.dataclass
@@ -90,16 +103,26 @@ class KeepTable:
 
 
 class FixedThreshold:
-    """Escalate if confidence score < `threshold`, non-converged, or timed out."""
+    """Escalate if confidence score < `threshold`, non-converged, or timed out.
+
+    Accepts either `threshold` in natural-log nats or `threshold_db` in decibels
+    (`10 log10(LR)`, converted via `decibels_to_nats`).
+    """
 
     def __init__(
         self,
         *,
-        threshold: float = 0.0,
+        threshold: float | None = None,
+        threshold_db: float | None = None,
         escalate_on_non_converged: bool = True,
         escalate_on_timeout: bool = True,
     ) -> None:
-        self.threshold = threshold
+        if threshold is not None and threshold_db is not None:
+            raise ValueError("Pass either threshold (nats) or threshold_db (dB), not both")
+        if threshold_db is not None:
+            self.threshold = decibels_to_nats(threshold_db)
+        else:
+            self.threshold = 0.0 if threshold is None else float(threshold)
         self.escalate_on_non_converged = escalate_on_non_converged
         self.escalate_on_timeout = escalate_on_timeout
         self.decisions: int = 0

@@ -43,20 +43,33 @@ class WindowSpec:
 
 
 class SlidingWindow:
-    """Sequential overlapping `(commit_rounds, buffer_rounds)` window manager."""
+    """Sequential overlapping `(commit_rounds, buffer_rounds)` window manager.
+
+    `terminal_policy`:
+    - `"flush"` (default, Skoric / qLDPC / decsim v1): when the remaining rounds
+      are `<= commit_rounds + buffer_rounds`, the final window commits all
+      remaining rounds so no trailing window is shorter than `W = commit + buffer`.
+    - `"lookahead"`: every window strides by `commit_rounds` up to `total_rounds`.
+    """
 
     def __init__(
         self,
         *,
         commit_rounds: int = 3,
         buffer_rounds: int = 3,
+        terminal_policy: str = "flush",
     ) -> None:
         if commit_rounds <= 0:
             raise ValueError(f"commit_rounds must be > 0, got {commit_rounds!r}")
         if buffer_rounds < 0:
             raise ValueError(f"buffer_rounds must be >= 0, got {buffer_rounds!r}")
+        if terminal_policy not in ("flush", "lookahead"):
+            raise ValueError(
+                f"terminal_policy must be 'flush' or 'lookahead', got {terminal_policy!r}"
+            )
         self.commit_rounds = commit_rounds
         self.buffer_rounds = buffer_rounds
+        self.terminal_policy = terminal_policy
 
     def plan_windows(self, total_rounds: int) -> list[WindowSpec]:
         """Plan sequential overlapping windows covering `[0, total_rounds)`."""
@@ -67,8 +80,16 @@ class SlidingWindow:
         c_start = 0
         while c_start < total_rounds:
             end = min(total_rounds, c_start + self.commit_rounds + self.buffer_rounds)
-            is_final = end >= total_rounds
-            c_end = total_rounds if is_final else min(total_rounds, c_start + self.commit_rounds)
+            if self.terminal_policy == "flush":
+                # Flush when fewer than W + F rounds remain (qLDPC / decsim v1 tail rule),
+                # i.e. either end >= total_rounds or the next window would be shorter than W.
+                is_final = end >= total_rounds
+                c_end = (
+                    total_rounds if is_final else min(total_rounds, c_start + self.commit_rounds)
+                )
+            else:
+                c_end = min(total_rounds, c_start + self.commit_rounds)
+                is_final = c_end >= total_rounds
             deps = (wid - 1,) if wid > 0 else ()
             specs.append(
                 WindowSpec(

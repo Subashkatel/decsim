@@ -62,6 +62,7 @@ class WindowErrorModel:
     is_graphlike: bool
     owned_seam_detectors: tuple[tuple[int, ...], ...] = ()
     correlated_errors: tuple[tuple[float, tuple[int, ...]], ...] = ()
+    past_seam_fault_mask: np.ndarray | None = None
 
     def to_correlated_dem(self) -> stim.DetectorErrorModel:
         """Build a Stim DEM preserving `^`-separator hyperedge correlations.
@@ -198,6 +199,8 @@ class FaultCatalog:
         circuit: stim.Circuit,
         *,
         decompose_errors: bool = True,
+        fold_final_layer: bool = False,
+        round_count: int | None = None,
     ) -> None:
         if not isinstance(circuit, stim.Circuit):
             raise TypeError(f"expected stim.Circuit, got {type(circuit).__name__}")
@@ -210,10 +213,14 @@ class FaultCatalog:
             decompose_errors=decompose_errors,
             ignore_decomposition_failures=True,
         )
-        self.detector_rounds = _extract_detector_rounds(circuit)
+        self.detector_rounds = _extract_detector_rounds(
+            circuit,
+            fold_final_layer=fold_final_layer,
+            round_count=round_count,
+        )
         self.round_count = int(self.detector_rounds.max()) + 1 if self.detector_count else 0
         self.faults, self.hyperedges = _parse_dem_faults(self.dem, self.detector_rounds)
-        self._window_cache: dict[tuple[int, int, int, int, bool], WindowErrorModel] = {}
+        self._window_cache: dict[tuple[int, int, int, int, bool, bool, bool], WindowErrorModel] = {}
 
     def full_window(self) -> WindowErrorModel:
         """Return a WindowErrorModel covering the entire circuit."""
@@ -241,6 +248,8 @@ class FaultCatalog:
         commit_end: int,
         *,
         pin_past_face: bool | None = None,
+        pin_future_face: bool = False,
+        own_past_seam: bool = False,
     ) -> WindowErrorModel:
         """Build a restricted WindowErrorModel for [round_start, round_end).
 
@@ -251,16 +260,29 @@ class FaultCatalog:
         `round_start == commit_start > 0`), faults with `round_min < round_start`
         were already committed by the previous window and are omitted so the
         past face is pinned cleanly.
-        Faults crossing out into future buffer rounds (`>= round_end`) OR past
-        buffer rounds (`< round_start` when unpinned) become boundary edges
-        flagged in `buffer_boundary_edges` for Mishima window-aware STCG.
+        When `pin_future_face` is True (Toshio 2510.25222 Sec. III-C absorbing
+        double window), faults with `round_max >= round_end` were already
+        committed by the restart window past the region and are omitted.
+        When `own_past_seam` is True (restart window after an absorbing double
+        window), faults straddling `commit_start` (`round_min < commit_start <= round_max`)
+        are owned by this window and their detectors `< commit_start` are placed
+        in `owned_seam_detectors` so `apply_commit_seam()` pins the strong
+        region's future face.
         """
         pin_past = (
             pin_past_face
             if pin_past_face is not None
             else (round_start > 0 and round_start == commit_start)
         )
-        key = (round_start, round_end, commit_start, commit_end, pin_past)
+        key = (
+            round_start,
+            round_end,
+            commit_start,
+            commit_end,
+            pin_past,
+            bool(pin_future_face),
+            bool(own_past_seam),
+        )
         cached = self._window_cache.get(key)
         if cached is not None:
             return cached
@@ -271,27 +293,47 @@ class FaultCatalog:
         det_map = {int(g): local for local, g in enumerate(global_dets)}
 
         # Merge distinct faults that collapse onto the same
-        # (local_dets, obs, owned, seam_dets) key via independent combination.
-        merged: dict[tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...]], list] = {}
+        # (local_dets, obs, owned, seam_dets, is_past_seam) key via independent combination.
+        merged: dict[
+            tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...], bool], list
+        ] = {}
 
         def _fault_mkey(
             fault: FaultMechanism,
-        ) -> tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...]] | None:
+        ) -> tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...], bool] | None:
             if pin_past and fault.round_min < round_start:
+                return None
+            if pin_future_face and fault.round_max >= round_end:
                 return None
             local_dets = tuple(sorted(det_map[d] for d in fault.detectors if d in det_map))
             if not local_dets:
                 return None
-            owned = commit_start <= fault.round_min < commit_end
+            if own_past_seam:
+                is_past_seam = fault.round_min < commit_start <= fault.round_max
+                owned = (commit_start <= fault.round_min < commit_end) or is_past_seam
+            else:
+                is_past_seam = False
+                owned = commit_start <= fault.round_min < commit_end
             obs = fault.observables if owned else ()
-            seam_dets = (
-                tuple(
-                    sorted(d for d in fault.detectors if int(self.detector_rounds[d]) >= commit_end)
-                )
-                if owned
-                else ()
-            )
-            return (local_dets, obs, owned, seam_dets)
+            if owned:
+                if own_past_seam:
+                    seam_dets = tuple(
+                        sorted(
+                            d
+                            for d in fault.detectors
+                            if int(self.detector_rounds[d]) >= commit_end
+                            or int(self.detector_rounds[d]) < commit_start
+                        )
+                    )
+                else:
+                    seam_dets = tuple(
+                        sorted(
+                            d for d in fault.detectors if int(self.detector_rounds[d]) >= commit_end
+                        )
+                    )
+            else:
+                seam_dets = ()
+            return (local_dets, obs, owned, seam_dets, is_past_seam)
 
         for fault in self.faults:
             mkey = _fault_mkey(fault)
@@ -337,6 +379,7 @@ class FaultCatalog:
         obs_mat = np.zeros((self.observable_count, n_faults), dtype=np.uint8)
         owned_obs_mat = np.zeros((self.observable_count, n_faults), dtype=np.uint8)
         owned_mask = np.zeros(n_faults, dtype=bool)
+        past_seam_mask = np.zeros(n_faults, dtype=np.uint8) if own_past_seam else None
         buf_bnd = np.zeros(n_faults, dtype=np.uint8)
         priors = np.zeros(n_faults, dtype=np.float64)
         weights = np.zeros(n_faults, dtype=np.float64)
@@ -345,9 +388,10 @@ class FaultCatalog:
         seam_table: list[tuple[int, ...]] = []
         graphlike = True
 
-        for col, ((local_dets, obs, owned, seam_dets), (prob, crosses_buf)) in enumerate(
-            merged.items()
-        ):
+        for col, (
+            (local_dets, obs, owned, seam_dets, is_past_seam),
+            (prob, crosses_buf),
+        ) in enumerate(merged.items()):
             for r in local_dets:
                 rows.append(r)
                 cols.append(col)
@@ -365,6 +409,8 @@ class FaultCatalog:
             priors[col] = p_clamped
             weights[col] = math.log((1.0 - p_clamped) / p_clamped)
             owned_mask[col] = owned
+            if past_seam_mask is not None and is_past_seam:
+                past_seam_mask[col] = 1
             seam_table.append(seam_dets)
             if crosses_buf and len(local_dets) == 1:
                 buf_bnd[col] = 1
@@ -399,13 +445,25 @@ class FaultCatalog:
             is_graphlike=graphlike,
             owned_seam_detectors=tuple(seam_table),
             correlated_errors=corr_errors,
+            past_seam_fault_mask=past_seam_mask,
         )
         self._window_cache[key] = wm
         return wm
 
 
-def _extract_detector_rounds(circuit: stim.Circuit) -> np.ndarray:
-    """Infer integer 0-based round index for every DETECTOR from its last coord."""
+def _extract_detector_rounds(
+    circuit: stim.Circuit,
+    *,
+    fold_final_layer: bool = False,
+    round_count: int | None = None,
+) -> np.ndarray:
+    """Infer integer 0-based round index for every DETECTOR from its last coord.
+
+    When `round_count` is provided (e.g. `round_count = R` for an `R`-round memory
+    circuit whose final data-qubit readout sits at layer `R`) or `fold_final_layer`
+    is True, the trailing readout layer folds into the last round `R - 1`, matching
+    `decsim` v1's `detector_chronology._round_of_layer` and `qLDPC` sliding windows.
+    """
     coords = circuit.get_detector_coordinates()
     n = circuit.num_detectors
     raw_t = np.zeros(n, dtype=np.float64)
@@ -414,7 +472,19 @@ def _extract_detector_rounds(circuit: stim.Circuit) -> np.ndarray:
         raw_t[d] = float(c[-1]) if c else 0.0
     unique_t = np.unique(raw_t)
     t_to_round = {float(t): idx for idx, t in enumerate(unique_t)}
-    return np.array([t_to_round[float(t)] for t in raw_t], dtype=np.int32)
+    rounds = np.array([t_to_round[float(t)] for t in raw_t], dtype=np.int32)
+    if round_count is not None:
+        if round_count < 1:
+            raise ValueError(f"round_count must be >= 1, got {round_count!r}")
+        if len(unique_t) > round_count + 1:
+            raise ValueError(
+                f"circuit has {len(unique_t)} detector layers, exceeding round_count + 1 "
+                f"({round_count + 1})"
+            )
+        rounds = np.minimum(rounds, round_count - 1)
+    elif fold_final_layer and len(unique_t) >= 2:
+        rounds = np.minimum(rounds, len(unique_t) - 2)
+    return rounds
 
 
 def _parse_dem_faults(

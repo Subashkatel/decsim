@@ -7,6 +7,8 @@ from decsim.escalation.policies import (
     KeepEntry,
     KeepTable,
     OnlineThreshold,
+    decibels_to_nats,
+    nats_to_decibels,
 )
 from decsim.escalation.scopes import (
     ClusterHaloScope,
@@ -27,5 +29,7 @@ __all__ = [
     "KeepTable",
     "OnlineThreshold",
     "RedoWindow",
+    "decibels_to_nats",
     "jain_fairness_index",
+    "nats_to_decibels",
 ]

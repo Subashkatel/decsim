@@ -59,17 +59,39 @@ class RedoWindow:
 
 
 class DoubleWindow:
-    """Toshio et al. (2505.23892) double-buffered escalation window.
+    """Toshio et al. (2505.23892 / 2510.25222 Sec. III-C, Fig. 12) double window.
 
-    Given a commit region `[commit_start, commit_end)` of length `r_com` and
-    buffer depth `r_buf`, spans `[commit_start - r_buf, commit_end + r_buf)`
-    so `r_strong = r_com + 2 * r_buf` (clamped at `[0, total_rounds]`).
+    Supports two modes:
+    - `absorbing=False` (default, backward-compatible synchronous symmetric buffer):
+      Given commit `[commit_start, commit_end)` and buffer `r_buf`, spans
+      `[commit_start - r_buf, commit_end + r_buf)` (`r_strong = r_com + 2 * r_buf`).
+    - `absorbing=True` (Toshio Fig. 12 asynchronous forward absorbing double window):
+      Starts at `commit_start` and extends forward `r_strong = r_com + 2 * r_buf`
+      to `strong_end = min(total_rounds, commit_start + r_com + 2 * r_buf)`.
+      Absorbs subsequent weak windows inside `[commit_start, strong_end)` so the
+      weak chain skips ahead immediately to a re-sliced restart window at
+      `strong_end` (re-reading `restart_reread_buffer_regions * r_buf` rounds of
+      past context). Once the restart window commits its weak boundary, both faces
+      of the strong double window are pinned and the strong decode runs without
+      blocking the weak chain.
     """
 
-    def __init__(self, *, buffer_rounds: int) -> None:
+    def __init__(
+        self,
+        *,
+        buffer_rounds: int,
+        absorbing: bool = False,
+        restart_reread_buffer_regions: int = 1,
+    ) -> None:
         if buffer_rounds < 0:
             raise ValueError(f"buffer_rounds must be >= 0, got {buffer_rounds!r}")
+        if restart_reread_buffer_regions < 0:
+            raise ValueError(
+                f"restart_reread_buffer_regions must be >= 0, got {restart_reread_buffer_regions!r}"
+            )
         self.buffer_rounds = buffer_rounds
+        self.absorbing = bool(absorbing)
+        self.restart_reread_buffer_regions = int(restart_reread_buffer_regions)
 
     def build_slice(
         self,
@@ -80,8 +102,19 @@ class DoubleWindow:
         commit_end: int,
         total_rounds: int,
     ) -> EscalationSlice:
-        """Return `[commit_start - r_buf, commit_end + r_buf)` clamped to shot bounds."""
+        """Return the strong escalation slice for `[commit_start, commit_end)`."""
         del start_round, end_round
+        if self.absorbing:
+            r_com = max(1, commit_end - commit_start)
+            s = commit_start
+            e = min(total_rounds, commit_start + r_com + 2 * self.buffer_rounds)
+            return EscalationSlice(
+                start_round=s,
+                end_round=e,
+                commit_start=s,
+                commit_end=e,
+                scope_name="absorbing_double_window",
+            )
         s = max(0, commit_start - self.buffer_rounds)
         e = min(total_rounds, commit_end + self.buffer_rounds)
         return EscalationSlice(

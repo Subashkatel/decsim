@@ -105,7 +105,7 @@ class HeliosFpgaCycleModel:
         if step.fusion_kind == 0:
             changes = 0
         elif step.fusion_kind == 1:
-            changes = step.hop_count
+            changes = max(1, step.hop_count)
         else:
             changes = 1 + 2 * step.hop_count
         spread = (

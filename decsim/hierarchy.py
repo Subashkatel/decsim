@@ -208,12 +208,19 @@ class DecoderPool:
         if stage_cycles is not None:
             self._observed_evidence = stage_cycles.evidence
 
-        # Timeout enforcement (for timeout_fallback contracts)
+        # Timeout enforcement (for timeout_fallback contracts):
+        # Never return a decoded correction after a timeout (Part K loudness rule).
         timed_out = res.timed_out
         if self.timeout_ticks is not None and service_ticks > self.timeout_ticks:
             service_ticks = self.timeout_ticks
             timed_out = True
             self.timeouts += 1
+            res = dataclasses.replace(
+                res,
+                logical_flips=tuple(0 for _ in res.logical_flips),
+                physical_edges=None,
+                converged=False,
+            )
 
         return dataclasses.replace(
             res,

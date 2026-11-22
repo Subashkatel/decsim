@@ -140,12 +140,28 @@ class WindowErrorModel:
         weight_step: float = 0.5,
         overlay: EdgeWeightOverlay | None = None,
     ) -> np.ndarray:
-        """Quantize log-odds edge weights to int64 half-ticks for union_find.c."""
+        """Quantize log-odds weights to even int64 half-ticks (`2 * round(w / step)`).
+
+        Matches Huang, Newman & Brown (2004.04693) integer edge lengths in exact
+        rational arithmetic: `0` for `w <= 0`, otherwise `2 * max(1, round_half_up(w / step))`.
+        """
         if weight_step <= 0:
             raise ValueError(f"weight_step must be > 0, got {weight_step}")
         w = self.apply_overlay(overlay)
-        half = np.maximum(0, np.rint(2.0 * np.maximum(w, 0.0) / weight_step))
-        return half.astype(np.int64, copy=False)
+        step_num, step_den = float(weight_step).as_integer_ratio()
+        out = np.empty(w.shape[0], dtype=np.int64)
+        for i, val in enumerate(w):
+            fv = float(val)
+            if fv <= 0.0:
+                out[i] = 0
+                continue
+            w_num, w_den = fv.as_integer_ratio()
+            num = w_num * step_den
+            den = w_den * step_num
+            whole, rem = divmod(num, den)
+            ticks = whole + (1 if 2 * rem >= den else 0)
+            out[i] = 2 * max(1, ticks)
+        return out
 
     def owned_observable_row(self, observable_index: int = 0) -> np.ndarray:
         """Observable row masked strictly to owned commit-region faults.

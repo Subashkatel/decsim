@@ -214,3 +214,86 @@ def test_argument_reweight_oracle_and_timing_models() -> None:
         for tm in models:
             st = tm.estimate(job, res)
             assert st.total_ticks() >= 0
+
+
+def test_uf_even_half_ticks_helios_lone_fusion_and_timeout_invalidation() -> None:
+    """Regression test for Part C/J/K audit fixes:
+    1. length_half_ticks produces even half-ticks (`2 * max(1, round_half_up(w/step))`)
+       and corrects 100% of weight-1 errors at d=3.
+    2. HeliosFpgaCycleModel charges `max(1, hop_count)` cycles for `fusion_kind=1`.
+    3. A timed-out Tier invalidates its result (`converged=False`, `physical_edges=None`).
+    """
+    from decsim.engine import Engine, us_to_ticks
+    from decsim.hierarchy import DecodeHierarchy, Tier
+    from decsim.interfaces import ClusterGrowthEvidence, GrowthStep
+    from decsim.timing import FixedLatency
+
+    circ = surface_code_memory(distance=3, rounds=3, physical_error_rate=3e-3, noise_model="SD6")
+    wm = FaultCatalog(circ).full_window()
+    lengths = wm.length_half_ticks(weight_step=1.0)
+    assert np.all(lengths % 2 == 0)
+
+    h_csc = wm.check_matrix.tocsc()
+    obs_row = wm.owned_observable_row(0)
+    syn = np.zeros(wm.detector_count, dtype=np.uint8)
+    uf = UnionFindDecoder(weight_step=1.0)
+    for col in range(wm.fault_count):
+        rows = h_csc.indices[h_csc.indptr[col] : h_csc.indptr[col + 1]]
+        syn[:] = 0
+        syn[rows] = 1
+        res = uf.decode(
+            DecodeJob(stream_id="P0", window_id=col, syndrome=syn, num_rounds=3, window_model=wm)
+        )
+        assert res.physical_edges is not None
+        assert np.array_equal((wm.check_matrix @ res.physical_edges) % 2, syn)
+        assert int(res.logical_flips[0]) == int(obs_row[col])
+
+    helios = HeliosFpgaCycleModel(delay_cycles=3, setup_cycles=1)
+    empty_u8 = np.zeros(0, dtype=np.uint8)
+    empty_i32 = np.zeros(0, dtype=np.int32)
+    empty_i64 = np.zeros(0, dtype=np.int64)
+    ev = ClusterGrowthEvidence(
+        detector_count=1,
+        edge_count=1,
+        endpoint_a=empty_i32,
+        endpoint_b=empty_i32,
+        length_half_ticks=empty_i64,
+        logical_parity=empty_u8,
+        residual_syndrome=empty_u8,
+        interval_is_closed=empty_u8,
+        interval_lower_tick=empty_i64,
+        interval_upper_tick=empty_i64,
+        steps=(GrowthStep(edge_count=1, hop_count=0, growth_ticks=1, fusion_kind=1),),
+        forest_depth=0,
+        weight_step=1.0,
+    )
+    # 1 + setup(1) + (2+3)*1 + max(1, 0) + (3+2+0) = 13 cycles
+    assert helios.decode_cycles(ev) == 13
+
+    hier = DecodeHierarchy(
+        tiers=[
+            Tier(
+                name="L1",
+                decoder=PyMatchingDecoder(),
+                timing=FixedLatency(latency_us=5.0),
+                timeout_ticks=us_to_ticks(1.0),
+            )
+        ]
+    )
+    syn_one = np.zeros(wm.detector_count, dtype=np.uint8)
+    syn_one[h_csc.indices[h_csc.indptr[0] : h_csc.indptr[1]]] = 1
+    eng = Engine()
+    outcomes: list = []
+    hier.submit_window_async(
+        eng,
+        DecodeJob(stream_id="P0", window_id=0, syndrome=syn_one, num_rounds=3, window_model=wm),
+        arrival_ticks=0,
+        on_final=outcomes.append,
+    )
+    eng.run()
+    assert len(outcomes) == 1
+    res_to = outcomes[0].final_result
+    assert res_to.timed_out is True
+    assert res_to.converged is False
+    assert res_to.physical_edges is None
+    assert res_to.logical_flips == (0,)

@@ -78,7 +78,7 @@ class PyMatchingDecoder:
             check,
             weights=weights,
             error_probabilities=model.priors,
-            merge_strategy="independent",
+            merge_strategy="smallest-weight",
         )
         # Build forced-class matching graph if single owned observable stays graphlike
         forced = None
@@ -94,7 +94,7 @@ class PyMatchingDecoder:
                     ext_check,
                     weights=weights,
                     error_probabilities=model.priors,
-                    merge_strategy="independent",
+                    merge_strategy="smallest-weight",
                 )
         return plain, forced, owned_row
 

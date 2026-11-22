@@ -63,6 +63,9 @@ class WindowErrorModel:
     owned_seam_detectors: tuple[tuple[int, ...], ...] = ()
     correlated_errors: tuple[tuple[float, tuple[int, ...]], ...] = ()
     past_seam_fault_mask: np.ndarray | None = None
+    _half_ticks_cache: dict[float, np.ndarray] = dataclasses.field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def to_correlated_dem(self) -> stim.DetectorErrorModel:
         """Build a Stim DEM preserving `^`-separator hyperedge correlations.
@@ -148,8 +151,16 @@ class WindowErrorModel:
         """
         if weight_step <= 0:
             raise ValueError(f"weight_step must be > 0, got {weight_step}")
+        has_overlay = overlay is not None and bool(
+            overlay.zero_weight_edges or overlay.edge_weight_overrides
+        )
+        ws = float(weight_step)
+        if not has_overlay:
+            cached = self._half_ticks_cache.get(ws)
+            if cached is not None:
+                return cached
         w = self.apply_overlay(overlay)
-        step_num, step_den = float(weight_step).as_integer_ratio()
+        step_num, step_den = ws.as_integer_ratio()
         out = np.empty(w.shape[0], dtype=np.int64)
         for i, val in enumerate(w):
             fv = float(val)
@@ -162,6 +173,9 @@ class WindowErrorModel:
             whole, rem = divmod(num, den)
             ticks = whole + (1 if 2 * rem >= den else 0)
             out[i] = 2 * max(1, ticks)
+        if not has_overlay:
+            out.setflags(write=False)
+            self._half_ticks_cache[ws] = out
         return out
 
     def owned_observable_row(self, observable_index: int = 0) -> np.ndarray:

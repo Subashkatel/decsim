@@ -11,6 +11,7 @@ https://ui.perfetto.dev to inspect:
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ class PerfettoTraceObserver:
         self.max_events = max_events
         self._events: list[dict[str, Any]] = []
         self._tid_map: dict[str, int] = {}
+        self.truncated_events: int = 0
+        self._warned_truncation: bool = False
 
     def _tid_for(self, lane: str) -> int:
         if lane not in self._tid_map:
@@ -31,7 +34,18 @@ class PerfettoTraceObserver:
         return self._tid_map[lane]
 
     def _can_append(self) -> bool:
-        return len(self._events) < self.max_events
+        if len(self._events) < self.max_events:
+            return True
+        self.truncated_events += 1
+        if not self._warned_truncation:
+            self._warned_truncation = True
+            warnings.warn(
+                f"PerfettoTraceObserver reached max_events={self.max_events}; "
+                "subsequent trace events are truncated. Pass a larger max_events to keep all.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return False
 
     def record_counter(self, name: str, tick: int, values: dict[str, int | float]) -> None:
         """Emit a Perfetto counter track sample (`ph='C'`)."""

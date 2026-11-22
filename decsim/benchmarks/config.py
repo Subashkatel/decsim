@@ -404,6 +404,48 @@ def _make_window_manager(spec: Any) -> Any:
     raise ValueError(f"Unknown window manager type {kind!r}")
 
 
+_ALLOWED_PRESET_KEYS = frozenset(
+    {"name", "preset", "deadline_us", "commit_rounds", "buffer_rounds"}
+)
+_ALLOWED_CUSTOM_KEYS = frozenset(
+    {
+        "name",
+        "tiers",
+        "edges",
+        "entry_tier",
+        "window",
+        "buffer",
+        "uplink",
+        "feedback_link",
+        "deadline_us",
+        "barrier_mode",
+    }
+)
+_ALLOWED_TIER_KEYS = frozenset(
+    {
+        "name",
+        "decoder",
+        "num_units",
+        "timing",
+        "confidence",
+        "scheduler",
+        "buffer",
+        "thermal_domain",
+        "max_batch_size",
+        "max_batch_wait_us",
+    }
+)
+_ALLOWED_EDGE_KEYS = frozenset({"src", "dst", "contract", "policy", "scope", "link", "race_group"})
+
+
+def _check_keys(section: str, mapping: dict[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(mapping.keys()) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown config key(s) in {section}: {unknown}; allowed keys: {sorted(allowed)}"
+        )
+
+
 def load_system_config(
     source: str | Path | dict[str, Any],
     *,
@@ -433,9 +475,12 @@ def load_system_config(
         else:
             raise ValueError(f"Unsupported config extension {suffix!r}; use .toml, .json, or .yaml")
 
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Config root must be a table/dict, got {type(cfg).__name__}")
     name = str(cfg.get("name", "custom_arch"))
     eff_dl = cfg.get("deadline_us", deadline_us)
     if "preset" in cfg and "tiers" not in cfg:
+        _check_keys("preset config", cfg, _ALLOWED_PRESET_KEYS)
         sys = build_preset(
             str(cfg["preset"]),
             qpu=qpu,
@@ -445,8 +490,15 @@ def load_system_config(
         )
         return name, sys
 
+    _check_keys("top-level config", cfg, _ALLOWED_CUSTOM_KEYS)
+    if "tiers" not in cfg:
+        raise ValueError("Custom architecture config must define 'tiers' (or 'preset').")
+
     tiers: list[Tier] = []
-    for t_cfg in cfg["tiers"]:
+    for idx, t_cfg in enumerate(cfg["tiers"]):
+        if not isinstance(t_cfg, dict):
+            raise ValueError(f"tiers[{idx}] must be a table/dict")
+        _check_keys(f"tiers[{idx}]", t_cfg, _ALLOWED_TIER_KEYS)
         dec = _make_decoder(t_cfg["decoder"])
         td_cfg = t_cfg.get("thermal_domain")
         td = ThermalDomain(**td_cfg) if isinstance(td_cfg, dict) else ThermalDomain()
@@ -466,7 +518,10 @@ def load_system_config(
         )
 
     edges: list[TierEdge] = []
-    for e_cfg in cfg.get("edges", ()):
+    for idx, e_cfg in enumerate(cfg.get("edges", ())):
+        if not isinstance(e_cfg, dict):
+            raise ValueError(f"edges[{idx}] must be a table/dict")
+        _check_keys(f"edges[{idx}]", e_cfg, _ALLOWED_EDGE_KEYS)
         contract_str = str(e_cfg.get("contract", "all_or_fallback"))
         edges.append(
             TierEdge(

@@ -110,6 +110,10 @@ class PauliFrame:
             for i, bit in enumerate(f_tuple):
                 vec[i] ^= bit
             self._window_flips[key] = f_tuple
+            if any(f_tuple) and self._is_barrier_crossed(patch_id, window_id):
+                self.stats.barrier_violations += 1
+                self.stats.total_rollback_ticks += self.rollback_penalty_ticks
+                ready += self.rollback_penalty_ticks
         else:
             # Re-commit / overwrite: apply XOR delta against previous commit
             delta = tuple((a ^ b) & 1 for a, b in zip(prev, f_tuple, strict=True))
@@ -162,6 +166,16 @@ class PauliFrame:
             else:
                 self.stats.commuted_repairs += 1
         return ready, violated
+
+    def reset_window(self, patch_id: object, window_id: int) -> None:
+        """Undo any previously committed flips for a squashed speculative window."""
+        key = (patch_id, window_id)
+        prev = self._window_flips.pop(key, None)
+        self._finalized.discard(key)
+        if prev is not None:
+            vec = self._ensure_patch(patch_id, len(prev))
+            for i, bit in enumerate(prev):
+                vec[i] ^= bit
 
     def cross_non_clifford_barrier(
         self,

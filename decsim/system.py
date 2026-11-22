@@ -53,6 +53,7 @@ from decsim.observe.metrics import (
     ThermalSummary,
     audit_evidence,
     compute_ccdf_quantiles,
+    compute_latency_histogram,
     compute_latency_summary,
     wilson_ci,
 )
@@ -141,6 +142,19 @@ class System:
             if window_manager is not None
             else SlidingWindow(commit_rounds=3, buffer_rounds=3)
         )
+        for _edge in self.hierarchy.edges:
+            if isinstance(_edge.scope, DoubleWindow) and _edge.scope.absorbing:
+                if not isinstance(self.window_manager, SlidingWindow):
+                    raise ValueError(
+                        "Absorbing DoubleWindow(absorbing=True) is only supported with "
+                        f"SlidingWindow, got {type(self.window_manager).__name__!r}. "
+                        "Use DoubleWindow(absorbing=False) or RedoWindow for other window managers."
+                    )
+                if _edge.src != self.hierarchy.entry_tier:
+                    raise ValueError(
+                        "Absorbing DoubleWindow(absorbing=True) is only supported on edges "
+                        f"leaving entry_tier {self.hierarchy.entry_tier!r}, got {_edge.src!r}."
+                    )
         self.syndrome_buffer = (
             syndrome_buffer
             if syndrome_buffer is not None
@@ -236,6 +250,7 @@ class System:
         *,
         shots: int = 100,
         seed: int = 0,
+        shot_offset: int = 0,
         precomputed_samples: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> ShotReport:
         """Run `shots` concurrent event-driven simulations of `workload` -> C1-C5 `ShotReport`.
@@ -246,8 +261,11 @@ class System:
         """
         if shots <= 0:
             raise ValueError(f"shots must be >= 1, got {shots!r}")
+        if shot_offset < 0:
+            raise ValueError(f"shot_offset must be >= 0, got {shot_offset!r}")
 
-        # Reset cumulative per-run stats so reusing a `System` starts cleanly
+        # Reset cumulative per-run stats & caches so reusing a `System` starts cleanly
+        self._window_model_cache.clear()
         self.hierarchy.reset_run_stats()
         self.retention.reset_stats()
         self.qpu.reset_stats()
@@ -269,7 +287,8 @@ class System:
                     np.asarray(obs[:shots], dtype=np.uint8),
                 )
             else:
-                sampler = patch.circuit.compile_detector_sampler(seed=seed + idx * 1009)
+                patch_seed = int(np.random.SeedSequence([int(seed), idx]).generate_state(1)[0])
+                sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
                 dets, obs = sampler.sample(shots=shots, separate_observables=True)
                 patch_samples[patch.patch_id] = (
                     dets.astype(np.uint8, copy=False),
@@ -321,6 +340,7 @@ class System:
                 workload=workload,
                 patch_samples=patch_samples,
                 shot_idx=shot_idx,
+                global_shot_idx=shot_offset + shot_idx,
                 is_adaptive=is_adaptive,
                 is_parallel=is_parallel,
                 is_speculative=is_speculative,
@@ -434,6 +454,7 @@ class System:
 
         extra_payload: dict[str, Any] = {
             "ccdf": compute_ccdf_quantiles(latencies_us),
+            "latency_hist": compute_latency_histogram(latencies_us),
             "per_patch_ler": per_patch_ler,
             "pauli_frame": {
                 "provisional_commits": pf_totals["provisional_commits"],
@@ -504,6 +525,7 @@ class System:
         workload: Workload,
         patch_samples: dict[str, tuple[np.ndarray, np.ndarray]],
         shot_idx: int,
+        global_shot_idx: int,
         is_adaptive: bool,
         is_parallel: bool,
         is_speculative: bool,
@@ -609,6 +631,7 @@ class System:
                 ),
                 "spec_gen": {},
                 "spec_applied_seam": {},
+                "spec_window_metrics": {},
                 "spec_rollback_ticks": 0,
             }
 
@@ -708,7 +731,7 @@ class System:
                     erasure_flags=s_erased_edges,
                     is_critical=patch.is_critical,
                     is_multi_patch=patch.is_multi_patch,
-                    metadata={"shot_idx": shot_idx},
+                    metadata={"shot_idx": global_shot_idx},
                 )
                 t_link_start = t_rel
 
@@ -722,17 +745,19 @@ class System:
                     link_t_inter = max(0, _t_arr_l2 - _t_ls)
                     if _drop_link:
                         shot_state["window_drops"] += 1
-                        zeros = tuple(0 for _ in _h["l1_rec"].result.logical_flips)
+                        # Fall back to upstream L1 decoder on the pinned strong slice
+                        fb_res = self.hierarchy.pools[absorbing_edge.src].decoder.decode(_sjob)
                         f_ready, _ = commit_stage.commit_final(
-                            pid, _h["owner_wid"], zeros, _t_arr_l2
+                            pid, _h["owner_wid"], fb_res.logical_flips, _t_arr_l2
                         )
                         ctx["frame_ready"][_h["owner_wid"]] = max(
                             ctx["frame_ready"].get(_h["owner_wid"], 0), f_ready
                         )
+                        ctx["committed_windows"].add(_h["owner_wid"])
                         _finish_window_feedback(
                             pid=pid,
                             spec=_h["spec"],
-                            flips=zeros,
+                            flips=fb_res.logical_flips,
                             finish_ticks=_t_arr_l2,
                             frame_ready_ticks=ctx["frame_ready"][_h["owner_wid"]],
                             total_link_ticks=link_t_inter,
@@ -742,7 +767,7 @@ class System:
                             r_keys=_h["r_keys"],
                             last_r=_h["last_r"],
                             deadline=_h["deadline"],
-                            final_tier=absorbing_edge.dst,
+                            final_tier=absorbing_edge.src,
                             dropped=True,
                         )
                         return
@@ -750,23 +775,32 @@ class System:
                     def _on_l2_done(
                         l2_rec: TierExecutionRecord,
                         _h2: dict[str, Any] = _h,
+                        _sjob2: DecodeJob = _sjob,
                         _lt: int = link_t_inter,
                     ) -> None:
                         if l2_rec.dropped:
                             shot_state["window_drops"] += 1
+                        if l2_rec.dropped or l2_rec.result.timed_out or not l2_rec.result.converged:
+                            fb_res = self.hierarchy.pools[absorbing_edge.src].decoder.decode(_sjob2)
+                            final_flips = fb_res.logical_flips
+                            final_tier_name = absorbing_edge.src
+                        else:
+                            final_flips = l2_rec.result.logical_flips
+                            final_tier_name = absorbing_edge.dst
                         f_ready, _ = commit_stage.commit_final(
                             pid,
                             _h2["owner_wid"],
-                            l2_rec.result.logical_flips,
+                            final_flips,
                             l2_rec.finish_ticks,
                         )
                         ctx["frame_ready"][_h2["owner_wid"]] = max(
                             ctx["frame_ready"].get(_h2["owner_wid"], 0), f_ready
                         )
+                        ctx["committed_windows"].add(_h2["owner_wid"])
                         _finish_window_feedback(
                             pid=pid,
                             spec=_h2["spec"],
-                            flips=l2_rec.result.logical_flips,
+                            flips=final_flips,
                             finish_ticks=l2_rec.finish_ticks,
                             frame_ready_ticks=ctx["frame_ready"][_h2["owner_wid"]],
                             total_link_ticks=_lt + l2_rec.link_ticks,
@@ -778,7 +812,7 @@ class System:
                             r_keys=_h2["r_keys"],
                             last_r=_h2["last_r"],
                             deadline=_h2["deadline"],
-                            final_tier=absorbing_edge.dst,
+                            final_tier=final_tier_name,
                             dropped=l2_rec.dropped,
                         )
 
@@ -828,9 +862,11 @@ class System:
             ctx = patch_ctx[pid]
             patch: PatchStream = ctx["patch"]
             rts = ctx["round_ts"]
-            for j in range(barrier_round + 1, len(rts)):
+            # Never shift rounds already emitted by the QPU — only shift future un-emitted rounds!
+            start_j = max(barrier_round + 1, int(ctx["next_round_idx"]))
+            for j in range(start_j, len(rts)):
                 rts[j] += stall_ticks
-            if ctx["next_round_idx"] < patch.total_rounds and ctx["next_round_idx"] > barrier_round:
+            if ctx["next_round_idx"] < patch.total_rounds and ctx["next_round_idx"] >= start_j:
                 ctx["qpu_round_gen"] += 1
                 _schedule_next_qpu_round(pid)
 
@@ -851,6 +887,7 @@ class System:
             final_tier: str,
             dropped: bool,
             release_retention: bool = True,
+            spec_gen: int | None = None,
         ) -> None:
             ctx = patch_ctx[pid]
             patch: PatchStream = ctx["patch"]
@@ -864,6 +901,12 @@ class System:
             )
 
             def _on_fb(_it: TransferItem, t_fb_link: int, _drop: bool) -> None:
+                if (
+                    is_speculative
+                    and spec_gen is not None
+                    and spec_gen != ctx["spec_gen"].get(spec.window_id, 0)
+                ):
+                    return
                 if _drop:
                     shot_state["window_drops"] += 1
                     zeros = tuple(0 for _ in flips)
@@ -882,7 +925,14 @@ class System:
                 ]
                 if barriers_in_win and self.barrier_mode == "stall":
                     b_max = max(barriers_in_win)
-                    barrier_due = ctx["round_ts"][b_max]
+                    # Count only NEW delay AFTER the last needed round left the QPU AND after
+                    # any earlier barrier stall on this patch (no buffer wait / double charge).
+                    t_last_needed = ctx["actual_round_ts"].get(last_r, ctx["round_ts"][last_r])
+                    barrier_due = max(
+                        ctx["actual_round_ts"].get(b_max, ctx["round_ts"][b_max]),
+                        t_last_needed,
+                        ctx.get("last_barrier_resolved_at", 0),
+                    )
                     if t_landed > barrier_due:
                         stall_ticks = t_landed - barrier_due
                         shot_state["stall_ticks"] += stall_ticks
@@ -896,6 +946,10 @@ class System:
                         if self.qpu.apply_stall(m_out.wait_ticks, zone_name=patch.zone_name):
                             shot_state["failed"] = True
                             shot_state["patch_failed"].add(pid)
+                    ctx["last_barrier_resolved_at"] = max(
+                        ctx.get("last_barrier_resolved_at", 0),
+                        t_landed + m_out.wait_ticks,
+                    )
                     if stall_ticks > 0:
                         _apply_patch_stall(pid, b_max, stall_ticks)
                     shot_frame.cross_non_clifford_barrier(
@@ -925,10 +979,14 @@ class System:
                     feedback_us=ticks_to_us(fb_ticks),
                     stall_us=ticks_to_us(stall_ticks),
                 )
-                breakdowns.append(bd)
-                latencies_us.append(bd.total_us)
-                if deadline is not None and t_landed > deadline:
-                    shot_state["dl_misses"] += 1
+                is_dl_miss = deadline is not None and t_landed > deadline
+                if is_speculative:
+                    ctx["spec_window_metrics"][spec.window_id] = (bd, bd.total_us, is_dl_miss)
+                else:
+                    breakdowns.append(bd)
+                    latencies_us.append(bd.total_us)
+                    if is_dl_miss:
+                        shot_state["dl_misses"] += 1
                 if t_landed > shot_state["max_tick"]:
                     shot_state["max_tick"] = t_landed
 
@@ -950,10 +1008,21 @@ class System:
             else:
                 self.feedback_link.send(fb_item, t_fb_start, _on_fb)
 
+        def _spec_causal_dets(c: dict[str, Any], up_to_wid: int) -> np.ndarray:
+            """Return `raw_dets` XORed strictly with applied seams of windows `< up_to_wid`."""
+            dets = c["raw_dets"].copy()
+            for j in sorted(c["spec_applied_seam"]):
+                if j < up_to_wid:
+                    s_wm, s_edges = c["spec_applied_seam"][j]
+                    s_wm.apply_commit_seam(s_edges, dets)
+            return dets
+
         def _try_launch_ready_windows(pid: str) -> None:
             _try_release_held_escalations(pid)
             _try_release_held_double_windows(pid)
             ctx = patch_ctx[pid]
+            if is_speculative and eng.now < ctx.get("spec_cooldown_until", 0):
+                return
             for spec in list(ctx["plans"]):
                 wid = spec.window_id
                 if wid in ctx["launched_windows"] or wid in ctx["absorbed_windows"]:
@@ -968,23 +1037,23 @@ class System:
                 ):
                     continue
                 ctx["launched_windows"].add(wid)
-                _launch_window(pid, spec)
+                _launch_window(pid, spec, is_rollback=(ctx["spec_gen"].get(wid, 0) > 0))
 
         def _launch_window(
             pid: str,
             spec: WindowSpec,
             *,
             is_rollback: bool = False,
-            extra_dep_wait_ticks: int = 0,
         ) -> None:
             ctx = patch_ctx[pid]
             patch: PatchStream = ctx["patch"]
-            shot_state["windows"] += 1
+            if not is_speculative:
+                shot_state["windows"] += 1
             last_r = max(spec.start_round, spec.end_round - 1)
             t_window_qpu = ctx["actual_round_ts"].get(last_r, ctx["round_ts"][last_r])
             t_round_ready = ctx["round_ready_at"][last_r]
             t_window_arr = max(eng.now, t_round_ready)
-            dep_wait_ticks = max(0, t_window_arr - t_round_ready) + extra_dep_wait_ticks
+            dep_wait_ticks = max(0, t_window_arr - t_round_ready)
             r_keys = [
                 ctx["round_keys"][r]
                 for r in range(spec.start_round, spec.end_round)
@@ -1013,7 +1082,12 @@ class System:
                 pin_past_face=pin_past,
                 own_past_seam=is_restart_win,
             )
-            src_dets = ctx["residual_dets"] if use_seam_prop else ctx["raw_dets"]
+            if is_speculative:
+                src_dets = _spec_causal_dets(ctx, spec.window_id)
+            elif use_seam_prop:
+                src_dets = ctx["residual_dets"]
+            else:
+                src_dets = ctx["raw_dets"]
             w_syn = wm.extract_syndrome(src_dets)
 
             win_erased_dets: list[int] = []
@@ -1038,23 +1112,16 @@ class System:
                 is_critical=patch.is_critical,
                 is_multi_patch=patch.is_multi_patch,
                 speculation_depth=spec.window_id if is_speculative else 0,
-                metadata={"shot_idx": shot_idx},
+                metadata={"shot_idx": global_shot_idx},
             )
 
             patch_spec_verifier = ctx["spec_verifier"]
             if patch_spec_verifier is not None:
-                past_face_dets = (
-                    patch.catalog.round_detector_indices(spec.start_round)
-                    if spec.start_round > 0
-                    else ()
-                )
-                speculated_past_syn = tuple(
-                    int(ctx["residual_dets"][g]) & 1 for g in past_face_dets
-                )
+                speculated_syn = tuple(int(b) & 1 for b in w_syn)
                 patch_spec_verifier.register(
                     spec.window_id,
                     pid,
-                    predicted_boundary=speculated_past_syn,
+                    predicted_boundary=speculated_syn,
                     speculation_depth=spec.window_id,
                     entangled_patches=patch.entangled_with,
                     unconfirmed_input=(
@@ -1120,7 +1187,12 @@ class System:
                     ce_r,
                     pin_past_face=esc_pin,
                 )
-                esrc = _ctx["residual_dets"] if esc_pin else _ctx["raw_dets"]
+                if is_speculative and esc_pin:
+                    esrc = _spec_causal_dets(_ctx, _spec.window_id)
+                elif esc_pin:
+                    esrc = _ctx["residual_dets"]
+                else:
+                    esrc = _ctx["raw_dets"]
                 esyn = ewm.extract_syndrome(esrc)
                 esc_erased_dets: list[int] = []
                 for r in range(s_r, e_r):
@@ -1139,27 +1211,19 @@ class System:
                     erasure_flags=e_erased_edges,
                     is_critical=_patch.is_critical,
                     is_multi_patch=_patch.is_multi_patch,
-                    metadata={"shot_idx": shot_idx},
+                    metadata={"shot_idx": global_shot_idx},
                 )
 
             def _on_provisional(l1_rec: TierExecutionRecord, will_escalate: bool) -> None:
                 if is_speculative and my_spec_gen != ctx["spec_gen"].get(spec.window_id, 0):
                     return
-                if is_rollback:
-                    p_ready, _ = commit_stage.commit_final(
-                        pid,
-                        spec.window_id,
-                        l1_rec.result.logical_flips,
-                        l1_rec.finish_ticks,
-                    )
-                else:
-                    p_ready = commit_stage.commit_provisional(
-                        pid,
-                        spec.window_id,
-                        l1_rec.result.logical_flips,
-                        l1_rec.finish_ticks,
-                        escalated=will_escalate,
-                    )
+                p_ready = commit_stage.commit_provisional(
+                    pid,
+                    spec.window_id,
+                    l1_rec.result.logical_flips,
+                    l1_rec.finish_ticks,
+                    escalated=will_escalate,
+                )
                 ctx["frame_ready"][spec.window_id] = max(
                     ctx["frame_ready"].get(spec.window_id, 0), p_ready
                 )
@@ -1205,73 +1269,72 @@ class System:
                             "run whole-shot decoding (`SlidingWindow(commit_rounds=total_rounds, "
                             "buffer_rounds=0)`)."
                         )
-                    # If rolling back a previously applied speculative seam, undo the old seam first
-                    if is_speculative and spec.window_id in ctx["spec_applied_seam"]:
-                        old_wm, old_edges = ctx["spec_applied_seam"].pop(spec.window_id)
-                        old_wm.apply_commit_seam(old_edges, ctx["residual_dets"])
-                    if outcome.final_result.physical_edges is not None:
-                        final_wm.apply_commit_seam(
-                            outcome.final_result.physical_edges, ctx["residual_dets"]
-                        )
-                        if is_speculative:
+                    if is_speculative:
+                        if outcome.final_result.physical_edges is not None:
                             ctx["spec_applied_seam"][spec.window_id] = (
                                 final_wm,
                                 outcome.final_result.physical_edges.copy(),
                             )
+                        else:
+                            ctx["spec_applied_seam"].pop(spec.window_id, None)
+                    elif outcome.final_result.physical_edges is not None:
+                        final_wm.apply_commit_seam(
+                            outcome.final_result.physical_edges, ctx["residual_dets"]
+                        )
 
                 ctx["committed_windows"].add(spec.window_id)
 
-                # Real speculative verification & rollback re-decode of window k+1
+                # Real speculative verification & full causal-cone rollback of all later windows
                 if patch_spec_verifier is not None:
-                    nxt_wid = spec.window_id + 1
-                    nxt_spec = ctx["plans_by_id"].get(nxt_wid)
-                    if nxt_spec is not None and nxt_wid in ctx["launched_windows"]:
-                        nxt_past_dets = (
-                            patch.catalog.round_detector_indices(nxt_spec.start_round)
-                            if nxt_spec.start_round > 0
-                            else ()
+                    later_launched = sorted(
+                        w for w in ctx["launched_windows"] if w > spec.window_id
+                    )
+                    for w_chk in later_launched:
+                        sp_chk = ctx["plans_by_id"].get(w_chk)
+                        if sp_chk is None:
+                            continue
+                        chk_pin = (
+                            sp_chk.start_round > 0 and sp_chk.start_round == sp_chk.commit_start
                         )
-                        actual_past_syn = tuple(
-                            int(ctx["residual_dets"][g]) & 1 for g in nxt_past_dets
+                        wm_chk = self._get_window_model(
+                            patch,
+                            sp_chk.start_round,
+                            sp_chk.end_round,
+                            sp_chk.commit_start,
+                            sp_chk.commit_end,
+                            pin_past_face=chk_pin,
                         )
-                        v_out = patch_spec_verifier.verify(
-                            nxt_wid, actual_past_syn, propagates=True
+                        actual_syn = tuple(
+                            int(b) & 1
+                            for b in wm_chk.extract_syndrome(_spec_causal_dets(ctx, w_chk))
                         )
+                        v_out = patch_spec_verifier.verify(w_chk, actual_syn, propagates=True)
                         if v_out.restarted:
                             rb_pen = shot_frame.rollback_penalty_ticks
                             if rb_pen > 0:
                                 shot_state["stall_ticks"] += rb_pen
                                 ctx["spec_rollback_ticks"] += rb_pen
-                            # Undo any already-applied seam on nxt_wid before rollback re-decode
-                            if nxt_wid in ctx["spec_applied_seam"]:
-                                old_wm_n, old_e_n = ctx["spec_applied_seam"].pop(nxt_wid)
-                                old_wm_n.apply_commit_seam(old_e_n, ctx["residual_dets"])
-                            new_gen = ctx["spec_gen"].get(nxt_wid, 0) + 1
-                            ctx["spec_gen"][nxt_wid] = new_gen
-
-                            def _relaunch_spec(
-                                _pid: str = pid,
-                                _ns: WindowSpec = nxt_spec,
-                                _gen: int = new_gen,
-                                _pen: int = rb_pen,
-                            ) -> None:
-                                if patch_ctx[_pid]["spec_gen"].get(_ns.window_id, 0) != _gen:
-                                    return
-                                _launch_window(
-                                    _pid,
-                                    _ns,
-                                    is_rollback=True,
-                                    extra_dep_wait_ticks=_pen,
-                                )
-
+                            # Squash EVERY launched window >= w_chk in the causal cone
+                            to_squash = [w for w in later_launched if w >= w_chk]
+                            for w_sq in to_squash:
+                                ctx["spec_applied_seam"].pop(w_sq, None)
+                                commit_stage.reset_window(pid, w_sq)
+                                ctx["spec_gen"][w_sq] = ctx["spec_gen"].get(w_sq, 0) + 1
+                                ctx["launched_windows"].discard(w_sq)
+                                ctx["committed_windows"].discard(w_sq)
+                                ctx["frame_ready"].pop(w_sq, None)
+                                ctx["spec_window_metrics"].pop(w_sq, None)
                             if rb_pen > 0:
-                                eng.schedule_in(
-                                    rb_pen,
-                                    _relaunch_spec,
-                                    label=f"spec_rb:{pid}:w{nxt_wid}:g{new_gen}",
+                                resume_at = eng.now + rb_pen
+                                ctx["spec_cooldown_until"] = max(
+                                    ctx.get("spec_cooldown_until", 0), resume_at
                                 )
-                            else:
-                                _relaunch_spec()
+                                eng.schedule_at(
+                                    resume_at,
+                                    lambda _pid=pid: _try_launch_ready_windows(_pid),
+                                    label=f"spec_rb:{pid}:from_w{w_chk}",
+                                )
+                            break
 
                 if is_adaptive and not spec.is_final:
                     assert isinstance(self.window_manager, AdaptiveWindow)
@@ -1302,6 +1365,7 @@ class System:
                     final_tier=outcome.final_tier,
                     dropped=outcome.dropped,
                     release_retention=not is_rollback,
+                    spec_gen=my_spec_gen if is_speculative else None,
                 )
 
             if self.observers:
@@ -1677,6 +1741,38 @@ class System:
                 f"Held escalations remained unreleased after shot {shot_idx}: {stuck_escs}."
             )
 
+        # P0 completeness invariant: every planned window must finish committed or absorbed,
+        # and the window plan must cover up to total_rounds (catches silent link-callback loss,
+        # unextended adaptive plans, or dropped window callbacks).
+        for patch in workload.patches:
+            c = patch_ctx[patch.patch_id]
+            missing_wids = [
+                sp.window_id
+                for sp in c["plans"]
+                if sp.window_id not in c["committed_windows"]
+                and sp.window_id not in c["absorbed_windows"]
+            ]
+            if missing_wids:
+                raise RuntimeError(
+                    f"Shot {shot_idx} ended with undecoded/uncommitted window(s) on patch "
+                    f"{patch.patch_id!r}: {missing_wids} (e.g. a link plug-in never invoked "
+                    "its delivery callback or a window stalled permanently)."
+                )
+            covered_end = max((sp.commit_end for sp in c["plans"]), default=0)
+            if covered_end < patch.total_rounds:
+                raise RuntimeError(
+                    f"Shot {shot_idx} window plan on patch {patch.patch_id!r} stopped at "
+                    f"round {covered_end} < total_rounds={patch.total_rounds}."
+                )
+            if is_speculative:
+                for wid in sorted(c["spec_window_metrics"]):
+                    bd_w, lat_w, is_dl_w = c["spec_window_metrics"][wid]
+                    shot_state["windows"] += 1
+                    breakdowns.append(bd_w)
+                    latencies_us.append(lat_w)
+                    if is_dl_w:
+                        shot_state["dl_misses"] += 1
+
         for patch in workload.patches:
             obs_true = patch_samples[patch.patch_id][1][shot_idx]
             pred = shot_frame.get_frame(patch.patch_id)
@@ -1867,6 +1963,8 @@ class System:
         l1_units: int = 4,
         l2_units: int = 2,
         l1_threshold: float = 2.0,
+        commit_rounds: int = 3,
+        buffer_rounds: int = 3,
         scheduler: Any = None,
         qpu: QPU | None = None,
         deadline_us: float | None = 25.0,
@@ -1898,6 +1996,7 @@ class System:
         return cls(
             hierarchy=DecodeHierarchy(tiers=[l1, l2], edges=[edge]),
             qpu=qpu,
+            window_manager=SlidingWindow(commit_rounds=commit_rounds, buffer_rounds=buffer_rounds),
             deadline_us=deadline_us,
         )
 

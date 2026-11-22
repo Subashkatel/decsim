@@ -153,9 +153,9 @@ def test_t_gate_stall_shifts_subsequent_rounds_without_double_charging() -> None
     )
     wl = Workload(name="t_bar_test", patches=(patch,), noise_model="si1000", p=1e-3)
 
-    # 1. Long decode (10 us): window 0 commits [0,3) (b=2 due at 3 us, lands ~16 us -> ~13 us).
-    #    Window 1 commits [3,6) (b=5 shifted from 6 us -> 19 us, lands ~26 us -> ~7 us stall).
-    #    Without shifting, window 1 would double-charge 26 - 6 = 20 us (total ~33 us vs ~20 us!).
+    # 1. Long decode (10 us): window 0 commits [0,3) (end_round=6, last needed round at 6 us,
+    #    lands ~16.2 us -> ~10.2 us stall, NOT charging the 3 us buffer wait).
+    #    Window 1 commits [3,6) (end_round=9, lands ~26.4 us -> ~10.2 us incremental stall).
     sys_long = System(
         hierarchy=DecodeHierarchy(
             tiers=[
@@ -166,11 +166,11 @@ def test_t_gate_stall_shifts_subsequent_rounds_without_double_charging() -> None
         barrier_mode="stall",
     )
     rep = sys_long.run(wl, shots=1, seed=0)
-    # Non-double-charged total stall is ~20 us (13 + 7), strictly < 26 us (~33 us if double-charged)
-    assert 18.0 <= rep.total_stall_us <= 24.0
+    # Non-double-charged total stall after last needed round (~10.2 + ~10.2 ~ 20.4 us)
+    assert 15.0 <= rep.total_stall_us <= 22.0
 
     # 2. Short decode (0.5 us) with small buffer (1 round): window 0 commits [0,3), end_round=4
-    #    (lands ~4.5 us), b=2 due at 3 us -> stall ~1.5 us BEFORE round 5 -> shifts round 5+!
+    #    (last needed round at 4 us, lands ~4.7 us -> ~0.7 us stall -> shifts round 5+!).
     emitted_at: list[int] = []
 
     class _Obs:
@@ -189,9 +189,9 @@ def test_t_gate_stall_shifts_subsequent_rounds_without_double_charging() -> None
         observers=[_Obs()],
     )
     rep_s = sys_short.run(wl, shots=1, seed=0)
-    assert rep_s.total_stall_us > 1.0
+    assert rep_s.total_stall_us > 0.5
     # Final window (round 9) must land strictly after nominal 10 us + stall!
-    assert ticks_to_us(emitted_at[-1]) > 10.5 + rep_s.total_stall_us - 1.0
+    assert ticks_to_us(emitted_at[-1]) > 10.0 + rep_s.total_stall_us - 0.5
 
 
 def test_speculative_window_real_verification_rollback_and_sliding_equivalence() -> None:
@@ -323,8 +323,8 @@ def test_interop_hardening_subprocess_timeout_hw_trace_strict_and_sinter_overlay
         "    edges = [0] * req['num_faults']\n"
         "    if edges:\n"
         "        edges[0] = 1\n"
-        "    print(json.dumps({'logical_flips': [1], 'latency_ns': 123.0, "
-        "'confidence': {'score': 4.2, 'method': 'custom_gap'}, "
+        "    print(json.dumps({'request_id': req['request_id'], 'logical_flips': [1], "
+        "'latency_ns': 123.0, 'confidence': {'score': 4.2, 'method': 'custom_gap'}, "
         "'physical_edges': edges}), flush=True)\n",
         encoding="utf-8",
     )

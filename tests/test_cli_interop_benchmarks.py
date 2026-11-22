@@ -62,8 +62,9 @@ def test_interop_sinter_subprocess_and_trace_replay(tmp_path: Path) -> None:
         "for line in sys.stdin:\n"
         "    req = json.loads(line)\n"
         "    assert 'round_start' in req and 'commit_end' in req\n"
-        "    print(json.dumps({'logical_flips': [0], 'latency_ns': 350.0, 'converged': True, "
-        "'confidence': 2.5, 'lit_edges': []}), flush=True)\n",
+        "    print(json.dumps({'request_id': req['request_id'], 'logical_flips': [0], "
+        "'latency_ns': 350.0, 'converged': True, 'confidence': 2.5, 'lit_edges': []}), "
+        "flush=True)\n",
         encoding="utf-8",
     )
     with SubprocessDecoder([sys.executable, str(worker)], evidence=EvidenceTag.MEASURED_FPGA) as sd:
@@ -139,7 +140,7 @@ def test_interop_sinter_subprocess_and_trace_replay(tmp_path: Path) -> None:
 def test_canonical_suites_declarative_configs_streaming_and_iso_ler(tmp_path: Path) -> None:
     """Verify locked suites, TOML/JSON configs, JSONL resume, EvidenceAudit & Iso-LER."""
     suites = list_suites()
-    assert len(suites) >= 6
+    assert len(suites) >= 4
     for s in suites:
         wl = s.build_workload(distance=3, rounds=6)
         assert wl.num_patches >= 1

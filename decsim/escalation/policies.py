@@ -98,6 +98,10 @@ class KeepTable:
             self.agreements += 1
         return delta
 
+    def discard(self, stream_id: object, window_id: int) -> None:
+        """Remove a squashed speculative window entry before re-decoding."""
+        self._table.pop((stream_id, window_id), None)
+
     def __len__(self) -> int:
         return len(self._table)
 

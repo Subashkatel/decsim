@@ -58,10 +58,13 @@ class UnionFindDecoder:
             overlay=overlay,
             uniform_weights=self.uniform_weights and job.prior_weights is None,
         )
+        syn_u8 = np.asarray(job.syndrome, dtype=np.uint8)
+        residual = (syn_u8 ^ ((model.check_matrix @ selected) % 2)) & 1
+        converged = not bool(residual.any())
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
-            converged=True,
+            converged=converged,
             cluster_evidence=evidence,
         )
 

@@ -7,7 +7,8 @@ name = "decsim"
 version = "3.0.0"
 description = "Discrete-event simulator and benchmarking suite for real-time hierarchical QEC decoding systems."
 readme = "README.md"
-requires-python = ">=3.10"
+license = { text = "MIT" }
+requires-python = ">=3.11"
 dependencies = ["numpy>=1.24"]
 
 [project.scripts]

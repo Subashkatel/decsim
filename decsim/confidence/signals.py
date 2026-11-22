@@ -86,8 +86,8 @@ class ClusterGap:
         """Walk the Union-Find quotient graph in C (cluster_gap.c)."""
         del job
         ev = result.cluster_evidence
-        if ev is None:
-            return SoftConfidence(score=0.0, method=self.method)
+        if ev is None or not result.converged:
+            return SoftConfidence(score=0.0, method=self.method, compute_ticks=self.walk_ticks)
         gap = cluster_gap_c(ev, closes_buffer_boundary=self.window_aware)
         return SoftConfidence(
             score=gap,
@@ -124,7 +124,7 @@ class ExtraClusterGap:
         """Continue UF growth in C up to limit; charge exact Helios extra cycles."""
         del job
         ev = result.cluster_evidence
-        if ev is None:
+        if ev is None or not result.converged:
             return SoftConfidence(score=0.0, method=self.method)
         limit_ticks = extra_growth_limit_ticks(self.growth_limit_nats, ev.weight_step)
         gap, extra_steps = extra_cluster_growth_c(ev, limit_ticks)

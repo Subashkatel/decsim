@@ -8,7 +8,6 @@ from collections.abc import Callable
 from decsim.qpu import (
     QPU,
     Distillation15To1,
-    NeutralAtomQpu,
     PeriodicClock,
     SuperconductingQpu,
     Zone,
@@ -56,22 +55,6 @@ def _sc_qpu(seed: int) -> QPU:
     return SuperconductingQpu(round_us=1.0, seed=seed)
 
 
-def _sc_burst_qpu(seed: int) -> QPU:
-    return QPU(
-        name="sc_burst_qpu",
-        zones={
-            "compute": Zone(
-                name="compute",
-                round_clock=PeriodicClock(round_us=1.0),
-                base_error_rate=3e-3,
-                burst_prob=0.04,
-                burst_error_multiplier=8.0,
-            )
-        },
-        seed=seed,
-    )
-
-
 def _sc_factory_qpu(seed: int) -> QPU:
     return QPU(
         name="sc_surgery_qpu",
@@ -79,10 +62,6 @@ def _sc_factory_qpu(seed: int) -> QPU:
         magic_factory=Distillation15To1(p_in=1e-3, cycle_ticks=15_000_000, seed=seed),
         seed=seed,
     )
-
-
-def _neutral_atom_qpu(seed: int) -> QPU:
-    return NeutralAtomQpu(erasure_rate=0.05, seed=seed)
 
 
 _SUITES: dict[str, BenchmarkSuite] = {
@@ -116,40 +95,13 @@ _SUITES: dict[str, BenchmarkSuite] = {
         ),
         _qpu_fn=_sc_qpu,
     ),
-    "sc-burst": BenchmarkSuite(
-        suite_id="sc-burst",
-        version=SUITE_VERSION,
-        description="Superconducting SI1000 with correlated burst injection (queue-recovery test).",
-        distance=5,
-        rounds=15,
-        p=3e-3,
-        noise_model="si1000",
-        num_patches=1,
-        deadline_us=10.0,
-        _workload_fn=lambda d, r, p: multi_patch_memory(
-            num_patches=1, distance=d, rounds=r, p=p, noise_model="si1000"
-        ),
-        _qpu_fn=_sc_burst_qpu,
-    ),
-    "sc-erasure": BenchmarkSuite(
-        suite_id="sc-erasure",
-        version=SUITE_VERSION,
-        description="Neutral-atom heralded erasure sideband (5% erasure) + shuttling round clock.",
-        distance=5,
-        rounds=10,
-        p=3e-3,
-        noise_model="sd6",
-        num_patches=1,
-        deadline_us=5000.0,
-        _workload_fn=lambda d, r, p: multi_patch_memory(
-            num_patches=1, distance=d, rounds=r, p=p, noise_model="sd6"
-        ),
-        _qpu_fn=_neutral_atom_qpu,
-    ),
     "lattice-surgery-ff": BenchmarkSuite(
         suite_id="lattice-surgery-ff",
         version=SUITE_VERSION,
-        description="Multi-patch lattice surgery with non-Clifford T-gate feed-forward barriers.",
+        description=(
+            "Multi-patch independent memory blocks with synchronized non-Clifford T-gate "
+            "feed-forward barriers (no physical merge/split joint observable)."
+        ),
         distance=3,
         rounds=12,
         p=3e-3,

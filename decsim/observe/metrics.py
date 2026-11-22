@@ -310,6 +310,70 @@ def audit_evidence(
     )
 
 
+_HIST_BASE = 1.005  # 0.5% relative bin width for exact pooled tail quantiles across batches
+_HIST_LOG_BASE = math.log(_HIST_BASE)
+_HIST_MIN_US = 1e-6
+
+
+def compute_latency_histogram(samples_us: Sequence[float]) -> dict[str, int]:
+    """Encode latency samples into a sparse 0.5%-relative-width log histogram for exact merging."""
+    bins: dict[str, int] = {}
+    for x in samples_us:
+        fx = float(x)
+        if fx <= 0.0:
+            key = "0"
+        else:
+            b = int(math.floor(math.log(max(fx, _HIST_MIN_US)) / _HIST_LOG_BASE))
+            key = str(b)
+        bins[key] = bins.get(key, 0) + 1
+    return bins
+
+
+def merge_latency_histograms(hists: Sequence[dict[str, int]]) -> dict[str, int]:
+    """Sum sparse log-histogram counts across batches."""
+    merged: dict[str, int] = {}
+    for h in hists:
+        for k, cnt in h.items():
+            merged[k] = merged.get(k, 0) + int(cnt)
+    return merged
+
+
+def quantiles_from_histogram(
+    hist: dict[str, int],
+    percentiles: Sequence[float],
+) -> list[float]:
+    """Reconstruct pooled quantiles from a sparse 0.5% log-histogram."""
+    if not hist:
+        return [0.0 for _ in percentiles]
+    items: list[tuple[float, int]] = []
+    for k, cnt in hist.items():
+        c = int(cnt)
+        if c <= 0:
+            continue
+        if k == "0":
+            val = 0.0
+        else:
+            b = int(k)
+            val = math.exp((b + 0.5) * _HIST_LOG_BASE)
+        items.append((val, c))
+    if not items:
+        return [0.0 for _ in percentiles]
+    items.sort(key=lambda kv: kv[0])
+    total = sum(c for _, c in items)
+    out: list[float] = []
+    for pct in percentiles:
+        target = max(1, math.ceil((float(pct) / 100.0) * total))
+        cum = 0
+        chosen = items[-1][0]
+        for val, c in items:
+            cum += c
+            if cum >= target:
+                chosen = val
+                break
+        out.append(chosen)
+    return out
+
+
 def compute_ccdf_quantiles(samples_us: Sequence[float]) -> dict[str, float]:
     """Compute compact log-spaced latency quantiles for tail CCDF plots."""
     if not samples_us:

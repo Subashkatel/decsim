@@ -136,14 +136,16 @@ class QPU:
         )
         self.magic_factory = magic_factory if magic_factory is not None else InfiniteFactory()
         self.name = name
-        self._rng = np.random.default_rng(seed)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
         self.total_stall_ticks: int = 0
         self.stall_induced_flips: int = 0
         self.burst_rounds_injected: int = 0
         self.erasure_events: int = 0
 
-    def reset_stats(self) -> None:
-        """Reset cumulative QPU telemetry counters at the start of a new run."""
+    def reset_stats(self, *, seed: int | None = None) -> None:
+        """Reset cumulative QPU telemetry counters & RNG stream at the start of a new run."""
+        self._rng = np.random.default_rng(self._seed if seed is None else int(seed))
         self.total_stall_ticks = 0
         self.stall_induced_flips = 0
         self.burst_rounds_injected = 0

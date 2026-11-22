@@ -366,12 +366,21 @@ class DecoderPool:
         else:
             _make_ready()
 
+    def _pop_batch_via_scheduler(self, now: int, max_n: int) -> list[QueueJob]:
+        """Select up to `max_n` jobs from `_batch_pending` using `self.scheduler`."""
+        batch: list[QueueJob] = []
+        while self._batch_pending and len(batch) < max_n:
+            if hasattr(self.scheduler, "pop_next"):
+                batch.append(self.scheduler.pop_next(self._batch_pending, now))
+            else:
+                batch.append(self._batch_pending.pop(0))
+        return batch
+
     def _enqueue_for_batch(self, engine: Engine, qjob: QueueJob) -> None:
         """Hold `qjob` in simulated time until micro-batch fills or `max_batch_wait_us` expires."""
         self._batch_pending.append(qjob)
         if len(self._batch_pending) >= self.max_batch_size:
-            batch = self._batch_pending[: self.max_batch_size]
-            del self._batch_pending[: self.max_batch_size]
+            batch = self._pop_batch_via_scheduler(engine.now, self.max_batch_size)
             self._batch_timer_gen += 1
             self._batch_ready_batches.append(batch)
             return
@@ -382,8 +391,7 @@ class DecoderPool:
             def _flush_on_timeout(_gen: int = gen) -> None:
                 if _gen != self._batch_timer_gen or not self._batch_pending:
                     return
-                batch = list(self._batch_pending)
-                self._batch_pending.clear()
+                batch = self._pop_batch_via_scheduler(engine.now, self.max_batch_size)
                 self._batch_timer_gen += 1
                 self._batch_ready_batches.append(batch)
                 self._dispatch_async(engine)
@@ -454,7 +462,7 @@ class DecoderPool:
                 batch_svc = batch_sc.total_ticks()
                 self._observed_evidence = batch_sc.evidence
             else:
-                batch_svc = max((r.service_ticks for r in results), default=0)
+                batch_svc = sum(r.service_ticks for r in results)
             batch_svc += max(0, max_read_ready - engine.now)
 
             start_t = engine.now
@@ -865,6 +873,11 @@ class CommitStage:
         delta = self.keep_table.reconcile(patch_id, window_id, auth)
         return self.pauli_frame.apply_repair_delta(patch_id, window_id, delta, now)
 
+    def reset_window(self, patch_id: object, window_id: int) -> None:
+        """Discard kept provisional state and undo PauliFrame flips for a rolled-back window."""
+        self.keep_table.discard(patch_id, window_id)
+        self.pauli_frame.reset_window(patch_id, window_id)
+
 
 class DecodeHierarchy:
     """Validated generic `L1 / L2 / L3 ...` decoding DAG with parallel racing."""
@@ -896,7 +909,7 @@ class DecodeHierarchy:
                 raise NotImplementedError(
                     "ClusterHaloScope sub-DEM halo slicing and stitching is not wired inside "
                     "DecodeHierarchy / System; use RedoWindow or DoubleWindow for full-circuit "
-                    "DEM escalation, or invoke ClusterHaloScope.build_halo_slice() directly."
+                    "DEM escalation, or invoke ClusterHaloScope.select_detectors() directly."
                 )
             self._adj[edge.src].append(edge)
 
@@ -1022,7 +1035,7 @@ class DecodeHierarchy:
             raise NotImplementedError(
                 "ClusterHaloScope sub-DEM halo slicing and stitching is not wired inside "
                 "DecodeHierarchy / System; use RedoWindow or DoubleWindow for full-circuit "
-                "DEM escalation, or invoke ClusterHaloScope.build_halo_slice() directly."
+                "DEM escalation, or invoke ClusterHaloScope.select_detectors() directly."
             )
         next_job = upstream_job
 
@@ -1299,16 +1312,15 @@ class DecodeHierarchy:
                             race_state["had_drop"] = True
                             race_state["remaining"] -= 1
                             if race_state["remaining"] == 0 and not race_state["resolved"]:
-                                if race_state["fallback"] is not None:
-                                    _accept_racer(*race_state["fallback"])
-                                else:
-                                    _finish(
-                                        cur_tier,
-                                        cur_job,
-                                        cur_result,
-                                        rx_tick,
-                                        dropped=True,
-                                    )
+                                acc["link"] += link_lat
+                                acc["queue"] += _hw
+                                _finish(
+                                    cur_tier,
+                                    cur_job,
+                                    cur_result,
+                                    rx_tick,
+                                    dropped=True,
+                                )
                             return
 
                         def _on_ds_done(
@@ -1357,22 +1369,25 @@ class DecodeHierarchy:
                                 race_state["had_drop"] = True
                             if race_state["resolved"]:
                                 return
-                            if not ds_rec.dropped and ds_rec.result.converged:
+                            if (
+                                not ds_rec.dropped
+                                and ds_rec.result.converged
+                                and not ds_rec.result.timed_out
+                            ):
                                 _accept_racer(_e, ds_rec, _ll, _hw2, _dj)
-                            else:
-                                if not ds_rec.dropped and race_state["fallback"] is None:
-                                    race_state["fallback"] = (_e, ds_rec, _ll, _hw2, _dj)
-                                if race_state["remaining"] == 0:
-                                    if race_state["fallback"] is not None:
-                                        _accept_racer(*race_state["fallback"])
-                                    else:
-                                        _finish(
-                                            cur_tier,
-                                            cur_job,
-                                            cur_result,
-                                            ds_rec.finish_ticks,
-                                            dropped=bool(race_state["had_drop"]),
-                                        )
+                            elif race_state["remaining"] == 0:
+                                # Downstream timed out, dropped, or failed to converge:
+                                # fall back to upstream `cur_result` while preserving real latency!
+                                acc["link"] += _ll
+                                acc["queue"] += ds_rec.queue_wait_ticks + _hw2
+                                acc["decode"] += ds_rec.service_ticks
+                                _finish(
+                                    cur_tier,
+                                    cur_job,
+                                    cur_result,
+                                    ds_rec.finish_ticks,
+                                    dropped=bool(race_state["had_drop"]),
+                                )
 
                         self.pools[_e2.dst].submit_async(
                             engine,
@@ -1586,7 +1601,7 @@ class DecodeHierarchy:
                         "contract": edge.contract.value,
                     },
                 )
-                if not ds_rec.dropped:
+                if not ds_rec.dropped and ds_rec.result.converged and not ds_rec.result.timed_out:
                     candidates.append((edge, ds_rec, link_lat, ds_job))
 
             if not candidates:

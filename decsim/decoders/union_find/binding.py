@@ -122,6 +122,19 @@ def decode_union_find(
 
     ep_a = np.ascontiguousarray(model.endpoint_a, dtype=np.int32)
     ep_b = np.ascontiguousarray(model.endpoint_b, dtype=np.int32)
+    if ep_a.shape != (n_edge,) or ep_b.shape != (n_edge,):
+        raise ValueError(f"endpoint_a/endpoint_b shapes {ep_a.shape}/{ep_b.shape} != ({n_edge},)")
+    if n_edge > 0:
+        if int(ep_a.min()) < 0 or int(ep_a.max()) >= n_det:
+            raise ValueError(
+                f"endpoint_a out of range [0, {n_det}): "
+                f"min={int(ep_a.min())}, max={int(ep_a.max())}"
+            )
+        if int(ep_b.min()) < -1 or int(ep_b.max()) >= n_det:
+            raise ValueError(
+                f"endpoint_b out of range [-1, {n_det}): "
+                f"min={int(ep_b.min())}, max={int(ep_b.max())}"
+            )
     if uniform_weights:
         lengths = np.full(n_edge, 2, dtype=np.int64)
         if overlay is not None and overlay.zero_weight_edges:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from decsim.observe.metrics import (
     ComparisonReport,
@@ -15,10 +17,86 @@ from decsim.observe.metrics import (
     TierReport,
     audit_evidence,
     compare_to_baseline,
+    merge_latency_histograms,
+    quantiles_from_histogram,
     wilson_ci,
 )
 from decsim.system import System, Task
 from decsim.workloads import Workload
+
+
+def _system_config_fingerprint(sys_inst: System) -> str:
+    """Deterministic structural fingerprint of a `System` for resume/merge safety."""
+    tiers_desc = [
+        {
+            "name": t.name,
+            "decoder": getattr(t.decoder, "name", type(t.decoder).__name__),
+            "num_units": t.num_units,
+            "timing": type(t.timing).__name__ if t.timing is not None else None,
+            "confidence": type(t.confidence).__name__ if t.confidence is not None else None,
+            "max_batch_size": t.max_batch_size,
+            "max_batch_wait_us": t.max_batch_wait_us,
+        }
+        for t in sys_inst.hierarchy.tiers.values()
+    ]
+    edges_desc = [
+        {
+            "src": e.src,
+            "dst": e.dst,
+            "contract": e.contract.value,
+            "policy": type(e.policy).__name__ if e.policy is not None else None,
+            "scope": type(e.scope).__name__ if e.scope is not None else None,
+            "link": type(e.link).__name__ if e.link is not None else None,
+        }
+        for e in sys_inst.hierarchy.edges
+    ]
+    wm = sys_inst.window_manager
+    wm_desc = {
+        "type": type(wm).__name__,
+        "commit_rounds": getattr(wm, "commit_rounds", None),
+        "buffer_rounds": getattr(wm, "buffer_rounds", None),
+        "a_rounds": getattr(wm, "a_rounds", None),
+        "b_rounds": getattr(wm, "b_rounds", None),
+    }
+    payload = json.dumps(
+        {
+            "tiers": tiers_desc,
+            "edges": edges_desc,
+            "window": wm_desc,
+            "deadline_ticks": sys_inst.deadline_ticks,
+            "barrier_mode": sys_inst.barrier_mode,
+        },
+        sort_keys=True,
+    )
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def _task_run_key(task: Task, sys_inst: System) -> dict[str, Any]:
+    """Return canonical run key identifying compatible batches for resume & merging."""
+    primary = task.workload.primary_patch
+    return {
+        "workload_name": task.workload.name,
+        "noise_model": task.workload.noise_model,
+        "p": float(task.workload.p),
+        "distance": int(primary.distance),
+        "rounds": int(primary.total_rounds),
+        "num_patches": int(task.workload.num_patches),
+        "seed": int(task.seed),
+        "config_hash": _system_config_fingerprint(sys_inst),
+    }
+
+
+def _report_compat_key(rep: ShotReport) -> tuple[Any, ...]:
+    return (
+        rep.workload_name,
+        rep.noise_model,
+        round(float(rep.p), 12),
+        int(rep.distance),
+        int(rep.rounds),
+        int(rep.num_patches),
+        rep.integration_scope.value,
+        tuple(sorted(rep.tier_reports.keys())),
+    )
 
 
 def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
@@ -29,6 +107,22 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         return reports[0]
 
     first = reports[0]
+    first_ck = _report_compat_key(first)
+    first_rk = first.extra.get("run_key")
+    for idx, r in enumerate(reports[1:], start=1):
+        ck = _report_compat_key(r)
+        if ck != first_ck:
+            raise ValueError(
+                f"Cannot merge incompatible ShotReports at index {idx}: "
+                f"expected {first_ck!r}, got {ck!r}."
+            )
+        rk = r.extra.get("run_key")
+        if first_rk is not None and rk is not None and rk != first_rk:
+            raise ValueError(
+                f"Cannot merge ShotReports with mismatched run_key at index {idx}: "
+                f"expected {first_rk!r}, got {rk!r}."
+            )
+
     total_shots = sum(r.num_shots for r in reports)
     total_errs = sum(r.logical_errors for r in reports)
     total_wins = sum(r.total_windows for r in reports)
@@ -86,16 +180,38 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
             evidence=t_list[0].evidence,
         )
 
-    # Conservative tail-quantile merge across batches
-    ccdf_keys = sorted(
-        {k for r in reports for k in r.extra.get("ccdf", {})},
-        key=lambda x: float(x),
-    )
-    merged_ccdf: dict[str, float] = {}
-    for k in ccdf_keys:
-        vals = [float(r.extra["ccdf"][k]) for r in reports if k in r.extra.get("ccdf", {})]
-        if vals:
-            merged_ccdf[k] = max(vals) if float(k) >= 99.0 else sum(vals) / len(vals)
+    # Pool sparse 0.5%-resolution log histograms when available for exact pooled tail quantiles!
+    hists = [
+        r.extra["latency_hist"] for r in reports if isinstance(r.extra.get("latency_hist"), dict)
+    ]
+    merged_hist: dict[str, int] | None = None
+    max_us = max(r.latency_max_us for r in reports)
+    if len(hists) == len(reports) and any(hists):
+        merged_hist = merge_latency_histograms(hists)
+        p50_us, p99_us, p999_us = quantiles_from_histogram(merged_hist, (50.0, 99.0, 99.9))
+        ccdf_pcts = (50.0, 75.0, 90.0, 95.0, 98.0, 99.0, 99.5, 99.9, 99.95, 99.99)
+        ccdf_vals = quantiles_from_histogram(merged_hist, ccdf_pcts)
+        merged_ccdf = {f"{p:g}": float(v) for p, v in zip(ccdf_pcts, ccdf_vals, strict=True)}
+        merged_ccdf["100"] = float(max_us)
+    else:
+        p50_us = _wavg(lambda r: r.latency_p50_us)
+        p99_us = max(r.latency_p99_us for r in reports)
+        p999_us = max(r.latency_p999_us for r in reports)
+        ccdf_keys = sorted(
+            {k for r in reports for k in r.extra.get("ccdf", {})},
+            key=lambda x: float(x),
+        )
+        merged_ccdf = {}
+        for k in ccdf_keys:
+            vals = [float(r.extra["ccdf"][k]) for r in reports if k in r.extra.get("ccdf", {})]
+            if vals:
+                merged_ccdf[k] = max(vals) if float(k) >= 99.0 else sum(vals) / len(vals)
+
+    extra_out: dict[str, Any] = {"ccdf": merged_ccdf}
+    if merged_hist is not None:
+        extra_out["latency_hist"] = merged_hist
+    if first_rk is not None:
+        extra_out["run_key"] = first_rk
 
     agg = ShotReport(
         workload_name=first.workload_name,
@@ -112,10 +228,10 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         ler_ci_high=ci_hi,
         ler_per_round=ler_pr,
         latency_mean_us=_wavg(lambda r: r.latency_mean_us),
-        latency_p50_us=_wavg(lambda r: r.latency_p50_us),
-        latency_p99_us=max(r.latency_p99_us for r in reports),
-        latency_p999_us=max(r.latency_p999_us for r in reports),
-        latency_max_us=max(r.latency_max_us for r in reports),
+        latency_p50_us=p50_us,
+        latency_p99_us=p99_us,
+        latency_p999_us=p999_us,
+        latency_max_us=max_us,
         breakdown=_merge_bd("breakdown"),
         p99_breakdown=_merge_bd("p99_breakdown"),
         deadline_miss_rate=_wavg(lambda r: r.deadline_miss_rate),
@@ -133,7 +249,7 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         effective_rounds_per_sec=sum(r.effective_rounds_per_sec * r.num_shots for r in reports)
         / max(1, total_shots),
         total_windows=total_wins,
-        extra={"ccdf": merged_ccdf},
+        extra=extra_out,
     )
     agg.extra["evidence_audit"] = audit_evidence(agg).to_dict()
     return agg
@@ -152,6 +268,8 @@ def load_jsonl_reports(path: str | Path) -> list[tuple[str, ShotReport]]:
         name = str(rec.get("name", "unnamed"))
         rep_dict = rec["report"] if "report" in rec else rec
         rep = ShotReport.from_dict(rep_dict)
+        if "run_key" in rec and "run_key" not in rep.extra:
+            rep.extra["run_key"] = rec["run_key"]
         if name not in by_name:
             by_name[name] = []
             order.append(name)
@@ -170,8 +288,8 @@ def collect_streaming(
     """Run tasks in checkpointed JSONL batches with resume & `max_errors` early stopping.
 
     Modelled after `sinter.collect(..., save_resume_filepath=...)`: every completed
-    batch is immediately appended to `save_resume_filepath` so long Slurm runs
-    survive preemption and resume seamlessly.
+    batch is immediately appended to `save_resume_filepath` with its `run_key` so
+    long Slurm runs survive preemption and never merge incompatible configurations.
     """
     if batch_shots <= 0:
         raise ValueError(f"batch_shots must be >= 1, got {batch_shots!r}")
@@ -186,32 +304,77 @@ def collect_streaming(
                 if not raw:
                     continue
                 rec = json.loads(raw)
-                existing.setdefault(str(rec["name"]), []).append(
-                    ShotReport.from_dict(rec["report"])
-                )
+                rep = ShotReport.from_dict(rec["report"])
+                if "run_key" in rec and "run_key" not in rep.extra:
+                    rep.extra["run_key"] = rec["run_key"]
+                existing.setdefault(str(rec["name"]), []).append(rep)
         elif not resume and out_path.exists():
             out_path.unlink()
 
     results: dict[str, ShotReport] = {}
     for task in tasks:
         batches = list(existing.get(task.name, ()))
+        probe_sys = task.system_factory()
+        cur_rk = _task_run_key(task, probe_sys)
+        if batches:
+            prev_rk = batches[0].extra.get("run_key")
+            if prev_rk is not None and prev_rk != cur_rk:
+                raise ValueError(
+                    f"Cannot resume task {task.name!r}: existing checkpoint run_key "
+                    f"{prev_rk!r} does not match current run_key {cur_rk!r}. "
+                    "Use a new --out filepath or omit --resume."
+                )
+            # Also validate basic workload compatibility even for legacy checkpoints without run_key
+            primary = task.workload.primary_patch
+            b0 = batches[0]
+            if (
+                b0.workload_name != task.workload.name
+                or b0.noise_model != task.workload.noise_model
+                or abs(float(b0.p) - float(task.workload.p)) > 1e-12
+                or int(b0.distance) != int(primary.distance)
+                or int(b0.rounds) != int(primary.total_rounds)
+                or int(b0.num_patches) != int(task.workload.num_patches)
+            ):
+                raise ValueError(
+                    f"Cannot resume task {task.name!r}: checkpoint workload "
+                    f"(p={b0.p}, d={b0.distance}, R={b0.rounds}, noise={b0.noise_model}) "
+                    f"does not match current workload "
+                    f"(p={task.workload.p}, d={primary.distance}, R={primary.total_rounds}, "
+                    f"noise={task.workload.noise_model})."
+                )
+
         done_shots = sum(r.num_shots for r in batches)
         done_errs = sum(r.logical_errors for r in batches)
         batch_idx = len(batches)
+        first_inst: System | None = probe_sys
 
         while done_shots < task.shots:
             if max_errors is not None and done_errs >= max_errors:
                 break
             n_run = min(batch_shots, task.shots - done_shots)
-            sys_inst = task.system_factory()
+            sys_inst = first_inst if first_inst is not None else task.system_factory()
+            first_inst = None
             batch_seed = task.seed + batch_idx * 100_003
-            rep = sys_inst.run(task.workload, shots=n_run, seed=batch_seed)
+            rep = sys_inst.run(
+                task.workload,
+                shots=n_run,
+                seed=batch_seed,
+                shot_offset=done_shots,
+            )
+            rep.extra["run_key"] = cur_rk
             batches.append(rep)
             done_shots += rep.num_shots
             done_errs += rep.logical_errors
             batch_idx += 1
             if out_path is not None:
-                line = json.dumps({"name": task.name, "batch": batch_idx, "report": rep.to_dict()})
+                line = json.dumps(
+                    {
+                        "name": task.name,
+                        "batch": batch_idx,
+                        "run_key": cur_rk,
+                        "report": rep.to_dict(),
+                    }
+                )
                 with out_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
 

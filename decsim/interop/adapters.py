@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import collections
 import csv
+import hashlib
 import json
 import math
 import os
 import select
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +21,21 @@ import numpy as np
 from decsim.dem.model import WindowErrorModel
 from decsim.engine import ROOM_CLOCK_1GHZ, ns_to_ticks
 from decsim.interfaces import DecodeJob, DecodeResult, EvidenceTag, SoftConfidence, StageCycles
+
+
+def _model_content_key(model: WindowErrorModel) -> str:
+    """Content digest of `WindowErrorModel` immune to Python `id()` reuse after GC."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(
+        f"{model.detector_count}:{model.observable_count}:{model.fault_count}:"
+        f"{model.round_start}:{model.round_end}:{model.commit_start}:{model.commit_end}".encode()
+    )
+    cm = model.check_matrix.tocsc()
+    h.update(np.asarray(cm.indptr, dtype=np.int32).tobytes())
+    h.update(np.asarray(cm.indices, dtype=np.int32).tobytes())
+    h.update(np.asarray(model.priors, dtype=np.float64).tobytes())
+    h.update(np.asarray(model.owned_observable_matrix, dtype=np.uint8).tobytes())
+    return h.hexdigest()
 
 
 def _weight_to_prob(w: float) -> float:
@@ -31,10 +49,8 @@ def _weight_to_prob(w: float) -> float:
     return min(max(p, 1e-12), 1.0 - 1e-12)
 
 
-def _window_to_stim_dem(model: WindowErrorModel, weights: np.ndarray | None = None) -> Any:
-    """Build a Stim DetectorErrorModel from `model` with owned observables & optional weights."""
-    import stim
-
+def _window_to_stim_dem_text(model: WindowErrorModel, weights: np.ndarray | None = None) -> str:
+    """Build Stim DetectorErrorModel text from `model` with owned observables & optional weights."""
     h_csc = model.check_matrix.tocsc()
     lines: list[str] = []
     for col in range(model.fault_count):
@@ -51,7 +67,14 @@ def _window_to_stim_dem(model: WindowErrorModel, weights: np.ndarray | None = No
             lines.append(f"error({p!r}) " + " ".join(toks))
     if model.detector_count > 0:
         lines.append(f"detector D{model.detector_count - 1}")
-    return stim.DetectorErrorModel("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _window_to_stim_dem(model: WindowErrorModel, weights: np.ndarray | None = None) -> Any:
+    """Build a Stim DetectorErrorModel from `model` with owned observables & optional weights."""
+    import stim
+
+    return stim.DetectorErrorModel(_window_to_stim_dem_text(model, weights=weights))
 
 
 def _effective_weights_for_job(model: WindowErrorModel, job: DecodeJob) -> np.ndarray | None:
@@ -83,18 +106,22 @@ class SinterDecoderAdapter:
     def __init__(self, sinter_decoder: Any, *, name: str | None = None) -> None:
         self._sinter_decoder = sinter_decoder
         self.name = name or f"sinter:{type(sinter_decoder).__name__}"
-        self._cache: dict[int, Any] = {}
+        self._cache: collections.OrderedDict[str, Any] = collections.OrderedDict()
 
     def _compiled(self, model: WindowErrorModel, weights: np.ndarray | None = None) -> Any:
         if weights is not None:
             dem = _window_to_stim_dem(model, weights=weights)
             return self._sinter_decoder.compile_decoder_for_dem(dem=dem)
-        key = id(model)
+        key = _model_content_key(model)
         compiled = self._cache.get(key)
         if compiled is None:
             dem = _window_to_stim_dem(model)
             compiled = self._sinter_decoder.compile_decoder_for_dem(dem=dem)
             self._cache[key] = compiled
+            if len(self._cache) > 64:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(key)
         return compiled
 
     def decode(self, job: DecodeJob) -> DecodeResult:
@@ -119,7 +146,7 @@ class SinterDecoderAdapter:
             stage_cycles=StageCycles(
                 compute=max(1, elapsed_ns),
                 clock=ROOM_CLOCK_1GHZ,
-                evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP,
+                evidence=EvidenceTag.SIMULATED_CYCLE_MODEL,
             ),
             tier_name=self.name,
         )
@@ -172,11 +199,12 @@ class SubprocessDecoder:
 
     Protocol (one JSON object per line):
     - Request sent to stdin:
-      `{"shot_idx": 0, "window_id": 0, "stream_id": "P0", "num_rounds": 3,
+      `{"request_id": 1, "shot_idx": 0, "window_id": 0, "stream_id": "P0", "num_rounds": 3,
         "round_start": 0, "round_end": 6, "commit_start": 0, "commit_end": 3,
-        "num_faults": 120, "syndrome": [0, 1, ...]}`
+        "num_faults": 120, "model_id": "...", "syndrome": [0, 1, ...]}`
+      (plus `"dem"` on first sight of each `model_id`, and optional weight overlays).
     - Response read from stdout:
-      `{"logical_flips": [0], "latency_ns": 420.0, "converged": true,
+      `{"request_id": 1, "logical_flips": [0], "latency_ns": 420.0, "converged": true,
         "confidence": 3.2, "physical_edges": [0, 1, ...]}`
       (`latency_ns`, `confidence`, `physical_edges`, and `lit_edges` are optional).
     """
@@ -188,6 +216,8 @@ class SubprocessDecoder:
         name: str = "subprocess_decoder",
         evidence: EvidenceTag = EvidenceTag.MEASURED_CLASSICAL_LOOP,
         timeout_s: float = 30.0,
+        require_request_id: bool = True,
+        send_dem: bool = True,
     ) -> None:
         if not command:
             raise ValueError("command must be a non-empty sequence of strings")
@@ -197,18 +227,53 @@ class SubprocessDecoder:
         self.name = name
         self.evidence = evidence
         self.timeout_s = float(timeout_s)
+        self.require_request_id = bool(require_request_id)
+        self.send_dem = bool(send_dem)
         self._proc: subprocess.Popen[bytes] | None = None
+        self._started: bool = False
         self._rx_buf: bytearray = bytearray()
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        self._req_seq: int = 0
+        self._sent_models: set[str] = set()
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        try:
+            for raw in iter(pipe.readline, b""):
+                self._stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+        except Exception:
+            pass
+
+    def _stderr_tail(self) -> str:
+        return "\n".join(self._stderr_lines).strip()
 
     def _ensure_proc(self) -> subprocess.Popen[bytes]:
-        if self._proc is None or self._proc.poll() is not None:
+        if not self._started:
             self._rx_buf.clear()
+            self._stderr_lines.clear()
+            self._sent_models.clear()
             self._proc = subprocess.Popen(
                 list(self.command),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+            )
+            self._started = True
+            if self._proc.stderr is not None:
+                self._stderr_thread = threading.Thread(
+                    target=self._drain_stderr,
+                    args=(self._proc.stderr,),
+                    daemon=True,
+                )
+                self._stderr_thread.start()
+            return self._proc
+        if self._proc is None or self._proc.poll() is not None:
+            rc = self._proc.returncode if self._proc is not None else "closed"
+            err = self._stderr_tail()
+            raise RuntimeError(
+                f"SubprocessDecoder {self.name!r} child process is not running (status={rc})"
+                + (f": {err}" if err else "")
             )
         return self._proc
 
@@ -240,11 +305,38 @@ class SubprocessDecoder:
                 self._proc = None
                 self._rx_buf.clear()
 
-    def _readline_with_timeout(self, proc: subprocess.Popen[bytes]) -> str:
-        """Read one newline-terminated UTF-8 line enforcing `self.timeout_s` via `select`."""
+    def _write_with_timeout(
+        self, proc: subprocess.Popen[bytes], payload: bytes, deadline: float
+    ) -> None:
+        assert proc.stdin is not None
+        fd = proc.stdin.fileno()
+        view = memoryview(payload)
+        sent = 0
+        while sent < len(payload):
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                self._kill_proc()
+                raise TimeoutError(
+                    f"SubprocessDecoder {self.name!r} timed out writing stdin after "
+                    f"{self.timeout_s:g}s"
+                )
+            _, writable, _ = select.select([], [fd], [], rem)
+            if not writable:
+                self._kill_proc()
+                raise TimeoutError(
+                    f"SubprocessDecoder {self.name!r} timed out writing stdin after "
+                    f"{self.timeout_s:g}s"
+                )
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                self._kill_proc()
+                raise RuntimeError(f"SubprocessDecoder {self.name!r} broken stdin pipe")
+            sent += n
+
+    def _readline_with_timeout(self, proc: subprocess.Popen[bytes], deadline: float) -> str:
+        """Read one newline-terminated UTF-8 line enforcing `deadline` via `select`."""
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
-        deadline = time.monotonic() + self.timeout_s
         while True:
             nl = self._rx_buf.find(b"\n")
             if nl != -1:
@@ -285,8 +377,28 @@ class SubprocessDecoder:
         """Send one window syndrome over stdin and read the predicted flips & latency."""
         proc = self._ensure_proc()
         assert proc.stdin is not None and proc.stdout is not None
+        # Detect stray unconsumed stdout lines BEFORE sending a new request (no silent desync!)
+        if self._rx_buf:
+            self._kill_proc()
+            raise RuntimeError(
+                f"SubprocessDecoder {self.name!r} received unsolicited extra stdout data: "
+                f"{bytes(self._rx_buf[:200])!r}"
+            )
+        stale_ready, _, _ = select.select([proc.stdout.fileno()], [], [], 0.0)
+        if stale_ready:
+            stray = os.read(proc.stdout.fileno(), 4096)
+            if stray:
+                self._kill_proc()
+                raise RuntimeError(
+                    f"SubprocessDecoder {self.name!r} received unsolicited extra stdout data: "
+                    f"{stray[:200]!r}"
+                )
+
+        self._req_seq += 1
+        req_id = self._req_seq
         wm = job.window_model
         req: dict[str, Any] = {
+            "request_id": req_id,
             "shot_idx": int(job.metadata.get("shot_idx", 0)),
             "window_id": int(job.window_id),
             "stream_id": str(job.stream_id),
@@ -298,17 +410,60 @@ class SubprocessDecoder:
             "num_faults": int(wm.fault_count) if wm is not None else 0,
             "syndrome": [int(b) for b in job.syndrome],
         }
+        if wm is not None:
+            mid = _model_content_key(wm)
+            req["model_id"] = mid
+            req["pin_past_face"] = bool(wm.round_start > 0 and wm.round_start == wm.commit_start)
+            req["pin_future_face"] = bool(wm.past_seam_fault_mask is not None)
+            if self.send_dem and mid not in self._sent_models:
+                req["dem"] = _window_to_stim_dem_text(wm)
+                self._sent_models.add(mid)
+        if job.weight_overlay is not None:
+            req["zero_weight_edges"] = [int(i) for i in job.weight_overlay.zero_weight_edges]
+            req["edge_weight_overrides"] = [
+                [int(i), float(w)] for i, w in job.weight_overlay.edge_weight_overrides
+            ]
+        if job.prior_weights is not None:
+            req["prior_weights"] = [float(w) for w in job.prior_weights]
+
         payload = (json.dumps(req) + "\n").encode("utf-8")
+        deadline = time.monotonic() + self.timeout_s
         t0 = time.perf_counter_ns()
-        proc.stdin.write(payload)
-        proc.stdin.flush()
-        line = self._readline_with_timeout(proc)
+        self._write_with_timeout(proc, payload, deadline)
+        line = self._readline_with_timeout(proc, deadline)
         elapsed_ns = max(1, time.perf_counter_ns() - t0)
         if not line:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            err = self._stderr_tail()
             self._kill_proc()
-            raise RuntimeError(f"SubprocessDecoder exited unexpectedly: {err.strip()}")
-        resp = json.loads(line)
+            raise RuntimeError(f"SubprocessDecoder exited unexpectedly: {err}")
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError as exc:
+            self._kill_proc()
+            raise RuntimeError(
+                f"SubprocessDecoder {self.name!r} emitted non-JSON stdout line: {line[:200]!r}"
+            ) from exc
+        if not isinstance(resp, dict):
+            self._kill_proc()
+            raise RuntimeError(
+                f"SubprocessDecoder {self.name!r} response must be a JSON object, "
+                f"got {type(resp).__name__}"
+            )
+        if "request_id" in resp:
+            if int(resp["request_id"]) != req_id:
+                self._kill_proc()
+                raise RuntimeError(
+                    f"SubprocessDecoder {self.name!r} response request_id mismatch: "
+                    f"expected {req_id}, got {resp['request_id']!r}"
+                )
+        elif self.require_request_id:
+            self._kill_proc()
+            raise RuntimeError(
+                f"SubprocessDecoder {self.name!r} response omitted required 'request_id' "
+                f"(expected {req_id}). Echo 'request_id' from the request or pass "
+                "require_request_id=False."
+            )
+
         flips = tuple(int(b) & 1 for b in resp.get("logical_flips", (0,)))
         lat_ns = float(resp.get("latency_ns", elapsed_ns))
         ticks = ns_to_ticks(max(0.0, lat_ns))
@@ -347,11 +502,12 @@ class HardwareTraceDecoder:
     Accepts a CSV or JSONL table with columns/fields:
         `shot_id` (int), `window_id` (int), `logical_flips` (e.g. `"0"` or `"0,1"` or `[0]`),
         `latency_ns` (float), optional `patch_id` (str), optional `converged` (bool),
-        optional `physical_edges` (dense binary list) or `lit_edges` (sparse fault indices).
+        optional `physical_edges` (dense binary list) or `lit_edges` (sparse fault indices),
+        and optional window bounds (`round_start`, `round_end`, `commit_start`, `commit_end`).
 
     When `patch_id` is present, records are keyed by `(patch_id, shot_id, window_id)` so
-    multi-patch traces never collide. Defaults to `strict=True` (raises `KeyError` on missing
-    records instead of silently returning zeros).
+    multi-patch traces never collide. Multi-patch replay against rows lacking `patch_id`
+    raises `ValueError`. Defaults to `strict=True` (raises `KeyError` on missing records).
     """
 
     def __init__(
@@ -366,7 +522,7 @@ class HardwareTraceDecoder:
         # Normalize both 2-tuple (shot_id, window_id) and 3-tuple (patch_id, shot_id, window_id)
         self._records: dict[
             tuple[str | None, int, int],
-            tuple[tuple[int, ...], float, bool, Any, Any],
+            tuple[tuple[int, ...], float, bool, Any, Any, tuple[int, int, int, int] | None],
         ] = {}
         for k, v in records.items():
             norm_k = (
@@ -379,13 +535,27 @@ class HardwareTraceDecoder:
             conv = bool(v[2])
             phys = v[3] if len(v) > 3 else None
             lit = v[4] if len(v) > 4 else None
-            self._records[norm_k] = (flips, lat_ns, conv, phys, lit)
+            bounds = v[5] if len(v) > 5 else None
+            self._records[norm_k] = (flips, lat_ns, conv, phys, lit, bounds)
         self.name = name
         self.evidence = evidence
         self.strict = bool(strict)
         self.default_latency_ns = default_latency_ns
         self.hits: int = 0
         self.misses: int = 0
+        self._fallback_stream_id: str | None = None
+
+    @staticmethod
+    def _parse_bounds(row: dict[str, Any]) -> tuple[int, int, int, int] | None:
+        keys = ("round_start", "round_end", "commit_start", "commit_end")
+        if all(row.get(k) not in (None, "") for k in keys):
+            return (
+                int(row["round_start"]),
+                int(row["round_end"]),
+                int(row["commit_start"]),
+                int(row["commit_end"]),
+            )
+        return None
 
     @classmethod
     def from_file(
@@ -418,6 +588,7 @@ class HardwareTraceDecoder:
                     conv,
                     row.get("physical_edges"),
                     row.get("lit_edges"),
+                    cls._parse_bounds(row),
                 )
         else:
             with p.open("r", encoding="utf-8", newline="") as fh:
@@ -444,6 +615,7 @@ class HardwareTraceDecoder:
                         conv,
                         phys_raw if phys_raw else None,
                         lit_raw if lit_raw else None,
+                        cls._parse_bounds(row),
                     )
         return cls(
             records,
@@ -460,7 +632,19 @@ class HardwareTraceDecoder:
         pid = str(job.stream_id)
         entry = self._records.get((pid, shot_idx, wid))
         if entry is None:
-            entry = self._records.get((None, shot_idx, wid))
+            fallback_entry = self._records.get((None, shot_idx, wid))
+            if fallback_entry is not None:
+                if job.is_multi_patch or (
+                    self._fallback_stream_id is not None and self._fallback_stream_id != pid
+                ):
+                    raise ValueError(
+                        f"HardwareTraceDecoder {self.name!r} trace omits 'patch_id', which "
+                        f"cannot safely match multi-patch streams "
+                        f"(saw {self._fallback_stream_id!r} and {pid!r}). "
+                        "Include 'patch_id' on every trace row."
+                    )
+                self._fallback_stream_id = pid
+                entry = fallback_entry
         if entry is None:
             self.misses += 1
             if self.strict:
@@ -476,7 +660,16 @@ class HardwareTraceDecoder:
             phys_edges = None
         else:
             self.hits += 1
-            flips, lat_ns, conv, raw_phys, raw_lit = entry
+            flips, lat_ns, conv, raw_phys, raw_lit, rec_bounds = entry
+            if rec_bounds is not None and job.window_model is not None:
+                wm = job.window_model
+                actual_bounds = (wm.round_start, wm.round_end, wm.commit_start, wm.commit_end)
+                if rec_bounds != actual_bounds:
+                    raise ValueError(
+                        f"HardwareTraceDecoder {self.name!r} window layout mismatch for "
+                        f"(patch_id={pid!r}, shot_id={shot_idx}, window_id={wid}): "
+                        f"trace recorded {rec_bounds}, simulator requested {actual_bounds}."
+                    )
             n_faults = job.window_model.fault_count if job.window_model is not None else None
             phys_edges = _parse_physical_edges(
                 {"physical_edges": raw_phys, "lit_edges": raw_lit}, n_faults

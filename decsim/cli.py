@@ -1,4 +1,4 @@
-"""Command-line interface for `decsim` (`decsim bench`, `compare`, `iso-ler`, `trace`, `plot`)."""
+"""CLI for `decsim` (`bench`, `compare`, `iso-ler`, `trace`, `plot`, `topology`, `validate`)."""
 
 from __future__ import annotations
 
@@ -6,35 +6,26 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from decsim.benchmarks import (
-    BUILTIN_PRESETS,
-    build_preset,
-    collect_streaming,
-    find_iso_ler_operating_point,
-    get_suite,
-    list_suites,
-    load_jsonl_reports,
-    load_system_config,
+if TYPE_CHECKING:
+    from decsim.observe import ShotReport
+
+_PRESET_CHOICES = (
+    "single_tier",
+    "correlated_1tier",
+    "helios_1tier",
+    "riverlane_cc_fpga",
+    "riverlane_cc_asic",
+    "two_tier",
+    "three_tier",
+    "multi_patch",
 )
-from decsim.hierarchy import DecodeHierarchy, Tier
-from decsim.interop import HardwareTraceDecoder, export_trace_bundle, load_trace_bundle
-from decsim.observe import (
-    PerfettoTraceObserver,
-    ShotReport,
-    audit_evidence,
-    compare_to_baseline,
-    format_csv,
-    format_latex_table,
-    format_summary_table,
-    to_dot,
-    to_mermaid,
-)
-from decsim.system import System, Task
-from decsim.windows import ParallelWindow, SlidingWindow
 
 
 def _cmd_list_suites(_args: argparse.Namespace) -> int:
+    from decsim.benchmarks import list_suites
+
     print("| Suite ID | Version | Distance | Rounds | p | Noise | Patches | Description |")
     print("|---|---|---:|---:|---:|---|---:|---|")
     for s in list_suites():
@@ -46,6 +37,20 @@ def _cmd_list_suites(_args: argparse.Namespace) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import (
+        build_preset,
+        collect_streaming,
+        get_suite,
+        load_system_config,
+    )
+    from decsim.observe import (
+        PerfettoTraceObserver,
+        audit_evidence,
+        format_summary_table,
+        to_dot,
+    )
+    from decsim.system import System, Task
+
     suite = get_suite(args.suite)
     workload = suite.build_workload(distance=args.distance, rounds=args.rounds, p=args.p)
     deadline_us = args.deadline_us if args.deadline_us is not None else suite.deadline_us
@@ -137,6 +142,14 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import load_jsonl_reports
+    from decsim.observe import (
+        compare_to_baseline,
+        format_csv,
+        format_latex_table,
+        format_summary_table,
+    )
+
     rows: list[tuple[str, ShotReport]] = []
     for path in args.files:
         rows.extend(load_jsonl_reports(path))
@@ -169,6 +182,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _cmd_iso_ler(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import find_iso_ler_operating_point, get_suite
+    from decsim.observe import format_summary_table
+    from decsim.system import System
+
     suite = get_suite(args.suite)
     workload = suite.build_workload(distance=args.distance, rounds=args.rounds, p=args.p)
     thresholds = [float(x.strip()) for x in args.thresholds.split(",") if x.strip()]
@@ -213,6 +230,9 @@ def _cmd_iso_ler(args: argparse.Namespace) -> int:
 
 
 def _cmd_trace_export(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import get_suite
+    from decsim.interop import export_trace_bundle
+
     suite = get_suite(args.suite)
     workload = suite.build_workload(distance=args.distance, rounds=args.rounds, p=args.p)
     out = export_trace_bundle(
@@ -227,6 +247,12 @@ def _cmd_trace_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_trace_replay(args: argparse.Namespace) -> int:
+    from decsim.hierarchy import DecodeHierarchy, Tier
+    from decsim.interop import HardwareTraceDecoder, load_trace_bundle
+    from decsim.observe import format_summary_table
+    from decsim.system import System
+    from decsim.windows import ParallelWindow, SlidingWindow
+
     bundle = load_trace_bundle(args.trace)
     hw_dec = HardwareTraceDecoder.from_file(
         args.latencies, name=args.name, strict=not args.no_strict
@@ -265,6 +291,7 @@ def _cmd_trace_replay(args: argparse.Namespace) -> int:
 
 
 def _cmd_plot(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import load_jsonl_reports
     from decsim.viz import plot_latency_breakdown, plot_pareto, plot_tail_ccdf
 
     rows: list[tuple[str, ShotReport]] = []
@@ -298,6 +325,9 @@ def _cmd_plot(args: argparse.Namespace) -> int:
 
 
 def _cmd_topology(args: argparse.Namespace) -> int:
+    from decsim.benchmarks import build_preset, load_jsonl_reports, load_system_config
+    from decsim.observe import to_dot, to_mermaid
+
     if args.config:
         _, sys_obj = load_system_config(args.config)
     else:
@@ -386,6 +416,8 @@ def _cmd_validate(_args: argparse.Namespace) -> int:
     from decsim.engine import us_to_ticks
     from decsim.interfaces import DecodeJob, EvidenceTag
     from decsim.interop import SinterDecoderAdapter
+    from decsim.observe import audit_evidence
+    from decsim.system import System
     from decsim.timing import (
         DetectionEventTime,
         FixedLatency,
@@ -677,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--preset",
         action="append",
-        choices=BUILTIN_PRESETS,
+        choices=_PRESET_CHOICES,
         help="Built-in architecture preset (repeatable).",
     )
     p_bench.add_argument(
@@ -765,7 +797,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plot.set_defaults(func=_cmd_plot)
 
     p_topo = sub.add_parser("topology", help="Export Graphviz DOT or Mermaid topology diagram.")
-    p_topo.add_argument("--preset", choices=BUILTIN_PRESETS, default="two_tier")
+    p_topo.add_argument("--preset", choices=_PRESET_CHOICES, default="two_tier")
     p_topo.add_argument("--config", default=None)
     p_topo.add_argument("--report", default=None, help="Optional JSONL report to annotate stats.")
     p_topo.add_argument("--format", choices=("dot", "mermaid"), default="dot")
@@ -774,7 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser(
         "validate",
-        help="Run fast (~10s) self-validation (Stim, Sinter, UF, ClusterGap, D/D/1, Evidence).",
+        help="Run fast (~1s) self-validation (Stim, Sinter, UF, ClusterGap, D/D/1, Evidence).",
     )
     p_val.set_defaults(func=_cmd_validate)
 
@@ -785,7 +817,11 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for the `decsim` command-line tool."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
+        print(f"decsim: error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

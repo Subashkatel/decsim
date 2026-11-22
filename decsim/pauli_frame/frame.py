@@ -121,6 +121,7 @@ class PauliFrame:
                 if self._is_barrier_crossed(patch_id, window_id):
                     self.stats.barrier_violations += 1
                     self.stats.total_rollback_ticks += self.rollback_penalty_ticks
+                    ready += self.rollback_penalty_ticks
                 else:
                     self.stats.commuted_repairs += 1
 
@@ -157,6 +158,7 @@ class PauliFrame:
                 violated = True
                 self.stats.barrier_violations += 1
                 self.stats.total_rollback_ticks += self.rollback_penalty_ticks
+                ready += self.rollback_penalty_ticks
             else:
                 self.stats.commuted_repairs += 1
         return ready, violated

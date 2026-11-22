@@ -7,11 +7,13 @@ Discrete-event simulator and benchmarking suite for real-time and hierarchical q
 ## Installation
 
 ```bash
-pip install -e ".[run]"         # core simulator + Stim + PyMatching
+pip install -e ".[run]"         # core simulator + Stim + PyMatching + builds C Union-Find kernel
 pip install -e ".[run,viz]"     # + matplotlib publication figure exporter
 pip install -e ".[run,ldpc]"    # + BP-OSD & BeliefMatching decoders
-bash tools/build_union_find.sh  # compile C Union-Find & cluster-gap kernels
+decsim validate                 # ~10s live self-check (Stim, Sinter, UF, ClusterGap, D/D/1, EvidenceTag)
 ```
+
+`pip install` compiles `decsim/decoders/union_find/union_find.so` automatically via `setup.py` (uses `$CC`, defaulting to `gcc`). For ASan/UBSan sanitizer verification of the C kernels, run `bash tools/build_union_find.sh --sanitize`.
 
 ## 30-Second CLI Quickstart
 

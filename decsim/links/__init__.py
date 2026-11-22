@@ -12,7 +12,9 @@ from decsim.links.fabrics import DeconetTreeGridFabric, Mesh2DFabric
 from decsim.links.presets import (
     BacklineRoCE,
     CryoSerDes,
+    NVLink,
     NVQLink,
+    PCIeLink,
     QubicGtyFiber,
     THQLink,
 )
@@ -26,7 +28,9 @@ __all__ = [
     "LinkStats",
     "Mesh2DFabric",
     "MultiHopLink",
+    "NVLink",
     "NVQLink",
+    "PCIeLink",
     "PacketReplication",
     "QubicGtyFiber",
     "ReliableChannel",

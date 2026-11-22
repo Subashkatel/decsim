@@ -25,6 +25,9 @@ dev = ["ruff>=0.6"]
 [tool.setuptools.packages.find]
 include = ["decsim*"]
 
+[tool.setuptools.package-data]
+"decsim.decoders.union_find" = ["*.so", "*.c", "*.h"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --tb=short"

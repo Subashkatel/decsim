@@ -214,9 +214,14 @@ def test_closed_loop_adaptive_parallel_speculative_aimd_observers_barriers_erasu
         name = "zero_l1"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
-            del job
+            phys = (
+                np.zeros(job.window_model.fault_count, dtype=np.uint8)
+                if job.window_model is not None
+                else None
+            )
             return DecodeResult(
                 logical_flips=(0,),
+                physical_edges=phys,
                 converged=True,
                 confidence=SoftConfidence(score=0.1, method="low"),
             )
@@ -225,8 +230,12 @@ def test_closed_loop_adaptive_parallel_speculative_aimd_observers_barriers_erasu
         name = "one_l2"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
-            del job
-            return DecodeResult(logical_flips=(1,), converged=True)
+            phys = (
+                np.zeros(job.window_model.fault_count, dtype=np.uint8)
+                if job.window_model is not None
+                else None
+            )
+            return DecodeResult(logical_flips=(1,), physical_edges=phys, converged=True)
 
     def _make_barrier_sys(mode: str) -> System:
         return System(
@@ -681,15 +690,16 @@ def test_dual_audit_physics_backlog_bursts_erasures_and_causality() -> None:
     ).run(wl, shots=5, seed=9)
     assert len(seen_overlays) > 0
 
-    # 5. Escalation scopes (DoubleWindow) NEVER time-travel into future unmeasured rounds!
-    max_esc_rounds: list[int] = []
+    # 5. Escalation scopes (DoubleWindow) NEVER time-travel into future unmeasured rounds
+    #    AND never silently truncate the requested double-window buffer!
+    esc_obs: list[tuple[int, int]] = []
 
     class _CausalSpyDecoder:
         name = "causal_spy"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
             assert job.window_model is not None
-            max_esc_rounds.append(job.window_model.round_end)
+            esc_obs.append((job.window_model.round_end, job.arrival_ticks))
             return PyMatchingDecoder().decode(job)
 
     sys_causal = System(
@@ -715,8 +725,13 @@ def test_dual_audit_physics_backlog_bursts_erasures_and_causality() -> None:
         window_manager=SlidingWindow(commit_rounds=2, buffer_rounds=2),
     )
     sys_causal.run(wl, shots=2, seed=1)
-    # First window covers rounds [0, 4); at t=4 us rounds 4..7 have NOT happened yet!
-    assert len(max_esc_rounds) > 0 and max_esc_rounds[0] <= 4
+    # First window commits [0, 2); DoubleWindow(buffer_rounds=4) requests rounds [0, 6).
+    # System MUST hold the escalation in simulated time until round 5 actually lands (t >= 6 us),
+    # giving BOTH full non-truncated window [0, 6) AND strict causality (arrival >= 6 us)!
+    assert len(esc_obs) > 0
+    first_end, first_arr = esc_obs[0]
+    assert first_end == 6
+    assert first_arr >= us_to_ticks(6.0)
 
 
 def test_dual_audit_aqm_pool_chip_lazy_confidence_and_contracts() -> None:

@@ -374,6 +374,9 @@ class MeasuredHostTiming:
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
 
 
+_PS_CLOCK = Clock(mhz=1_000_000.0, name="ps_1thz")
+
+
 class DetectionEventTime:
     """Empirical power-law timing model in detection events (Higgott & Gidney 2303.15933).
 
@@ -381,7 +384,8 @@ class DetectionEventTime:
         `latency_us = scale * (intercept_us + coefficient_us * (events ** exponent))`
 
     Matches `decsim` v1's `detection_event_time.DetectionEventTime` and `strong_rule.sh`
-    (Correlated PyMatching 2.4 measured per distance on a named CPU core).
+    (Correlated PyMatching 2.4 measured per distance on a named CPU core) with 1 ps
+    tick resolution by default.
     """
 
     def __init__(
@@ -392,7 +396,7 @@ class DetectionEventTime:
         exponent: float = 1.0,
         scale: float = 1.0,
         source: str = "measured",
-        clock: Clock = ROOM_CLOCK_1GHZ,
+        clock: Clock = _PS_CLOCK,
         evidence: EvidenceTag = EvidenceTag.MEASURED_CLASSICAL_LOOP,
     ) -> None:
         if not math.isfinite(intercept_us) or intercept_us < 0.0:

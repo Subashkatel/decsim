@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,18 @@ from decsim.escalation import (
     RedoWindow,
 )
 from decsim.hierarchy import DecodeHierarchy, Tier, TierEdge
-from decsim.interfaces import ThermalDomain, TierContract
-from decsim.links import BacklineRoCE, Channel, CryoSerDes, NVQLink, QubicGtyFiber, THQLink
+from decsim.interfaces import EvidenceTag, ThermalDomain, TierContract
+from decsim.interop import HardwareTraceDecoder, SinterDecoderAdapter, SubprocessDecoder
+from decsim.links import (
+    BacklineRoCE,
+    Channel,
+    CryoSerDes,
+    NVLink,
+    NVQLink,
+    PCIeLink,
+    QubicGtyFiber,
+    THQLink,
+)
 from decsim.qpu import QPU
 from decsim.schedulers import (
     FifoScheduler,
@@ -55,7 +66,7 @@ from decsim.timing import (
     MeasuredHostTiming,
     PairCompareCount,
 )
-from decsim.windows import AdaptiveWindow, ParallelWindow, SlidingWindow
+from decsim.windows import AdaptiveWindow, ParallelWindow, SlidingWindow, SpeculativeWindow
 
 BUILTIN_PRESETS = (
     "single_tier",
@@ -145,12 +156,55 @@ def build_preset(
     raise ValueError(f"Unknown preset {preset!r}; choose from {BUILTIN_PRESETS}")
 
 
+def _load_dotted(spec: str) -> Any:
+    """Import a callable/class from a dotted Python spec `'pkg.module:AttrName'`."""
+    if ":" not in spec:
+        raise ValueError(f"Expected 'module.path:ClassName' spec, got {spec!r}")
+    mod_name, attr_path = spec.split(":", 1)
+    obj: Any = importlib.import_module(mod_name)
+    for part in attr_path.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
 def _make_decoder(spec: Any) -> Any:
     if isinstance(spec, str):
         kind, params = spec, {}
     else:
         kind = str(spec["type"])
         params = {k: v for k, v in spec.items() if k != "type"}
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
+    if kind == "subprocess":
+        ev = params.get("evidence")
+        if isinstance(ev, str):
+            params["evidence"] = EvidenceTag(ev)
+        return SubprocessDecoder(**params)
+    if kind == "sinter":
+        decoder_obj = params.pop("sinter_decoder", None)
+        decoder_name = params.pop("decoder", None)
+        if decoder_obj is None:
+            import sinter
+
+            key = str(decoder_name or "pymatching")
+            if ":" in key:
+                decoder_obj = _load_dotted(key)()
+            elif key in sinter.BUILT_IN_DECODERS:
+                decoder_obj = sinter.BUILT_IN_DECODERS[key]
+            else:
+                raise ValueError(
+                    f"Unknown sinter decoder {key!r}; expected one of "
+                    f"{sorted(sinter.BUILT_IN_DECODERS)} or 'pkg.mod:ClassName'"
+                )
+        return SinterDecoderAdapter(decoder_obj, **params)
+    if kind == "hw_trace":
+        ev = params.get("evidence")
+        if isinstance(ev, str):
+            params["evidence"] = EvidenceTag(ev)
+        path = params.pop("path", None)
+        if path is not None:
+            return HardwareTraceDecoder.from_file(path, **params)
+        return HardwareTraceDecoder(**params)
     table: dict[str, Any] = {
         "pymatching": PyMatchingDecoder,
         "correlated_pymatching": CorrelatedPyMatchingDecoder,
@@ -161,7 +215,10 @@ def _make_decoder(spec: Any) -> Any:
         "belief_matching": BeliefMatchingDecoder,
     }
     if kind not in table:
-        raise ValueError(f"Unknown decoder type {kind!r}; expected one of {sorted(table)}")
+        raise ValueError(
+            f"Unknown decoder type {kind!r}; expected one of "
+            f"{sorted([*table, 'subprocess', 'sinter', 'hw_trace'])} or 'pkg.mod:ClassName'"
+        )
     return table[kind](**params)
 
 
@@ -173,6 +230,8 @@ def _make_timing(spec: Any) -> Any:
     else:
         kind = str(spec["type"])
         params = {k: v for k, v in spec.items() if k != "type"}
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "fixed":
         return FixedLatency(**params)
     if kind == "helios":
@@ -206,6 +265,8 @@ def _make_confidence(spec: Any, decoder: Any) -> Any:
     else:
         kind = str(spec["type"])
         params = {k: v for k, v in spec.items() if k != "type"}
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "cluster_gap":
         return ClusterGap(**params)
     if kind == "complementary_gap":
@@ -227,6 +288,8 @@ def _make_scheduler(spec: Any) -> Any:
     else:
         kind = str(spec["type"])
         params = {k: v for k, v in spec.items() if k != "type"}
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     table: dict[str, Any] = {
         "fifo": FifoScheduler,
         "edf": NonPreemptiveEDF,
@@ -236,7 +299,10 @@ def _make_scheduler(spec: Any) -> Any:
         "preemptive": PreemptiveScheduler,
     }
     if kind not in table:
-        raise ValueError(f"Unknown scheduler type {kind!r}; expected one of {sorted(table)}")
+        raise ValueError(
+            f"Unknown scheduler type {kind!r}; expected one of "
+            f"{sorted(table)} or 'pkg.mod:ClassName'"
+        )
     return table[kind](**params)
 
 
@@ -248,6 +314,8 @@ def _make_link(spec: Any) -> Any:
     else:
         kind = str(spec["type"])
         params = {k: v for k, v in spec.items() if k != "type"}
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     table: dict[str, Any] = {
         "channel": Channel,
         "thq_link": THQLink,
@@ -255,9 +323,13 @@ def _make_link(spec: Any) -> Any:
         "backline_roce": BacklineRoCE,
         "qubic_gty": QubicGtyFiber,
         "cryo_serdes": CryoSerDes,
+        "pcie_link": PCIeLink,
+        "nvlink": NVLink,
     }
     if kind not in table:
-        raise ValueError(f"Unknown link type {kind!r}; expected one of {sorted(table)}")
+        raise ValueError(
+            f"Unknown link type {kind!r}; expected one of {sorted(table)} or 'pkg.mod:ClassName'"
+        )
     return table[kind](**params)
 
 
@@ -327,6 +399,8 @@ def _make_window_manager(spec: Any) -> Any:
         return ParallelWindow(**params)
     if kind == "adaptive":
         return AdaptiveWindow(**params)
+    if kind == "speculative":
+        return SpeculativeWindow(**params)
     raise ValueError(f"Unknown window manager type {kind!r}")
 
 
@@ -386,6 +460,8 @@ def load_system_config(
                 scheduler=_make_scheduler(t_cfg.get("scheduler")),
                 buffer=_make_buffer(t_cfg.get("buffer")),
                 thermal_domain=td,
+                max_batch_size=int(t_cfg.get("max_batch_size", 1)),
+                max_batch_wait_us=float(t_cfg.get("max_batch_wait_us", 0.0)),
             )
         )
 

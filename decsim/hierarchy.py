@@ -20,9 +20,9 @@ from typing import Any
 import numpy as np
 
 from decsim.buffers.buffers import SyndromeBuffer
-from decsim.engine import Engine, ticks_to_us
+from decsim.engine import Engine, ticks_to_us, us_to_ticks
 from decsim.escalation.policies import FixedThreshold, KeepTable
-from decsim.escalation.scopes import EscalationSlice
+from decsim.escalation.scopes import ClusterHaloScope, EscalationSlice
 from decsim.interfaces import (
     BufferUnit,
     ConfidenceSignal,
@@ -112,9 +112,15 @@ class DecoderPool:
         timeout_ticks: int | None = None,
         footprint: HardwareFootprint | None = None,
         thermal_domain: ThermalDomain | None = None,
+        max_batch_size: int = 1,
+        max_batch_wait_us: float = 0.0,
     ) -> None:
         if num_units <= 0:
             raise ValueError(f"num_units must be >= 1, got {num_units!r}")
+        if max_batch_size < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+        if max_batch_wait_us < 0.0:
+            raise ValueError(f"max_batch_wait_us must be >= 0, got {max_batch_wait_us!r}")
         self.name = name
         self.decoder = decoder
         self.num_units = num_units
@@ -126,6 +132,9 @@ class DecoderPool:
         self.timeout_ticks = timeout_ticks
         self.footprint = footprint
         self.thermal_domain = thermal_domain or ThermalDomain()
+        self.max_batch_size: int = int(max_batch_size)
+        self.max_batch_wait_us: float = float(max_batch_wait_us)
+        self.max_batch_wait_ticks: int = us_to_ticks(self.max_batch_wait_us)
 
         self._unit_free_at: list[int] = [0] * num_units
         self._unit_busy: list[bool] = [False] * num_units
@@ -134,9 +143,14 @@ class DecoderPool:
             tuple[DecodeJob, int, int, Callable[[TierExecutionRecord], None]]
         ] = collections.deque()
         self._async_meta: dict[int, dict[str, Any]] = {}
+        self._batch_pending: list[QueueJob] = []
+        self._batch_ready_batches: collections.deque[list[QueueJob]] = collections.deque()
+        self._batch_timer_gen: int = 0
 
         self._job_seq: int = 0
         self.jobs_executed: int = 0
+        self.batches_executed: int = 0
+        self.total_batch_jobs: int = 0
         self.escalations_out: int = 0
         self.timeouts: int = 0
         self.buffer_drops: int = 0
@@ -151,6 +165,9 @@ class DecoderPool:
         self._ready_q.clear()
         self._stalled_q.clear()
         self._async_meta.clear()
+        self._batch_pending.clear()
+        self._batch_ready_batches.clear()
+        self._batch_timer_gen += 1
         if self.buffer is not None and hasattr(self.buffer, "reset_for_shot"):
             self.buffer.reset_for_shot()
         if hasattr(self.decoder, "reset_pipeline"):
@@ -161,6 +178,8 @@ class DecoderPool:
         self.reset_timing()
         self._job_seq = 0
         self.jobs_executed = 0
+        self.batches_executed = 0
+        self.total_batch_jobs = 0
         self.escalations_out = 0
         self.timeouts = 0
         self.buffer_drops = 0
@@ -170,20 +189,8 @@ class DecoderPool:
         if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
             self.buffer.reset_stats()
 
-    def _compute_result(self, job: DecodeJob) -> DecodeResult:
-        def _run_decode() -> DecodeResult:
-            if self.predecoder is not None:
-                pre_res = self.predecoder.predecode(job)
-                if not pre_res.escalated and pre_res.converged:
-                    return pre_res
-            return self.decoder.decode(job)
-
-        # Support MeasuredHostTiming.time_call() automatically!
-        if self.timing is not None and hasattr(self.timing, "time_call"):
-            res = self.timing.time_call(_run_decode)
-        else:
-            res = _run_decode()
-
+    def _finalize_result(self, job: DecodeJob, res: DecodeResult) -> DecodeResult:
+        """Attach confidence, timing, and timeout enforcement to a decoded `DecodeResult`."""
         # Compute confidence BEFORE timing so HeliosFpgaCycleModel sees
         # result.confidence.compute_ticks in StageCycles.confidence cleanly!
         conf = res.confidence
@@ -230,6 +237,32 @@ class DecoderPool:
             timed_out=timed_out,
             tier_name=self.name,
         )
+
+    def _compute_result(self, job: DecodeJob) -> DecodeResult:
+        def _run_decode() -> DecodeResult:
+            if self.predecoder is not None:
+                pre_res = self.predecoder.predecode(job)
+                if not pre_res.escalated and pre_res.converged:
+                    return pre_res
+            return self.decoder.decode(job)
+
+        # Support MeasuredHostTiming.time_call() automatically!
+        if self.timing is not None and hasattr(self.timing, "time_call"):
+            res = self.timing.time_call(_run_decode)
+        else:
+            res = _run_decode()
+        return self._finalize_result(job, res)
+
+    def _compute_batch_results(self, jobs: Sequence[DecodeJob]) -> list[DecodeResult]:
+        """Decode a micro-batch via optional `decoder.decode_batch(jobs)` or per-job fallback."""
+        if self.predecoder is None and hasattr(self.decoder, "decode_batch"):
+            raw = list(self.decoder.decode_batch(list(jobs)))
+            if len(raw) != len(jobs):
+                raise RuntimeError(
+                    f"{self.name}: decode_batch returned {len(raw)} results for {len(jobs)} jobs"
+                )
+            return [self._finalize_result(j, r) for j, r in zip(jobs, raw, strict=True)]
+        return [self._compute_result(j) for j in jobs]
 
     def _dropped_record(
         self, job: DecodeJob, jid: int, arrival_ticks: int, link_ticks: int
@@ -320,7 +353,9 @@ class DecoderPool:
         }
 
         def _make_ready() -> None:
-            if hasattr(self.scheduler, "enqueue_for_worker"):
+            if self.max_batch_size > 1:
+                self._enqueue_for_batch(engine, qjob)
+            elif hasattr(self.scheduler, "enqueue_for_worker"):
                 self.scheduler.enqueue_for_worker(jid % self.num_units, qjob)
             else:
                 self._ready_q.append(qjob)
@@ -330,6 +365,34 @@ class DecoderPool:
             engine.schedule_at(effective_ready, _make_ready, label=f"{self.name}:ready:{jid}")
         else:
             _make_ready()
+
+    def _enqueue_for_batch(self, engine: Engine, qjob: QueueJob) -> None:
+        """Hold `qjob` in simulated time until micro-batch fills or `max_batch_wait_us` expires."""
+        self._batch_pending.append(qjob)
+        if len(self._batch_pending) >= self.max_batch_size:
+            batch = self._batch_pending[: self.max_batch_size]
+            del self._batch_pending[: self.max_batch_size]
+            self._batch_timer_gen += 1
+            self._batch_ready_batches.append(batch)
+            return
+
+        if len(self._batch_pending) == 1:
+            gen = self._batch_timer_gen
+
+            def _flush_on_timeout(_gen: int = gen) -> None:
+                if _gen != self._batch_timer_gen or not self._batch_pending:
+                    return
+                batch = list(self._batch_pending)
+                self._batch_pending.clear()
+                self._batch_timer_gen += 1
+                self._batch_ready_batches.append(batch)
+                self._dispatch_async(engine)
+
+            engine.schedule_in(
+                self.max_batch_wait_ticks,
+                _flush_on_timeout,
+                label=f"{self.name}:batch_flush:{gen}",
+            )
 
     def _drain_stalled_async(self, engine: Engine) -> None:
         if self.buffer is None:
@@ -347,7 +410,109 @@ class DecoderPool:
                 on_complete=cb,
             )
 
+    def _dispatch_batch_async(self, engine: Engine) -> None:
+        """Execute formed micro-batches on idle units with deterministic batch timing."""
+        for unit_idx in range(self.num_units):
+            if self._unit_busy[unit_idx]:
+                continue
+            if not self._batch_ready_batches:
+                break
+            batch = self._batch_ready_batches.popleft()
+            surviving: list[tuple[QueueJob, dict[str, Any]]] = []
+            max_read_ready = engine.now
+            for qjob in batch:
+                meta = self._async_meta.get(qjob.job_id)
+                if meta is None:
+                    continue
+                if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
+                    dropped, read_ready = _buf_dequeue_check(
+                        self.buffer, meta["unit_key"], engine.now
+                    )
+                    if dropped:
+                        self._async_meta.pop(qjob.job_id, None)
+                        meta["on_complete"](
+                            self._dropped_record(
+                                meta["job"],
+                                qjob.job_id,
+                                meta["arrival_ticks"],
+                                meta["link_ticks"],
+                            )
+                        )
+                        self._drain_stalled_async(engine)
+                        continue
+                    if read_ready > max_read_ready:
+                        max_read_ready = read_ready
+                surviving.append((qjob, meta))
+
+            if not surviving:
+                continue
+
+            jobs_in_batch = [m["job"] for _, m in surviving]
+            results = self._compute_batch_results(jobs_in_batch)
+            if self.timing is not None and hasattr(self.timing, "estimate_batch"):
+                batch_sc = self.timing.estimate_batch(jobs_in_batch, results)
+                batch_svc = batch_sc.total_ticks()
+                self._observed_evidence = batch_sc.evidence
+            else:
+                batch_svc = max((r.service_ticks for r in results), default=0)
+            batch_svc += max(0, max_read_ready - engine.now)
+
+            start_t = engine.now
+            self._unit_busy[unit_idx] = True
+            self.total_busy_ticks += batch_svc
+
+            def _on_batch_done(
+                u_idx: int = unit_idx,
+                items: list[tuple[QueueJob, dict[str, Any]]] = surviving,
+                res_list: list[DecodeResult] = results,
+                svc_t: int = batch_svc,
+                st_t: int = start_t,
+            ) -> None:
+                self._unit_busy[u_idx] = False
+                finish = engine.now
+                self.batches_executed += 1
+                self.total_batch_jobs += len(items)
+                recs_and_cbs: list[
+                    tuple[Callable[[TierExecutionRecord], None], TierExecutionRecord]
+                ] = []
+                for (qj, m), res in zip(items, res_list, strict=True):
+                    self._async_meta.pop(qj.job_id, None)
+                    if self.buffer is not None and _buf_contains(self.buffer, m["unit_key"]):
+                        _buf_release(self.buffer, m["unit_key"], finish, notify_aqm=False)
+                    final_res = dataclasses.replace(res, service_ticks=svc_t)
+                    self.jobs_executed += 1
+                    self.service_samples_us.append(ticks_to_us(svc_t))
+                    # Charge real batch-formation wait + pool queueing wait into queue_wait_ticks!
+                    total_q_wait = max(0, (finish - int(m["arrival_ticks"])) - svc_t)
+                    rec = TierExecutionRecord(
+                        tier_name=self.name,
+                        job_id=qj.job_id,
+                        arrival_ticks=int(m["arrival_ticks"]),
+                        start_ticks=st_t,
+                        finish_ticks=finish,
+                        queue_wait_ticks=total_q_wait,
+                        service_ticks=svc_t,
+                        link_ticks=int(m["link_ticks"]),
+                        dropped=False,
+                        result=final_res,
+                        escalated=False,
+                    )
+                    recs_and_cbs.append((m["on_complete"], rec))
+                self._drain_stalled_async(engine)
+                for cb, rec in recs_and_cbs:
+                    cb(rec)
+                self._dispatch_async(engine)
+
+            engine.schedule_in(
+                max(0, batch_svc),
+                _on_batch_done,
+                label=f"{self.name}:u{unit_idx}:batch({len(surviving)})",
+            )
+
     def _dispatch_async(self, engine: Engine) -> None:
+        if self.max_batch_size > 1:
+            self._dispatch_batch_async(engine)
+            return
         is_ws = hasattr(self.scheduler, "pop_for_worker")
         is_preempt = hasattr(self.scheduler, "slice_service")
 
@@ -610,6 +775,8 @@ class Tier:
     timeout_ticks: int | None = None
     footprint: HardwareFootprint | None = None
     thermal_domain: ThermalDomain = dataclasses.field(default_factory=ThermalDomain)
+    max_batch_size: int = 1
+    max_batch_wait_us: float = 0.0
 
     def make_pool(self) -> DecoderPool:
         """Instantiate a stateful `DecoderPool` for this tier."""
@@ -625,6 +792,8 @@ class Tier:
             timeout_ticks=self.timeout_ticks,
             footprint=self.footprint,
             thermal_domain=self.thermal_domain,
+            max_batch_size=self.max_batch_size,
+            max_batch_wait_us=self.max_batch_wait_us,
         )
 
 
@@ -723,6 +892,12 @@ class DecodeHierarchy:
         for edge in self.edges:
             if edge.src not in self.tiers or edge.dst not in self.tiers:
                 raise ValueError(f"TierEdge ({edge.src!r} -> {edge.dst!r}) references unknown tier")
+            if isinstance(edge.scope, ClusterHaloScope):
+                raise NotImplementedError(
+                    "ClusterHaloScope sub-DEM halo slicing and stitching is not wired inside "
+                    "DecodeHierarchy / System; use RedoWindow or DoubleWindow for full-circuit "
+                    "DEM escalation, or invoke ClusterHaloScope.build_halo_slice() directly."
+                )
             self._adj[edge.src].append(edge)
 
         self._validate_acyclic()
@@ -839,25 +1014,42 @@ class DecodeHierarchy:
         *,
         slice_builder: Callable[[EscalationSlice], DecodeJob] | None = None,
         window_bounds: tuple[int, int, int, int, int] | None = None,
+        precomputed_slice: EscalationSlice | None = None,
+        arrival_override_ticks: int | None = None,
     ) -> DecodeJob:
         """Apply the edge's `TierContract` and `scope` to build the downstream `DecodeJob`."""
+        if isinstance(edge.scope, ClusterHaloScope):
+            raise NotImplementedError(
+                "ClusterHaloScope sub-DEM halo slicing and stitching is not wired inside "
+                "DecodeHierarchy / System; use RedoWindow or DoubleWindow for full-circuit "
+                "DEM escalation, or invoke ClusterHaloScope.build_halo_slice() directly."
+            )
         next_job = upstream_job
 
         if (
             edge.contract != TierContract.RESIDUAL_SYNDROME
-            and edge.scope is not None
             and slice_builder is not None
-            and window_bounds is not None
-        ):
-            w_s, w_e, c_s, c_e, total_r = window_bounds
-            esc_slice = edge.scope.build_slice(
-                start_round=w_s,
-                end_round=w_e,
-                commit_start=c_s,
-                commit_end=c_e,
-                total_rounds=total_r,
+            and (
+                precomputed_slice is not None
+                or (edge.scope is not None and window_bounds is not None)
             )
+        ):
+            if precomputed_slice is not None:
+                esc_slice = precomputed_slice
+            else:
+                assert window_bounds is not None and edge.scope is not None
+                w_s, w_e, c_s, c_e, total_r = window_bounds
+                esc_slice = edge.scope.build_slice(
+                    start_round=w_s,
+                    end_round=w_e,
+                    commit_start=c_s,
+                    commit_end=c_e,
+                    total_rounds=total_r,
+                )
             next_job = slice_builder(esc_slice)
+
+        if arrival_override_ticks is not None and next_job.arrival_ticks < arrival_override_ticks:
+            next_job = dataclasses.replace(next_job, arrival_ticks=arrival_override_ticks)
 
         if edge.contract == TierContract.RESIDUAL_SYNDROME:
             if (
@@ -948,6 +1140,8 @@ class DecodeHierarchy:
         arrival_ticks: int,
         shot_idx: int = 0,
         slice_builder: Callable[[EscalationSlice], DecodeJob] | None = None,
+        await_slice: Callable[[EscalationSlice | None, int, Callable[[int], None]], None]
+        | None = None,
         window_bounds: tuple[int, int, int, int, int] | None = None,
         observers: Sequence[Observer] = (),
         on_provisional: Callable[[TierExecutionRecord, bool], None] | None = None,
@@ -1032,7 +1226,11 @@ class DecodeHierarchy:
             }
 
             def _accept_racer(
-                edge: TierEdge, ds_rec: TierExecutionRecord, link_lat: int, ds_job: DecodeJob
+                edge: TierEdge,
+                ds_rec: TierExecutionRecord,
+                link_lat: int,
+                hold_wait: int,
+                ds_job: DecodeJob,
             ) -> None:
                 race_state["resolved"] = True
                 combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
@@ -1043,96 +1241,64 @@ class DecodeHierarchy:
                     edge.policy.observe_outcome(escalated=True, probed=probed, disagreed=disagreed)
                 escalated_tiers.append(edge.dst)
                 acc["link"] += link_lat
-                acc["queue"] += ds_rec.queue_wait_ticks
+                acc["queue"] += ds_rec.queue_wait_ticks + hold_wait
                 acc["decode"] += ds_rec.service_ticks
                 _step_after(edge.dst, ds_job, ds_rec, combined, is_entry=False)
 
             for edge in racers:
-                ds_job = self._prepare_downstream_job(
-                    edge,
-                    cur_job,
-                    cur_result,
-                    slice_builder=slice_builder,
-                    window_bounds=window_bounds,
-                )
-                send_start = cur_rec.finish_ticks
+                esc_slice: EscalationSlice | None = None
+                if (
+                    edge.contract != TierContract.RESIDUAL_SYNDROME
+                    and edge.scope is not None
+                    and window_bounds is not None
+                ):
+                    if isinstance(edge.scope, ClusterHaloScope):
+                        raise NotImplementedError(
+                            "ClusterHaloScope sub-DEM halo slicing and stitching is not wired "
+                            "inside DecodeHierarchy / System; use RedoWindow or DoubleWindow."
+                        )
+                    w_s, w_e, c_s, c_e, total_r = window_bounds
+                    esc_slice = edge.scope.build_slice(
+                        start_round=w_s,
+                        end_round=w_e,
+                        commit_start=c_s,
+                        commit_end=c_e,
+                        total_rounds=total_r,
+                    )
 
-                def _after_link(
-                    _it: TransferItem,
-                    rx_tick: int,
-                    link_dropped: bool,
+                t_esc = cur_rec.finish_ticks
+
+                def _dispatch_edge(
+                    send_start: int,
                     _edge: TierEdge = edge,
-                    _ds_job: DecodeJob = ds_job,
-                    _start: int = send_start,
+                    _esc_slice: EscalationSlice | None = esc_slice,
+                    _t_esc: int = t_esc,
                 ) -> None:
-                    link_lat = max(0, rx_tick - _start)
-                    if link_dropped:
-                        race_state["had_drop"] = True
-                        race_state["remaining"] -= 1
-                        if race_state["remaining"] == 0 and not race_state["resolved"]:
-                            if race_state["fallback"] is not None:
-                                _accept_racer(*race_state["fallback"])
-                            else:
-                                _finish(
-                                    cur_tier,
-                                    cur_job,
-                                    cur_result,
-                                    rx_tick,
-                                    dropped=True,
-                                )
-                        return
+                    hold_wait = max(0, send_start - _t_esc)
+                    ds_job = self._prepare_downstream_job(
+                        _edge,
+                        cur_job,
+                        cur_result,
+                        slice_builder=slice_builder,
+                        window_bounds=window_bounds,
+                        precomputed_slice=_esc_slice,
+                        arrival_override_ticks=send_start,
+                    )
 
-                    def _on_ds_done(
-                        ds_rec: TierExecutionRecord,
-                        _e: TierEdge = _edge,
-                        _ll: int = link_lat,
-                        _dj: DecodeJob = _ds_job,
+                    def _after_link(
+                        _it: TransferItem,
+                        rx_tick: int,
+                        link_dropped: bool,
+                        _e2: TierEdge = _edge,
+                        _dj2: DecodeJob = ds_job,
+                        _start: int = send_start,
+                        _hw: int = hold_wait,
                     ) -> None:
-                        records.append(ds_rec)
-                        if observers:
-                            payload: dict[str, Any] = {
-                                "shot": shot_idx,
-                                "tier": _e.dst,
-                                "patch": _dj.stream_id,
-                                "window_id": _dj.window_id,
-                                "dur_ticks": ds_rec.service_ticks,
-                                "contract": _e.contract.value,
-                            }
-                            st_map = self._stage_ticks_dict(ds_rec.result)
-                            if st_map is not None:
-                                payload["stage_ticks"] = st_map
-                            self._notify_observers(
-                                observers, f"decode:{_e.dst}", ds_rec.start_ticks, payload
-                            )
-                            fid = f"{_dj.stream_id}:{_dj.window_id}:{_e.src}->{_e.dst}"
-                            self._notify_observers(
-                                observers,
-                                "flow_end",
-                                ds_rec.start_ticks,
-                                {
-                                    "shot": shot_idx,
-                                    "flow_id": fid,
-                                    "lane": _e.dst,
-                                    "name": f"{_e.src}->{_e.dst}",
-                                },
-                            )
-                            self._notify_observers(
-                                observers,
-                                "counter:queue_depth",
-                                ds_rec.start_ticks,
-                                {"shot": shot_idx, _e.dst: len(self.pools[_e.dst]._ready_q)},
-                            )
-                        race_state["remaining"] -= 1
-                        if ds_rec.dropped:
+                        link_lat = max(0, rx_tick - _start)
+                        if link_dropped:
                             race_state["had_drop"] = True
-                        if race_state["resolved"]:
-                            return
-                        if not ds_rec.dropped and ds_rec.result.converged:
-                            _accept_racer(_e, ds_rec, _ll, _dj)
-                        else:
-                            if not ds_rec.dropped and race_state["fallback"] is None:
-                                race_state["fallback"] = (_e, ds_rec, _ll, _dj)
-                            if race_state["remaining"] == 0:
+                            race_state["remaining"] -= 1
+                            if race_state["remaining"] == 0 and not race_state["resolved"]:
                                 if race_state["fallback"] is not None:
                                     _accept_racer(*race_state["fallback"])
                                 else:
@@ -1140,51 +1306,124 @@ class DecodeHierarchy:
                                         cur_tier,
                                         cur_job,
                                         cur_result,
-                                        ds_rec.finish_ticks,
-                                        dropped=bool(race_state["had_drop"]),
+                                        rx_tick,
+                                        dropped=True,
                                     )
+                            return
 
-                    self.pools[_edge.dst].submit_async(
-                        engine,
-                        _ds_job,
-                        arrival_ticks=rx_tick,
-                        link_ticks=link_lat,
-                        on_complete=_on_ds_done,
-                    )
+                        def _on_ds_done(
+                            ds_rec: TierExecutionRecord,
+                            _e: TierEdge = _e2,
+                            _ll: int = link_lat,
+                            _hw2: int = _hw,
+                            _dj: DecodeJob = _dj2,
+                        ) -> None:
+                            records.append(ds_rec)
+                            if observers:
+                                payload: dict[str, Any] = {
+                                    "shot": shot_idx,
+                                    "tier": _e.dst,
+                                    "patch": _dj.stream_id,
+                                    "window_id": _dj.window_id,
+                                    "dur_ticks": ds_rec.service_ticks,
+                                    "contract": _e.contract.value,
+                                }
+                                st_map = self._stage_ticks_dict(ds_rec.result)
+                                if st_map is not None:
+                                    payload["stage_ticks"] = st_map
+                                self._notify_observers(
+                                    observers, f"decode:{_e.dst}", ds_rec.start_ticks, payload
+                                )
+                                fid = f"{_dj.stream_id}:{_dj.window_id}:{_e.src}->{_e.dst}"
+                                self._notify_observers(
+                                    observers,
+                                    "flow_end",
+                                    ds_rec.start_ticks,
+                                    {
+                                        "shot": shot_idx,
+                                        "flow_id": fid,
+                                        "lane": _e.dst,
+                                        "name": f"{_e.src}->{_e.dst}",
+                                    },
+                                )
+                                self._notify_observers(
+                                    observers,
+                                    "counter:queue_depth",
+                                    ds_rec.start_ticks,
+                                    {"shot": shot_idx, _e.dst: len(self.pools[_e.dst]._ready_q)},
+                                )
+                            race_state["remaining"] -= 1
+                            if ds_rec.dropped:
+                                race_state["had_drop"] = True
+                            if race_state["resolved"]:
+                                return
+                            if not ds_rec.dropped and ds_rec.result.converged:
+                                _accept_racer(_e, ds_rec, _ll, _hw2, _dj)
+                            else:
+                                if not ds_rec.dropped and race_state["fallback"] is None:
+                                    race_state["fallback"] = (_e, ds_rec, _ll, _hw2, _dj)
+                                if race_state["remaining"] == 0:
+                                    if race_state["fallback"] is not None:
+                                        _accept_racer(*race_state["fallback"])
+                                    else:
+                                        _finish(
+                                            cur_tier,
+                                            cur_job,
+                                            cur_result,
+                                            ds_rec.finish_ticks,
+                                            dropped=bool(race_state["had_drop"]),
+                                        )
 
-                if observers:
-                    sfid = f"{ds_job.stream_id}:{ds_job.window_id}:{edge.src}->{edge.dst}"
-                    self._notify_observers(
-                        observers,
-                        "flow_start",
-                        send_start,
-                        {
-                            "shot": shot_idx,
-                            "flow_id": sfid,
-                            "lane": edge.src,
-                            "name": f"{edge.src}->{edge.dst}",
-                        },
-                    )
-                if edge.link is None:
-                    _after_link(
-                        TransferItem(
-                            0, ds_job.stream_id, send_start, max(1, int(ds_job.syndrome.size))
-                        ),
-                        send_start,
-                        False,
-                    )
+                        self.pools[_e2.dst].submit_async(
+                            engine,
+                            _dj2,
+                            arrival_ticks=rx_tick,
+                            link_ticks=link_lat,
+                            on_complete=_on_ds_done,
+                        )
+
+                    if observers:
+                        sfid = f"{ds_job.stream_id}:{ds_job.window_id}:{_edge.src}->{_edge.dst}"
+                        self._notify_observers(
+                            observers,
+                            "flow_start",
+                            send_start,
+                            {
+                                "shot": shot_idx,
+                                "flow_id": sfid,
+                                "lane": _edge.src,
+                                "name": f"{_edge.src}->{_edge.dst}",
+                            },
+                        )
+                    if _edge.link is None:
+                        _after_link(
+                            TransferItem(
+                                0, ds_job.stream_id, send_start, max(1, int(ds_job.syndrome.size))
+                            ),
+                            send_start,
+                            False,
+                        )
+                    else:
+                        _edge.link.send(
+                            TransferItem(
+                                item_id=ds_job.window_id,
+                                flow_id=ds_job.stream_id,
+                                arrival_ticks=send_start,
+                                size_bits=max(1, int(ds_job.syndrome.size)),
+                                header_bits=64,
+                            ),
+                            send_start,
+                            _after_link,
+                        )
+
+                if (
+                    await_slice is not None
+                    and edge.contract != TierContract.RESIDUAL_SYNDROME
+                    and (esc_slice is not None or slice_builder is not None)
+                ):
+                    await_slice(esc_slice, t_esc, _dispatch_edge)
                 else:
-                    edge.link.send(
-                        TransferItem(
-                            item_id=ds_job.window_id,
-                            flow_id=ds_job.stream_id,
-                            arrival_ticks=send_start,
-                            size_bits=max(1, int(ds_job.syndrome.size)),
-                            header_bits=64,
-                        ),
-                        send_start,
-                        _after_link,
-                    )
+                    _dispatch_edge(t_esc)
 
         def _on_entry_done(entry_rec: TierExecutionRecord) -> None:
             records.append(entry_rec)

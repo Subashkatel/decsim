@@ -42,18 +42,28 @@ def test_interop_sinter_subprocess_and_trace_replay(tmp_path: Path) -> None:
     pytest.importorskip("pymatching")
     sinter_dec = sinter.BUILT_IN_DECODERS["pymatching"]
     adapter = SinterDecoderAdapter(sinter_dec)
-    sys_sinter = System(hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=adapter)]))
+    # Multi-window SlidingWindow MUST loudly reject decoders that omit physical_edges!
+    with pytest.raises(ValueError, match="physical_edges"):
+        System(hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=adapter)])).run(
+            wl, shots=2, seed=1
+        )
+    # Whole-shot decoding works cleanly without physical_edges:
+    sys_sinter = System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=adapter)]),
+        window_manager=SlidingWindow(commit_rounds=wl.primary_patch.total_rounds, buffer_rounds=0),
+    )
     rep_s = sys_sinter.run(wl, shots=10, seed=1)
     assert rep_s.num_shots == 10 and rep_s.latency_mean_us > 0.0
 
-    # 2. SubprocessDecoder over real JSON-lines stdin/stdout pipe
+    # 2. SubprocessDecoder over real JSON-lines stdin/stdout pipe (with physical_edges & confidence)
     worker = tmp_path / "echo_decoder.py"
     worker.write_text(
         "import json, sys\n"
         "for line in sys.stdin:\n"
         "    req = json.loads(line)\n"
-        "    print(json.dumps({'logical_flips': [0], 'latency_ns': 350.0, 'converged': True}), "
-        "flush=True)\n",
+        "    assert 'round_start' in req and 'commit_end' in req\n"
+        "    print(json.dumps({'logical_flips': [0], 'latency_ns': 350.0, 'converged': True, "
+        "'confidence': 2.5, 'lit_edges': []}), flush=True)\n",
         encoding="utf-8",
     )
     with SubprocessDecoder([sys.executable, str(worker)], evidence=EvidenceTag.MEASURED_FPGA) as sd:
@@ -81,7 +91,17 @@ def test_interop_sinter_subprocess_and_trace_replay(tmp_path: Path) -> None:
     csv_path = tmp_path / "hw_latencies.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["shot_id", "window_id", "logical_flips", "latency_ns", "converged"])
+        w.writerow(
+            [
+                "patch_id",
+                "shot_id",
+                "window_id",
+                "logical_flips",
+                "latency_ns",
+                "converged",
+                "lit_edges",
+            ]
+        )
         dets = bundle.samples["P0"][0]
         for s_idx in range(8):
             for sp in plans:
@@ -97,7 +117,14 @@ def test_interop_sinter_subprocess_and_trace_replay(tmp_path: Path) -> None:
                         wm,
                     )
                 )
-                w.writerow([s_idx, sp.window_id, r.logical_flips[0], 620.0, "true"])
+                lit = (
+                    [int(i) for i, b in enumerate(r.physical_edges) if b]
+                    if r.physical_edges is not None
+                    else []
+                )
+                w.writerow(
+                    ["P0", s_idx, sp.window_id, r.logical_flips[0], 620.0, "true", json.dumps(lit)]
+                )
 
     hw_dec = HardwareTraceDecoder.from_file(csv_path, name="fpga_replay")
     sys_hw = System(
@@ -325,7 +352,15 @@ def test_cli_end_to_end_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[s
     lat_jsonl = tmp_path / "hw.jsonl"
     lat_jsonl.write_text(
         "\n".join(
-            json.dumps({"shot_id": s, "window_id": w, "logical_flips": [0], "latency_ns": 450.0})
+            json.dumps(
+                {
+                    "shot_id": s,
+                    "window_id": w,
+                    "logical_flips": [0],
+                    "latency_ns": 450.0,
+                    "lit_edges": [],
+                }
+            )
             for s in range(5)
             for w in range(3)
         )
@@ -349,6 +384,8 @@ def test_cli_end_to_end_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[s
         == 0
     )
     assert rep_jsonl.exists()
+    assert cli_main(["validate"]) == 0
+    assert "7/7 passed" in capsys.readouterr().out
 
     # Plot CLI (generates PDF/PNG figures from JSONL)
     pytest.importorskip("matplotlib")

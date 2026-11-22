@@ -44,7 +44,9 @@ from decsim import DecodeHierarchy, System, Tier
 from decsim.interfaces import EvidenceTag
 from decsim.interop import SubprocessDecoder
 
-with SubprocessDecoder(["./my_cpp_decoder", "--dem", "model.dem"], evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP) as dec:
+with SubprocessDecoder(
+    ["./my_cpp_decoder", "--dem", "model.dem"], evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP
+) as dec:
     sys = System(hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=dec)]))
     report = sys.run(workload, shots=1000, seed=0)
 ```
@@ -70,6 +72,7 @@ Every major subsystem is defined by a `@runtime_checkable` `Protocol` in `decsim
 ```python
 from decsim.interfaces import DecodeJob, DecodeResult, EvidenceTag, StageCycles
 from decsim.engine import FRIDGE_CLOCK_250MHZ
+
 
 class MyCycleModel:
     evidence = EvidenceTag.SIMULATED_CYCLE_MODEL

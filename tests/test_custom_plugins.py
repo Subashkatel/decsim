@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy as np
+
 from decsim import DecodeHierarchy, System, Tier, TierEdge
 from decsim.benches import BufferBench, LinkBench, PeriodicDriver, QueueBench
 from decsim.buffers import SyndromeBuffer
@@ -47,7 +49,16 @@ class MyZeroDecoder:
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         n_obs = job.window_model.observable_count if job.window_model is not None else 1
-        return DecodeResult(logical_flips=tuple(0 for _ in range(n_obs)), converged=True)
+        phys = (
+            np.zeros(job.window_model.fault_count, dtype=np.uint8)
+            if job.window_model is not None
+            else None
+        )
+        return DecodeResult(
+            logical_flips=tuple(0 for _ in range(n_obs)),
+            physical_edges=phys,
+            converged=True,
+        )
 
 
 # 2. Custom TimingModel (~10 lines)
@@ -70,7 +81,14 @@ class MyPreDecoder:
 
     def predecode(self, job: DecodeJob) -> DecodeResult:
         if job.defect_weight == 0:
-            return DecodeResult(logical_flips=(0,), converged=True, escalated=False)
+            phys = (
+                np.zeros(job.window_model.fault_count, dtype=np.uint8)
+                if job.window_model is not None
+                else None
+            )
+            return DecodeResult(
+                logical_flips=(0,), physical_edges=phys, converged=True, escalated=False
+            )
         return DecodeResult(logical_flips=(0,), converged=False, escalated=True)
 
 

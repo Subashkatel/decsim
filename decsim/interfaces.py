@@ -1,0 +1,472 @@
+"""Core data records, evidence tags, and the 10 public plug-in contracts.
+
+Every architectural subsystem in decsim v3 communicates through lightweight
+metadata records (TransferItem, BufferUnit, QueueJob) paired with optional
+quantum payloads (SyndromePacket, DecodeJob, DecodeResult). Standalone
+micro-benches (BufferBench, LinkBench, QueueBench, DecoderBench) and full
+closed-loop System simulations instantiate the exact same component classes.
+
+EvidenceTag and IntegrationScope follow Tang et al. (arXiv:2611.16271 Sec. V-F
+and Table VII) so simulated, post-layout, and live-QPU numbers are never
+conflated.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+from decsim.engine import Clock, ticks_to_us
+
+
+class EvidenceTag(str, enum.Enum):
+    """Provenance label for any timing, area, or power model (arXiv:2611.16271)."""
+
+    ANALYTICAL = "analytical"
+    SIMULATED_CYCLE_MODEL = "simulated_cycle_model"
+    SYNTHESIS_ESTIMATE = "synthesis_estimate"
+    POST_LAYOUT_ESTIMATE = "post_layout_estimate"
+    MEASURED_FPGA = "measured_fpga"
+    MEASURED_SILICON = "measured_silicon"
+    MEASURED_CLASSICAL_LOOP = "measured_classical_loop"
+    LIVE_QPU_DATA = "live_qpu_data"
+
+
+class IntegrationScope(str, enum.Enum):
+    """System integration boundary of a benchmark run (arXiv:2611.16271 Sec. V-F)."""
+
+    KERNEL_ONLY = "kernel_only"
+    STANDALONE_BENCH = "standalone_bench"
+    OFFLINE_REPLAY = "offline_replay"
+    PHYSICAL_PAULI_FEEDBACK = "physical_pauli_feedback"
+    LOGICAL_FEED_FORWARD = "logical_feed_forward"
+
+
+class TierContract(str, enum.Enum):
+    """Typed information contract on an inter-tier TierEdge (arXiv:2611.16271)."""
+
+    ALL_OR_FALLBACK = "all_or_fallback"
+    RESIDUAL_SYNDROME = "residual_syndrome"
+    PRIOR_STEERING = "prior_steering"
+    TIMEOUT_FALLBACK = "timeout_fallback"
+    CODE_CONCATENATION = "code_concatenation"
+
+
+@dataclasses.dataclass(frozen=True)
+class ThermalDomain:
+    """Physical cryogenic or room-temperature cooling stage (2512.09807, 2610.17058)."""
+
+    stage: str = "300K"
+    budget_mw: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.budget_mw is not None and self.budget_mw <= 0:
+            raise ValueError(f"budget_mw must be > 0, got {self.budget_mw!r}")
+
+
+@dataclasses.dataclass(frozen=True)
+class HardwareFootprint:
+    """Static resource, area, and power footprint of a hardware block or chip."""
+
+    luts: int = 0
+    ffs: int = 0
+    bram_kb: float = 0.0
+    dsps: int = 0
+    area_mm2: float = 0.0
+    dynamic_mw: float = 0.0
+    static_mw: float = 0.0
+    fmax_mhz: float = 0.0
+    thermal_stage: str = "300K"
+    evidence: EvidenceTag = EvidenceTag.ANALYTICAL
+
+    @property
+    def total_mw(self) -> float:
+        """Total power dissipation in milliwatts."""
+        return self.dynamic_mw + self.static_mw
+
+    def __add__(self, other: HardwareFootprint) -> HardwareFootprint:
+        return HardwareFootprint(
+            luts=self.luts + other.luts,
+            ffs=self.ffs + other.ffs,
+            bram_kb=self.bram_kb + other.bram_kb,
+            dsps=self.dsps + other.dsps,
+            area_mm2=self.area_mm2 + other.area_mm2,
+            dynamic_mw=self.dynamic_mw + other.dynamic_mw,
+            static_mw=self.static_mw + other.static_mw,
+            fmax_mhz=min(x for x in (self.fmax_mhz, other.fmax_mhz) if x > 0)
+            if (self.fmax_mhz > 0 or other.fmax_mhz > 0)
+            else 0.0,
+            thermal_stage=self.thermal_stage,
+            evidence=self.evidence,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Metadata Records (shared by Standalone Benches & Full System)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class TransferItem:
+    """One packet/message crossing an interconnect or link."""
+
+    item_id: int
+    flow_id: str | int
+    arrival_ticks: int
+    size_bits: int
+    header_bits: int = 0
+    deadline_ticks: int | None = None
+    priority: int = 0
+    ecn_capable: bool = True
+    payload: Any = None
+
+    @property
+    def total_bits(self) -> int:
+        """Total wire bits including protocol header."""
+        return self.size_bits + self.header_bits
+
+
+@dataclasses.dataclass(frozen=True)
+class BufferUnit:
+    """One storage unit (e.g., syndrome round or region) held in a buffer."""
+
+    unit_key: tuple[Any, ...]
+    stream_id: Any
+    size_bits: int
+    arrival_ticks: int
+    deadline_ticks: int | None = None
+    hold_count: int = 1
+    payload: Any = None
+
+
+@dataclasses.dataclass(frozen=True)
+class QueueJob:
+    """One schedulable decode task for QueueBench or a Tier's DecoderPool."""
+
+    job_id: int
+    stream_id: Any
+    arrival_ticks: int
+    deadline_ticks: int | None = None
+    defect_weight: int = 0
+    state_bytes: int = 0
+    service_ticks: int | None = None
+    is_auxiliary: bool = False
+    is_critical: bool = False
+    is_multi_patch: bool = False
+    speculation_depth: int = 0
+    priority: int = 0
+    payload: Any = None
+
+
+@dataclasses.dataclass(frozen=True)
+class CongestionSignal:
+    """Signal emitted by an AQM policy (PIE / CoDel / TailDrop) to controllers."""
+
+    tick: int
+    flow_id: Any
+    kind: str  # "ecn_mark" | "drop" | "sojourn"
+    sojourn_ticks: int = 0
+    occupancy: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Quantum, Decoding, Confidence & Cycle-Model Records
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class SyndromePacket:
+    """One round of syndrome / detection-event data with optional sideband info.
+
+    Supports hard binary bits, heralded erasures / atom-loss indices (2506.09936),
+    leakage flags (2511.05465), and analog soft IQ / LLR vectors (2510.25213).
+    """
+
+    block_id: Any
+    round_idx: int
+    t_ready_ticks: int
+    detectors: np.ndarray
+    size_bits: int = 0
+    erasure_flags: tuple[int, ...] = ()
+    leakage_flags: tuple[int, ...] = ()
+    soft_iq: np.ndarray | None = None
+    is_final_round: bool = False
+
+    def __post_init__(self) -> None:
+        if self.size_bits == 0 and self.detectors is not None:
+            object.__setattr__(self, "size_bits", int(self.detectors.size))
+
+
+@dataclasses.dataclass(frozen=True)
+class EdgeWeightOverlay:
+    """Per-shot zero-rebuild edge-weight mutation for erasure/leakage decoding."""
+
+    zero_weight_edges: tuple[int, ...] = ()
+    edge_weight_overrides: tuple[tuple[int, float], ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class GrowthStep:
+    """One Union-Find growth step returned by union_find.c for Helios cycle timing."""
+
+    edge_count: int
+    hop_count: int
+    growth_ticks: int
+    fusion_kind: int  # 0 = none, 1 = root/touch, 2 = parity flip
+
+
+@dataclasses.dataclass(frozen=True)
+class ClusterGrowthEvidence:
+    """Growth state emitted by C Union-Find for Helios timing & gap confidence."""
+
+    detector_count: int
+    edge_count: int
+    endpoint_a: np.ndarray
+    endpoint_b: np.ndarray
+    length_half_ticks: np.ndarray
+    logical_parity: np.ndarray
+    residual_syndrome: np.ndarray
+    interval_is_closed: np.ndarray
+    interval_lower_tick: np.ndarray
+    interval_upper_tick: np.ndarray
+    steps: tuple[GrowthStep, ...]
+    forest_depth: int
+    weight_step: float = 0.5
+    buffer_boundary_edges: np.ndarray | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class SoftConfidence:
+    """Standardized soft-output / confidence metric returned by any tier."""
+
+    score: float
+    method: str
+    decoded_weight: float | None = None
+    complementary_weight: float | None = None
+    compute_ticks: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class StageCycles:
+    """Microarchitectural stage-by-stage cycle breakdown for a single decode."""
+
+    fetch: int = 0
+    compute: int = 0
+    confidence: int = 0
+    writeback: int = 0
+    bank_conflict_cycles: int = 0
+    raw_hazard_cycles: int = 0
+    memory_spill_ticks: int = 0
+    clock: Clock | None = None
+    evidence: EvidenceTag = EvidenceTag.SIMULATED_CYCLE_MODEL
+
+    @property
+    def total_cycles(self) -> int:
+        """Total clocked cycles across all pipeline stages and stalls."""
+        return (
+            self.fetch
+            + self.compute
+            + self.confidence
+            + self.writeback
+            + self.bank_conflict_cycles
+            + self.raw_hazard_cycles
+        )
+
+    def total_ticks(self, overlap_memory: bool = False) -> int:
+        """Total wall-clock ticks (DART-Q SUM vs MAX compute/memory overlap)."""
+        clk_ticks = self.clock.cycles_to_ticks(self.total_cycles) if self.clock is not None else 0
+        if overlap_memory:
+            return max(clk_ticks, self.memory_spill_ticks)
+        return clk_ticks + self.memory_spill_ticks
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeJob:
+    """One window or region decode task handed to a Decoder / DecoderChip."""
+
+    stream_id: Any
+    window_id: int
+    syndrome: np.ndarray
+    num_rounds: int
+    window_model: Any = None
+    arrival_ticks: int = 0
+    deadline_ticks: int | None = None
+    forced_logical_class: int | None = None
+    weight_overlay: EdgeWeightOverlay | None = None
+    prior_weights: np.ndarray | None = None
+    erasure_flags: tuple[int, ...] = ()
+    is_critical: bool = False
+    is_multi_patch: bool = False
+    speculation_depth: int = 0
+    metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def defect_weight(self) -> int:
+        """Hamming weight (number of lit detection events) of this syndrome."""
+        return int(np.count_nonzero(self.syndrome))
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeResult:
+    """Universal decode output supporting hard, logical-only, residual, and soft."""
+
+    logical_flips: tuple[int, ...]
+    physical_edges: np.ndarray | None = None
+    residual_syndrome: np.ndarray | None = None
+    updated_weights: np.ndarray | None = None
+    converged: bool = True
+    confidence: SoftConfidence | None = None
+    cluster_evidence: ClusterGrowthEvidence | None = None
+    forced_class_weight: float | None = None
+    service_ticks: int = 0
+    stage_cycles: StageCycles | None = None
+    timed_out: bool = False
+    escalated: bool = False
+    tier_name: str = ""
+    energy_pj: float = 0.0
+
+    @property
+    def service_us(self) -> float:
+        """Service time in microseconds."""
+        return ticks_to_us(self.service_ticks)
+
+
+# ---------------------------------------------------------------------------
+# The 10 Typed Plug-In Contracts (each implementable in ~15-25 lines!)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class Decoder(Protocol):
+    """1. Algorithmic decoder: maps a DecodeJob (syndrome + model) to DecodeResult."""
+
+    name: str
+
+    def decode(self, job: DecodeJob) -> DecodeResult:
+        """Decode one window/region syndrome and return its DecodeResult."""
+        ...
+
+
+@runtime_checkable
+class TimingModel(Protocol):
+    """2. Decoupled hardware cycle-count / latency model for any Decoder."""
+
+    evidence: EvidenceTag
+
+    def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
+        """Return stage-level cycles and ticks for this decode job & evidence."""
+        ...
+
+
+@runtime_checkable
+class PreDecoder(Protocol):
+    """3. Local/cryo pre-decoder: resolves easy errors or emits residual/priors."""
+
+    name: str
+
+    def predecode(self, job: DecodeJob) -> DecodeResult:
+        """Attempt fast local correction; set escalated=True if downstream needed."""
+        ...
+
+
+@runtime_checkable
+class SyndromeBufferProtocol(Protocol):
+    """4. Pluggable syndrome or region buffer with capacity & overflow semantics."""
+
+    def has_room(self, size_bits: int) -> bool:
+        """Return True if a write of `size_bits` can be admitted."""
+        ...
+
+    def write(self, unit: BufferUnit, now: int) -> tuple[bool, int]:
+        """Admit `unit` at `now`; return (admitted, ready_tick)."""
+        ...
+
+    def read(self, keys: Sequence[tuple[Any, ...]], now: int) -> int:
+        """Charge read access for `keys` at `now`; return ready_tick."""
+        ...
+
+    def release(self, unit_key: tuple[Any, ...]) -> None:
+        """Free storage occupied by `unit_key`."""
+        ...
+
+
+@runtime_checkable
+class AQMPolicy(Protocol):
+    """5. Active Queue Management hook (PIE, CoDel, TailDrop, custom)."""
+
+    def on_enqueue(
+        self, item: Any, now: int, occupancy: int, capacity: int
+    ) -> CongestionSignal | None:
+        """Inspect arrival; return CongestionSignal(kind='drop'|'ecn_mark') or None."""
+        ...
+
+    def on_dequeue(
+        self, item: Any, now: int, enqueue_tick: int, occupancy: int
+    ) -> CongestionSignal | None:
+        """Inspect departure sojourn time; return CongestionSignal or None."""
+        ...
+
+
+@runtime_checkable
+class WindowManagerProtocol(Protocol):
+    """6. Windowing / pipelining strategy (Sliding, Parallel, Adaptive, Spec)."""
+
+    def plan_windows(self, total_rounds: int) -> list[Any]:
+        """Return planned window geometries covering `total_rounds`."""
+        ...
+
+
+@runtime_checkable
+class ConfidenceSignal(Protocol):
+    """7. Soft-output confidence estimator (Complementary, Cluster, ExtraCluster, Q)."""
+
+    method: str
+
+    def score(self, job: DecodeJob, result: DecodeResult) -> SoftConfidence:
+        """Compute a SoftConfidence score from a completed decode."""
+        ...
+
+
+@runtime_checkable
+class EscalationPolicy(Protocol):
+    """8. Inter-tier gating / escalation decision policy."""
+
+    def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
+        """Return True if this window should escalate to the next tier."""
+        ...
+
+
+@runtime_checkable
+class Scheduler(Protocol):
+    """9. Ready-queue dispatch policy for a shared decoder pool."""
+
+    def pop_next(self, queue: list[QueueJob], now: int) -> QueueJob:
+        """Select, remove, and return the next job to dispatch from `queue`."""
+        ...
+
+
+@runtime_checkable
+class LinkModel(Protocol):
+    """10. Interconnect / channel model (latency, BW, credits, BER, hops)."""
+
+    def send(
+        self,
+        item: TransferItem,
+        now: int,
+        on_delivered: Callable[[TransferItem, int, bool], None],
+    ) -> None:
+        """Transmit `item` starting at `now`; invoke callback(item, tick, dropped)."""
+        ...
+
+
+@runtime_checkable
+class Observer(Protocol):
+    """Lightweight event observer for telemetry, recording, or Perfetto traces."""
+
+    def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
+        """Handle one timestamped simulation event."""
+        ...

@@ -1,0 +1,340 @@
+"""Quantum workloads: Stim, LightStim, multi-patch memory, and lattice surgery.
+
+All multi-patch workloads carry real Stim circuits and `FaultCatalog`s (giving
+true DEMs and real logical error rates, never synthetic coin flips) together
+with patch roles, entanglement graphs, and non-Clifford T-gate barrier rounds.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Sequence
+
+import stim
+
+from decsim.dem.circuits import surface_code_memory
+from decsim.dem.model import FaultCatalog
+
+
+@dataclasses.dataclass(frozen=True)
+class PatchStream:
+    """One logical patch's circuit, fault catalog, and execution metadata."""
+
+    patch_id: str
+    circuit: stim.Circuit
+    catalog: FaultCatalog
+    distance: int
+    total_rounds: int
+    zone_name: str = "compute"
+    role: str = "data"  # "data" | "ancilla" | "magic_factory" | "routing"
+    is_critical: bool = False
+    is_multi_patch: bool = False
+    t_barrier_rounds: tuple[int, ...] = ()
+    entangled_with: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class Workload:
+    """Single-patch or multi-patch QEC workload consumed by `System`."""
+
+    name: str
+    patches: tuple[PatchStream, ...]
+    noise_model: str = "si1000"
+    p: float = 1e-3
+
+    @property
+    def num_patches(self) -> int:
+        """Total number of logical patches in this workload."""
+        return len(self.patches)
+
+    @property
+    def primary_patch(self) -> PatchStream:
+        """Convenience accessor for single-patch workloads."""
+        return self.patches[0]
+
+
+def from_stim(
+    circuit: stim.Circuit,
+    *,
+    name: str = "stim_circuit",
+    patch_id: str = "P0",
+    distance: int = 3,
+    t_barrier_rounds: Sequence[int] = (),
+    zone_name: str = "compute",
+    noise_model: str = "custom",
+    p: float = 0.0,
+) -> Workload:
+    """Wrap any user-supplied `stim.Circuit` as a single-patch `Workload`."""
+    cat = FaultCatalog(circuit)
+    patch = PatchStream(
+        patch_id=patch_id,
+        circuit=circuit,
+        catalog=cat,
+        distance=distance,
+        total_rounds=cat.num_rounds,
+        zone_name=zone_name,
+        t_barrier_rounds=tuple(int(r) for r in t_barrier_rounds),
+    )
+    return Workload(name=name, patches=(patch,), noise_model=noise_model, p=p)
+
+
+def multi_patch_memory(
+    *,
+    num_patches: int = 4,
+    distance: int = 3,
+    rounds: int = 9,
+    p: float = 2e-3,
+    noise_model: str = "si1000",
+    basis: str = "z",
+    t_barrier_interval: int = 0,
+) -> Workload:
+    """Create `num_patches` independent logical memory patches with real Stim DEMs."""
+    if num_patches <= 0:
+        raise ValueError("num_patches must be >= 1")
+    circuit = surface_code_memory(
+        distance=distance,
+        rounds=rounds,
+        physical_error_rate=p,
+        noise_model=noise_model,
+        basis=basis,
+    )
+    cat = FaultCatalog(circuit)
+    barriers = (
+        tuple(range(t_barrier_interval, rounds, t_barrier_interval))
+        if t_barrier_interval > 0
+        else ()
+    )
+    patches = tuple(
+        PatchStream(
+            patch_id=f"P{i}",
+            circuit=circuit,
+            catalog=cat,
+            distance=distance,
+            total_rounds=cat.num_rounds,
+            is_critical=(i == 0 and bool(barriers)),
+            t_barrier_rounds=barriers,
+        )
+        for i in range(num_patches)
+    )
+    return Workload(
+        name=f"multi_patch_memory_{num_patches}x_d{distance}_r{rounds}",
+        patches=patches,
+        noise_model=noise_model,
+        p=p,
+    )
+
+
+def from_lightstim(
+    *,
+    num_patches: int = 4,
+    distance: int = 3,
+    rounds: int = 12,
+    p: float = 2e-3,
+    noise_model: str = "si1000",
+    t_gate_rounds: Sequence[int] | None = None,
+    couplings: Sequence[tuple[int, int]] | None = None,
+) -> Workload:
+    """LightStim-style multi-patch Clifford+T workload with real DEMs & barriers.
+
+    Combines real Stim fault catalogs per patch with explicit cross-patch
+    entanglement edges (`couplings`) and non-Clifford T-gate barrier rounds
+    for multi-patch scheduler (SWIPER/Triage) and PauliFrame studies.
+    """
+    if num_patches <= 0:
+        raise ValueError("num_patches must be >= 1")
+    circuit = surface_code_memory(
+        distance=distance, rounds=rounds, physical_error_rate=p, noise_model=noise_model
+    )
+    cat = FaultCatalog(circuit)
+    t_rounds = (
+        tuple(int(r) for r in t_gate_rounds)
+        if t_gate_rounds is not None
+        else tuple(r for r in range(distance, rounds, max(1, distance)))
+    )
+    pairs = (
+        list(couplings) if couplings is not None else [(i, i + 1) for i in range(num_patches - 1)]
+    )
+    neighbors: dict[int, list[str]] = {i: [] for i in range(num_patches)}
+    for a, b in pairs:
+        if 0 <= a < num_patches and 0 <= b < num_patches and a != b:
+            neighbors[a].append(f"P{b}")
+            neighbors[b].append(f"P{a}")
+
+    patches: list[PatchStream] = []
+    for i in range(num_patches):
+        ent = tuple(sorted(set(neighbors[i])))
+        patches.append(
+            PatchStream(
+                patch_id=f"P{i}",
+                circuit=circuit,
+                catalog=cat,
+                distance=distance,
+                total_rounds=cat.num_rounds,
+                role="data" if i > 0 else "compute_critical",
+                is_critical=(i == 0 or bool(t_rounds)),
+                is_multi_patch=bool(ent),
+                t_barrier_rounds=t_rounds if i % 2 == 0 else (),
+                entangled_with=ent,
+            )
+        )
+    return Workload(
+        name=f"lightstim_{num_patches}p_d{distance}_r{rounds}",
+        patches=tuple(patches),
+        noise_model=noise_model,
+        p=p,
+    )
+
+
+def multi_patch_circuits(
+    name: str,
+    *,
+    distance: int = 3,
+    rounds: int = 12,
+    p: float = 2e-3,
+    noise_model: str = "si1000",
+) -> Workload:
+    """Named multi-patch QEC circuit benchmarks with real Stim DEMs.
+
+    Supported names:
+    - `bell_surgery`: 2 data patches + 1 routing ancilla with lattice-surgery merge
+    - `ghz_4patch`: 4-patch entangled GHZ chain with non-Clifford barriers
+    - `magic_state_injection`: 1 compute patch + 1 magic-factory patch
+    - `t_factory_plus_compute`: 4 compute patches + 2 magic-state factory patches
+    """
+    key = name.lower().strip()
+    if key == "bell_surgery":
+        return from_lightstim(
+            num_patches=3,
+            distance=distance,
+            rounds=rounds,
+            p=p,
+            noise_model=noise_model,
+            t_gate_rounds=(max(1, rounds // 2),),
+            couplings=((0, 2), (1, 2)),
+        )
+    if key == "ghz_4patch":
+        return from_lightstim(
+            num_patches=4,
+            distance=distance,
+            rounds=rounds,
+            p=p,
+            noise_model=noise_model,
+            t_gate_rounds=tuple(range(distance, rounds, max(1, distance))),
+            couplings=((0, 1), (1, 2), (2, 3)),
+        )
+    if key == "magic_state_injection":
+        circuit = surface_code_memory(
+            distance=distance, rounds=rounds, physical_error_rate=p, noise_model=noise_model
+        )
+        cat = FaultCatalog(circuit)
+        t_rounds = tuple(range(distance, rounds, max(1, distance)))
+        return Workload(
+            name=f"magic_state_injection_d{distance}_r{rounds}",
+            patches=(
+                PatchStream(
+                    patch_id="compute_0",
+                    circuit=circuit,
+                    catalog=cat,
+                    distance=distance,
+                    total_rounds=cat.num_rounds,
+                    zone_name="compute",
+                    role="data",
+                    is_critical=True,
+                    is_multi_patch=True,
+                    t_barrier_rounds=t_rounds,
+                    entangled_with=("factory_0",),
+                ),
+                PatchStream(
+                    patch_id="factory_0",
+                    circuit=circuit,
+                    catalog=cat,
+                    distance=distance,
+                    total_rounds=cat.num_rounds,
+                    zone_name="magic_factory",
+                    role="magic_factory",
+                    is_critical=True,
+                    is_multi_patch=True,
+                    t_barrier_rounds=t_rounds,
+                    entangled_with=("compute_0",),
+                ),
+            ),
+            noise_model=noise_model,
+            p=p,
+        )
+    if key == "t_factory_plus_compute":
+        circuit = surface_code_memory(
+            distance=distance, rounds=rounds, physical_error_rate=p, noise_model=noise_model
+        )
+        cat = FaultCatalog(circuit)
+        t_rounds = tuple(range(distance, rounds, max(1, distance)))
+        patches: list[PatchStream] = []
+        for i in range(4):
+            patches.append(
+                PatchStream(
+                    patch_id=f"compute_{i}",
+                    circuit=circuit,
+                    catalog=cat,
+                    distance=distance,
+                    total_rounds=cat.num_rounds,
+                    zone_name="compute",
+                    role="data",
+                    is_critical=(i < 2),
+                    is_multi_patch=True,
+                    t_barrier_rounds=t_rounds if i < 2 else (),
+                    entangled_with=(f"factory_{i % 2}",),
+                )
+            )
+        for j in range(2):
+            patches.append(
+                PatchStream(
+                    patch_id=f"factory_{j}",
+                    circuit=circuit,
+                    catalog=cat,
+                    distance=distance,
+                    total_rounds=cat.num_rounds,
+                    zone_name="magic_factory",
+                    role="magic_factory",
+                    is_critical=True,
+                    is_multi_patch=True,
+                    t_barrier_rounds=t_rounds,
+                    entangled_with=(f"compute_{j}", f"compute_{j + 2}"),
+                )
+            )
+        return Workload(
+            name=f"t_factory_plus_compute_d{distance}_r{rounds}",
+            patches=tuple(patches),
+            noise_model=noise_model,
+            p=p,
+        )
+    raise ValueError(
+        f"unknown multi_patch_circuits preset {name!r}; choose from "
+        "'bell_surgery', 'ghz_4patch', 'magic_state_injection', 't_factory_plus_compute'"
+    )
+
+
+def lattice_surgery_program(
+    *,
+    num_data_patches: int = 2,
+    merge_rounds: int = 3,
+    split_rounds: int = 3,
+    cycles: int = 2,
+    distance: int = 3,
+    p: float = 2e-3,
+    noise_model: str = "si1000",
+) -> Workload:
+    """Lattice-surgery schedule alternating merge and split epochs across patches."""
+    total_rounds = max(distance, cycles * (merge_rounds + split_rounds))
+    barriers = tuple(
+        (c + 1) * (merge_rounds + split_rounds) - 1
+        for c in range(cycles)
+        if (c + 1) * (merge_rounds + split_rounds) - 1 < total_rounds
+    )
+    return from_lightstim(
+        num_patches=num_data_patches + 1,
+        distance=distance,
+        rounds=total_rounds,
+        p=p,
+        noise_model=noise_model,
+        t_gate_rounds=barriers,
+        couplings=tuple((i, num_data_patches) for i in range(num_data_patches)),
+    )

@@ -1,0 +1,285 @@
+"""Escalation decision policies and Pinpoint KeepTable.
+
+Implements:
+- KeepTable: Pinpoint (2603.11125) table of provisional L1 decisions kept locally
+  so delayed L2 corrections apply cleanly as XOR deltas.
+- FixedThreshold: escalate whenever confidence < threshold or decode non-converged.
+- OnlineThreshold: Toshio et al. (2505.23892) Eq. (4) Inverse-Propensity-Weighted
+  (IPW) online estimator + Theorem 1 queueing stability rate cap.
+- DeadlinePolicy: DART-Q (2602.18691) slack-aware escalation/shedding policy.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+
+import numpy as np
+
+from decsim.interfaces import DecodeJob, DecodeResult
+
+
+@dataclasses.dataclass
+class KeepEntry:
+    """One provisional window entry retained in Pinpoint KeepTable."""
+
+    stream_id: object
+    window_id: int
+    provisional_flips: tuple[int, ...]
+    escalated: bool
+    reconciled: bool = False
+    delta_applied: tuple[int, ...] | None = None
+
+
+class KeepTable:
+    """Pinpoint (2603.11125) provisional-decision table with XOR-delta repair."""
+
+    def __init__(self, *, max_entries: int = 1024) -> None:
+        self.max_entries = max_entries
+        self._table: collections.OrderedDict[tuple[object, int], KeepEntry] = (
+            collections.OrderedDict()
+        )
+        self.repairs: int = 0
+        self.agreements: int = 0
+
+    def record(
+        self,
+        stream_id: object,
+        window_id: int,
+        provisional_flips: tuple[int, ...],
+        *,
+        escalated: bool,
+    ) -> None:
+        """Insert or update a provisional decision for `(stream_id, window_id)`."""
+        key = (stream_id, window_id)
+        self._table[key] = KeepEntry(
+            stream_id=stream_id,
+            window_id=window_id,
+            provisional_flips=provisional_flips,
+            escalated=escalated,
+        )
+        self._table.move_to_end(key)
+        while len(self._table) > self.max_entries:
+            self._table.popitem(last=False)
+
+    def reconcile(
+        self,
+        stream_id: object,
+        window_id: int,
+        authoritative_flips: tuple[int, ...],
+    ) -> tuple[int, ...]:
+        """Compute XOR delta between authoritative L2 flips and kept L1 flips."""
+        key = (stream_id, window_id)
+        entry = self._table.get(key)
+        if entry is None:
+            return authoritative_flips
+        delta = tuple(
+            (int(a) ^ int(b)) & 1
+            for a, b in zip(entry.provisional_flips, authoritative_flips, strict=True)
+        )
+        entry.reconciled = True
+        entry.delta_applied = delta
+        if any(delta):
+            self.repairs += 1
+        else:
+            self.agreements += 1
+        return delta
+
+    def __len__(self) -> int:
+        return len(self._table)
+
+
+class FixedThreshold:
+    """Escalate if confidence score < `threshold`, non-converged, or timed out."""
+
+    def __init__(
+        self,
+        *,
+        threshold: float = 0.0,
+        escalate_on_non_converged: bool = True,
+        escalate_on_timeout: bool = True,
+    ) -> None:
+        self.threshold = threshold
+        self.escalate_on_non_converged = escalate_on_non_converged
+        self.escalate_on_timeout = escalate_on_timeout
+        self.decisions: int = 0
+        self.escalations: int = 0
+
+    def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
+        """Return True when downstream escalation is warranted."""
+        del job, now
+        self.decisions += 1
+        if result.escalated:
+            self.escalations += 1
+            return True
+        if self.escalate_on_timeout and result.timed_out:
+            self.escalations += 1
+            return True
+        if self.escalate_on_non_converged and not result.converged:
+            self.escalations += 1
+            return True
+        if result.confidence is not None and result.confidence.score < self.threshold:
+            self.escalations += 1
+            return True
+        return False
+
+
+class OnlineThreshold:
+    """Toshio et al. (2505.23892) IPW online threshold controller + Theorem 1 cap.
+
+    Maintains a dynamic confidence threshold `threshold` targeting an escalation
+    rate bounded by `max_escalation_rate` (Theorem 1 stability bound
+    `mu_L2 / lambda_L1` with safety margin). With small random probe probability
+    `probe_rate`, escalates high-confidence windows to obtain unbiased Inverse
+    Propensity Weighted (IPW, Eq. 4) estimates of the unescalated disagreement
+    rate without running L2 on every window.
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_threshold: float = 2.0,
+        target_rate: float = 0.05,
+        max_escalation_rate: float = 0.25,
+        step_size: float = 0.1,
+        probe_rate: float = 0.01,
+        window_size: int = 200,
+        seed: int = 0,
+    ) -> None:
+        if not (0.0 <= target_rate <= 1.0):
+            raise ValueError(f"target_rate must be in [0, 1], got {target_rate!r}")
+        if not (0.0 < max_escalation_rate <= 1.0):
+            raise ValueError(f"max_escalation_rate must be in (0, 1], got {max_escalation_rate!r}")
+        if not (0.0 <= probe_rate <= 1.0):
+            raise ValueError(f"probe_rate must be in [0, 1], got {probe_rate!r}")
+        self.threshold = initial_threshold
+        self.target_rate = min(target_rate, max_escalation_rate)
+        self.max_escalation_rate = max_escalation_rate
+        self.step_size = step_size
+        self.probe_rate = probe_rate
+        self._rng = np.random.default_rng(seed)
+
+        self._recent_escalations: collections.deque[int] = collections.deque(
+            maxlen=max(1, window_size)
+        )
+        self._ipw_num: float = 0.0
+        self._ipw_den: int = 0
+        self.last_propensity: float = 1.0
+        self.decisions: int = 0
+        self.escalations: int = 0
+        self.probes: int = 0
+
+    @property
+    def empirical_escalation_rate(self) -> float:
+        """Sliding-window empirical escalation fraction."""
+        if not self._recent_escalations:
+            return 0.0
+        return sum(self._recent_escalations) / len(self._recent_escalations)
+
+    @property
+    def ipw_disagreement_estimate(self) -> float:
+        """Toshio Eq. (4) IPW estimate of unescalated L1/L2 disagreement rate."""
+        if self._ipw_den == 0:
+            return 0.0
+        return self._ipw_num / self._ipw_den
+
+    def observe_outcome(
+        self,
+        *,
+        escalated: bool,
+        probed: bool,
+        disagreed: bool,
+    ) -> None:
+        """Update IPW disagreement estimator (Eq. 4) after L2 returns."""
+        self._ipw_den += 1
+        if probed and self.probe_rate > 0.0:
+            if disagreed:
+                self._ipw_num += 1.0 / self.probe_rate
+        elif escalated and disagreed:
+            # Already escalated deterministically -> contributes 0 to unescalated miss rate
+            pass
+
+    def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
+        """Decide escalation and adapt threshold while respecting Theorem 1 cap."""
+        del job, now
+        self.decisions += 1
+
+        score = (
+            result.confidence.score
+            if result.confidence is not None
+            else (0.0 if not result.converged else float("inf"))
+        )
+
+        # Theorem 1 rate cap: if sliding-window rate exceeds cap, pull threshold down
+        cur_rate = self.empirical_escalation_rate
+        capped = len(self._recent_escalations) >= 20 and cur_rate >= self.max_escalation_rate
+
+        natural_esc = (
+            result.escalated or result.timed_out or not result.converged or score < self.threshold
+        )
+
+        probed = False
+        if capped and result.converged and not result.timed_out:
+            escalate = False
+            self.last_propensity = 0.0
+        elif natural_esc:
+            escalate = True
+            self.last_propensity = 1.0
+        elif self.probe_rate > 0.0 and float(self._rng.random()) < self.probe_rate:
+            escalate = True
+            probed = True
+            self.probes += 1
+            self.last_propensity = self.probe_rate
+        else:
+            escalate = False
+            self.last_propensity = 0.0
+
+        self._recent_escalations.append(1 if escalate else 0)
+        if escalate:
+            self.escalations += 1
+
+        # Stochastic approximation update toward target_rate (excluding random probes)
+        if not probed:
+            err = self.target_rate - (1.0 if escalate else 0.0)
+            self.threshold = max(0.0, self.threshold + self.step_size * err)
+
+        return escalate
+
+
+class DeadlinePolicy:
+    """DART-Q (2602.18691) deadline/slack-aware escalation policy.
+
+    Avoids escalating if remaining deadline slack is insufficient for L2, or
+    escalates only when non-converged/low-confidence AND slack >= `min_slack_ticks`.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: float = 0.0,
+        min_slack_ticks: int = 0,
+    ) -> None:
+        self.threshold = threshold
+        self.min_slack_ticks = min_slack_ticks
+        self.decisions: int = 0
+        self.escalations: int = 0
+        self.deadline_sheds: int = 0
+
+    def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
+        """Escalate when L1 needs help and sufficient deadline slack remains."""
+        self.decisions += 1
+        wants = (
+            result.escalated
+            or result.timed_out
+            or not result.converged
+            or (result.confidence is not None and result.confidence.score < self.threshold)
+        )
+        if not wants:
+            return False
+        if job.deadline_ticks is not None:
+            slack = job.deadline_ticks - now
+            if slack < self.min_slack_ticks:
+                self.deadline_sheds += 1
+                return False
+        self.escalations += 1
+        return True

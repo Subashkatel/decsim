@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "decsim"
+version = "3.0.0"
+description = "Industry-standard discrete-event simulator for real-time hierarchical QEC decoding architectures."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+run = ["stim>=1.13", "pymatching>=2.2", "scipy>=1.11"]
+ldpc = ["ldpc>=2.0", "beliefmatching>=0.0.2"]
+bb-decoders = ["relay-bp", "tesseract-decoder"]
+test = ["pytest>=8.0", "sinter>=1.13", "qldpc", "ciw"]
+dev = ["ruff>=0.6"]
+
+[tool.setuptools.packages.find]
+include = ["decsim*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "D"]
+ignore = [
+    "D100", "D104", "D105", "D107", "D203", "D213",
+    "D400", "D401", "D415",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+"examples/**" = ["D"]
+"tools/**" = ["D"]

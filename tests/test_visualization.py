@@ -1,4 +1,4 @@
-"""Tests for Perfetto counters/flows/stages, DOT/Mermaid topology, HTML dashboard, and plots."""
+"""Tests for Perfetto traces, Graphviz DOT/Mermaid topology, and publication plots."""
 
 from __future__ import annotations
 
@@ -32,11 +32,12 @@ from decsim.microarch import (
 )
 from decsim.timing import HeliosFpgaCycleModel
 from decsim.viz import (
-    export_html_dashboard,
     plot_buffer_sweep,
     plot_chip_cycles,
     plot_latency_breakdown,
     plot_pareto,
+    plot_queue_timeline,
+    plot_tail_ccdf,
 )
 from decsim.workloads import multi_patch_memory
 
@@ -82,14 +83,12 @@ def test_perfetto_counters_causal_flows_and_chip_stage_spans(tmp_path: Path) -> 
     assert pulses_1 == pulses_2 and pulses_1 > 0
 
 
-def test_topology_dot_mermaid_and_html_dashboard(tmp_path: Path) -> None:
+def test_topology_dot_and_mermaid() -> None:
     wl = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=4e-3)
     fp_4k = TechLibrary.estimate_footprint(tech="cryo_cmos_4k", num_pes=25)
-    sys_1t = System.single_tier()
     sys_2t = System.two_tier(l1_threshold=2.0)
     sys_2t.hierarchy.tiers["L1"].footprint = fp_4k
 
-    r1 = sys_1t.run(wl, shots=20, seed=1)
     r2 = sys_2t.run(wl, shots=20, seed=1)
 
     dot = to_dot(sys_2t, r2)
@@ -100,17 +99,6 @@ def test_topology_dot_mermaid_and_html_dashboard(tmp_path: Path) -> None:
     assert "flowchart LR" in mmd
     assert "subgraph SG_4K" in mmd and "L1 -->|" in mmd
 
-    dash_path = export_html_dashboard(
-        sys_2t,
-        [("1-tier MWPM", r1), ("2-tier L1->L2", r2)],
-        tmp_path / "dashboard.html",
-    )
-    html_text = dash_path.read_text(encoding="utf-8")
-    assert "<!DOCTYPE html>" in html_text
-    assert "<svg" in html_text
-    assert "C1–C5 Benchmark Summary" in html_text
-    assert "2-tier L1-&gt;L2" in html_text
-
 
 def test_matplotlib_plot_helpers_return_fig_ax() -> None:
     matplotlib = pytest.importorskip("matplotlib")
@@ -118,14 +106,21 @@ def test_matplotlib_plot_helpers_return_fig_ax() -> None:
     import matplotlib.pyplot as plt
 
     wl = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=4e-3)
-    r1 = System.single_tier().run(wl, shots=15, seed=1)
+    perf = PerfettoTraceObserver()
+    sys_1t = System.single_tier()
+    sys_1t.observers.append(perf)
+    r1 = sys_1t.run(wl, shots=15, seed=1)
     r2 = System.two_tier().run(wl, shots=15, seed=1)
     rows = [("1-tier", r1), ("2-tier", r2)]
 
     fig1, ax1 = plot_latency_breakdown(rows)
     fig2, ax2 = plot_pareto(rows)
+    fig_ccdf, ax_ccdf = plot_tail_ccdf(rows, deadline_us=10.0)
+    fig_q, ax_q = plot_queue_timeline(perf.events, counter_name="buffer_occupancy", shot_pid=1)
     assert fig1 is not None and ax1 is not None
     assert fig2 is not None and ax2 is not None
+    assert fig_ccdf is not None and ax_ccdf is not None
+    assert fig_q is not None and ax_q is not None
 
     b1 = BufferBench(
         buffer=SyndromeBuffer(capacity_units=4, on_full="drop"),

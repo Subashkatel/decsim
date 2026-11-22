@@ -51,6 +51,8 @@ from decsim.observe.metrics import (
     LatencyBreakdown,
     ShotReport,
     ThermalSummary,
+    audit_evidence,
+    compute_ccdf_quantiles,
     compute_latency_summary,
     wilson_ci,
 )
@@ -197,7 +199,7 @@ class System:
         stage_budgets: dict[str, float] = {}
         for tier in self.hierarchy.tiers.values():
             td = tier.thermal_domain
-            if td.budget_mw is not None:
+            if td is not None and td.budget_mw is not None:
                 stage_budgets[td.stage] = td.budget_mw
             if tier.footprint is not None:
                 st = tier.footprint.thermal_stage
@@ -219,8 +221,14 @@ class System:
         *,
         shots: int = 100,
         seed: int = 0,
+        precomputed_samples: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> ShotReport:
-        """Run `shots` concurrent event-driven simulations of `workload` -> C1-C5 `ShotReport`."""
+        """Run `shots` concurrent event-driven simulations of `workload` -> C1-C5 `ShotReport`.
+
+        When `precomputed_samples` is provided (`{patch_id: (detectors, observables)}`),
+        replays those exact traces instead of sampling Stim — enabling deterministic
+        offline hardware latency replay and external `.b8` trace benchmarking.
+        """
         if shots <= 0:
             raise ValueError(f"shots must be >= 1, got {shots!r}")
 
@@ -234,12 +242,24 @@ class System:
 
         patch_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for idx, patch in enumerate(workload.patches):
-            sampler = patch.circuit.compile_detector_sampler(seed=seed + idx * 1009)
-            dets, obs = sampler.sample(shots=shots, separate_observables=True)
-            patch_samples[patch.patch_id] = (
-                dets.astype(np.uint8, copy=False),
-                obs.astype(np.uint8, copy=False),
-            )
+            if precomputed_samples is not None and patch.patch_id in precomputed_samples:
+                dets, obs = precomputed_samples[patch.patch_id]
+                if len(dets) < shots or len(obs) < shots:
+                    raise ValueError(
+                        f"precomputed_samples[{patch.patch_id!r}] has {len(dets)} shots, "
+                        f"need >= {shots}"
+                    )
+                patch_samples[patch.patch_id] = (
+                    np.asarray(dets[:shots], dtype=np.uint8),
+                    np.asarray(obs[:shots], dtype=np.uint8),
+                )
+            else:
+                sampler = patch.circuit.compile_detector_sampler(seed=seed + idx * 1009)
+                dets, obs = sampler.sample(shots=shots, separate_observables=True)
+                patch_samples[patch.patch_id] = (
+                    dets.astype(np.uint8, copy=False),
+                    obs.astype(np.uint8, copy=False),
+                )
 
         logical_errors = 0
         total_windows = 0
@@ -322,7 +342,16 @@ class System:
             (round_drops / max(1, total_rounds_emitted)) + (window_drops / max(1, total_windows)),
         )
 
-        return ShotReport(
+        comp_ev: dict[str, Any] = {}
+        if self.uplink is not None and hasattr(self.uplink, "evidence"):
+            comp_ev["link:uplink"] = self.uplink.evidence
+        if self.feedback_link is not None and hasattr(self.feedback_link, "evidence"):
+            comp_ev["link:feedback"] = self.feedback_link.evidence
+        for edge in self.hierarchy.edges:
+            if edge.link is not None and hasattr(edge.link, "evidence"):
+                comp_ev[f"link:{edge.src}->{edge.dst}"] = edge.link.evidence
+
+        report = ShotReport(
             workload_name=workload.name,
             noise_model=workload.noise_model,
             p=workload.p,
@@ -354,7 +383,11 @@ class System:
             effective_qlops=effective_qlops,
             effective_rounds_per_sec=eff_rounds_per_s,
             total_windows=total_windows,
+            extra={"ccdf": compute_ccdf_quantiles(latencies_us)},
         )
+        ev_audit = audit_evidence(report, component_evidence=comp_ev)
+        report.extra["evidence_audit"] = ev_audit.to_dict()
+        return report
 
     def _run_single_shot(
         self,
@@ -567,6 +600,7 @@ class System:
                 is_critical=patch.is_critical,
                 is_multi_patch=patch.is_multi_patch,
                 speculation_depth=spec.window_id if is_speculative else 0,
+                metadata={"shot_idx": shot_idx},
             )
 
             if spec_verifier is not None:

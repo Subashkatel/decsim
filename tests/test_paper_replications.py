@@ -16,7 +16,6 @@ Covers:
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -76,8 +75,6 @@ from decsim.timing import (
     FixedLatency,
     HeliosFpgaCycleModel,
 )
-from decsim.viz import export_html_dashboard
-from decsim.viz.dashboard import _svg_topology
 from decsim.windows import AdaptiveWindow, ParallelWindow, SlidingWindow
 from decsim.workloads import (
     IterativeTransversalDecoder,
@@ -157,8 +154,8 @@ def test_part1_correlated_unweighted_and_ensemble_decoders() -> None:
     assert r_dis.logical_flips == (1,) and r_dis.service_ticks == 75
 
 
-def test_part2_six_edge_case_fixes(tmp_path: Path) -> None:
-    """Verify all 6 edge-case fixes: stall deadlock, L2 drops, Perfetto pid, minimal viz, DAG."""
+def test_part2_six_edge_case_fixes() -> None:
+    """Verify all edge-case fixes: stall deadlock, L2 drops, Perfetto pid, minimal viz, DAG."""
     wl = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=5e-3, noise_model="sd6")
 
     # 1. Silent on_full="stall" deadlock raises clear RuntimeError (cap=2 < 6-round window!)
@@ -236,7 +233,7 @@ def test_part2_six_edge_case_fixes(tmp_path: Path) -> None:
         pids_cat = {ev["pid"] for ev in obs.events if ev.get("cat") == cat}
         assert pids_cat == {1, 2, 3}, f"misaligned pids for cat={cat}: {pids_cat}"
 
-    # 4. Minimal 4-method SyndromeBufferProtocol works cleanly in to_dot, to_mermaid, and dashboard
+    # 4. Minimal 4-method SyndromeBufferProtocol works cleanly in to_dot and to_mermaid
     class _MinBuf:
         def __init__(self) -> None:
             self._s: dict[Any, BufferUnit] = {}
@@ -265,10 +262,8 @@ def test_part2_six_edge_case_fixes(tmp_path: Path) -> None:
     rep_min = sys_min.run(wl, shots=3, seed=1)
     assert "custom" in to_dot(sys_min, rep_min)
     assert "custom" in to_mermaid(sys_min, rep_min)
-    html_p = export_html_dashboard(sys_min, [("min", rep_min)], tmp_path / "min_buf.html")
-    assert html_p.exists() and "custom" in html_p.read_text(encoding="utf-8")
 
-    # 5. Branching / parallel-racing DAG renders curved branch edges (not chained L2a -> L2b!)
+    # 5. Branching / parallel-racing DAG exports both edges cleanly in Graphviz DOT & Mermaid
     sys_race = decsim.System(
         hierarchy=decsim.DecodeHierarchy(
             tiers=[
@@ -286,8 +281,10 @@ def test_part2_six_edge_case_fixes(tmp_path: Path) -> None:
             ],
         )
     )
-    svg = _svg_topology(sys_race, None)
-    assert "<path " in svg and "L2_fast" in svg and "L2_corr" in svg and "r1" in svg
+    dot_race = to_dot(sys_race)
+    mmd_race = to_mermaid(sys_race)
+    assert "L1 -> L2_fast" in dot_race and "L1 -> L2_corr" in dot_race
+    assert "L2_fast" in mmd_race and "L2_corr" in mmd_race
 
     # 6. AdaptiveWindow & ParallelWindow reset cleanly across System.run() + per-patch isolation
     aw = AdaptiveWindow(commit_rounds=3, min_buffer=1, max_buffer=5, initial_buffer=3)

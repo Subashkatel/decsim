@@ -142,6 +142,7 @@ class DecoderPool:
         self.buffer_drops: int = 0
         self.total_busy_ticks: int = 0
         self.service_samples_us: list[float] = []
+        self._observed_evidence: EvidenceTag | None = None
 
     def reset_timing(self) -> None:
         """Reset per-shot server/queue state while preserving cumulative telemetry."""
@@ -165,6 +166,7 @@ class DecoderPool:
         self.buffer_drops = 0
         self.total_busy_ticks = 0
         self.service_samples_us.clear()
+        self._observed_evidence = None
         if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
             self.buffer.reset_stats()
 
@@ -203,6 +205,8 @@ class DecoderPool:
                 service_ticks += conf.compute_ticks
         elif conf_added and conf is not None:
             service_ticks += conf.compute_ticks
+        if stage_cycles is not None:
+            self._observed_evidence = stage_cycles.evidence
 
         # Timeout enforcement (for timeout_fallback contracts)
         timed_out = res.timed_out
@@ -559,11 +563,16 @@ class DecoderPool:
             if self.footprint is not None
             else self.thermal_domain.stage
         )
-        ev = (
-            self.timing.evidence
-            if self.timing is not None
-            else (self.footprint.evidence if self.footprint is not None else EvidenceTag.ANALYTICAL)
-        )
+        if self.timing is not None:
+            ev = self.timing.evidence
+        elif self._observed_evidence is not None:
+            ev = self._observed_evidence
+        elif isinstance(getattr(self.decoder, "evidence", None), EvidenceTag):
+            ev = self.decoder.evidence
+        elif self.footprint is not None:
+            ev = self.footprint.evidence
+        else:
+            ev = EvidenceTag.ANALYTICAL
         return TierReport(
             tier_name=self.name,
             jobs_executed=self.jobs_executed,

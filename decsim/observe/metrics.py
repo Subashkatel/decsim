@@ -136,6 +136,191 @@ class ShotReport:
     total_windows: int = 0
     extra: dict[str, Any] = dataclasses.field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this `ShotReport` to a JSON-safe dictionary."""
+        return {
+            "workload_name": self.workload_name,
+            "noise_model": self.noise_model,
+            "p": self.p,
+            "distance": self.distance,
+            "rounds": self.rounds,
+            "num_patches": self.num_patches,
+            "num_shots": self.num_shots,
+            "integration_scope": self.integration_scope.value,
+            "logical_errors": self.logical_errors,
+            "logical_error_rate": self.logical_error_rate,
+            "ler_ci_low": self.ler_ci_low,
+            "ler_ci_high": self.ler_ci_high,
+            "ler_per_round": self.ler_per_round,
+            "latency_mean_us": self.latency_mean_us,
+            "latency_p50_us": self.latency_p50_us,
+            "latency_p99_us": self.latency_p99_us,
+            "latency_p999_us": self.latency_p999_us,
+            "latency_max_us": self.latency_max_us,
+            "breakdown": dataclasses.asdict(self.breakdown),
+            "p99_breakdown": dataclasses.asdict(self.p99_breakdown),
+            "deadline_miss_rate": self.deadline_miss_rate,
+            "buffer_drop_rate": self.buffer_drop_rate,
+            "buffer_peak_units": self.buffer_peak_units,
+            "barrier_violations": self.barrier_violations,
+            "total_stall_us": self.total_stall_us,
+            "tier_reports": {
+                k: {
+                    **dataclasses.asdict(v),
+                    "evidence": v.evidence.value,
+                }
+                for k, v in self.tier_reports.items()
+            },
+            "thermal_summary": {
+                "stage_mw": dict(self.thermal_summary.stage_mw),
+                "stage_budgets_mw": dict(self.thermal_summary.stage_budgets_mw),
+            },
+            "peak_qlops": self.peak_qlops,
+            "effective_qlops": self.effective_qlops,
+            "effective_rounds_per_sec": self.effective_rounds_per_sec,
+            "total_windows": self.total_windows,
+            "extra": dict(self.extra),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ShotReport:
+        """Reconstruct a `ShotReport` from a dictionary created by `to_dict()`."""
+        bd = LatencyBreakdown(**data.get("breakdown", {}))
+        p99_bd = LatencyBreakdown(**data.get("p99_breakdown", {}))
+        tiers: dict[str, TierReport] = {}
+        for k, raw in data.get("tier_reports", {}).items():
+            raw_copy = dict(raw)
+            ev_val = raw_copy.get("evidence", EvidenceTag.SIMULATED_CYCLE_MODEL.value)
+            raw_copy["evidence"] = (
+                ev_val if isinstance(ev_val, EvidenceTag) else EvidenceTag(ev_val)
+            )
+            tiers[k] = TierReport(**raw_copy)
+        th_raw = data.get("thermal_summary", {})
+        th = ThermalSummary(
+            stage_mw=dict(th_raw.get("stage_mw", {})),
+            stage_budgets_mw=dict(th_raw.get("stage_budgets_mw", {})),
+        )
+        scope_raw = data.get("integration_scope", IntegrationScope.LOGICAL_FEED_FORWARD.value)
+        scope = (
+            scope_raw if isinstance(scope_raw, IntegrationScope) else IntegrationScope(scope_raw)
+        )
+        return cls(
+            workload_name=str(data["workload_name"]),
+            noise_model=str(data["noise_model"]),
+            p=float(data["p"]),
+            distance=int(data["distance"]),
+            rounds=int(data["rounds"]),
+            num_patches=int(data["num_patches"]),
+            num_shots=int(data["num_shots"]),
+            integration_scope=scope,
+            logical_errors=int(data.get("logical_errors", 0)),
+            logical_error_rate=float(data.get("logical_error_rate", 0.0)),
+            ler_ci_low=float(data.get("ler_ci_low", 0.0)),
+            ler_ci_high=float(data.get("ler_ci_high", 1.0)),
+            ler_per_round=float(data.get("ler_per_round", 0.0)),
+            latency_mean_us=float(data.get("latency_mean_us", 0.0)),
+            latency_p50_us=float(data.get("latency_p50_us", 0.0)),
+            latency_p99_us=float(data.get("latency_p99_us", 0.0)),
+            latency_p999_us=float(data.get("latency_p999_us", 0.0)),
+            latency_max_us=float(data.get("latency_max_us", 0.0)),
+            breakdown=bd,
+            p99_breakdown=p99_bd,
+            deadline_miss_rate=float(data.get("deadline_miss_rate", 0.0)),
+            buffer_drop_rate=float(data.get("buffer_drop_rate", 0.0)),
+            buffer_peak_units=int(data.get("buffer_peak_units", 0)),
+            barrier_violations=int(data.get("barrier_violations", 0)),
+            total_stall_us=float(data.get("total_stall_us", 0.0)),
+            tier_reports=tiers,
+            thermal_summary=th,
+            peak_qlops=float(data.get("peak_qlops", 0.0)),
+            effective_qlops=float(data.get("effective_qlops", 0.0)),
+            effective_rounds_per_sec=float(data.get("effective_rounds_per_sec", 0.0)),
+            total_windows=int(data.get("total_windows", 0)),
+            extra=dict(data.get("extra", {})),
+        )
+
+
+_EVIDENCE_RANK: dict[EvidenceTag, int] = {
+    EvidenceTag.ANALYTICAL: 0,
+    EvidenceTag.SIMULATED_CYCLE_MODEL: 1,
+    EvidenceTag.SYNTHESIS_ESTIMATE: 2,
+    EvidenceTag.POST_LAYOUT_ESTIMATE: 3,
+    EvidenceTag.MEASURED_FPGA: 4,
+    EvidenceTag.MEASURED_SILICON: 5,
+    EvidenceTag.MEASURED_CLASSICAL_LOOP: 6,
+    EvidenceTag.LIVE_QPU_DATA: 7,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class EvidenceAudit:
+    """Provenance audit flagging the weakest evidence link in an end-to-end run."""
+
+    weakest_component: str
+    weakest_tag: EvidenceTag
+    component_tags: dict[str, str]
+    warnings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize EvidenceAudit to a JSON-safe dict."""
+        return {
+            "weakest_component": self.weakest_component,
+            "weakest_tag": self.weakest_tag.value,
+            "component_tags": dict(self.component_tags),
+            "warnings": list(self.warnings),
+        }
+
+
+def audit_evidence(
+    report: ShotReport,
+    *,
+    component_evidence: dict[str, EvidenceTag] | None = None,
+) -> EvidenceAudit:
+    """Audit all tier and link `EvidenceTag`s and flag weakest-link / mixed fidelity."""
+    tags: dict[str, EvidenceTag] = {}
+    for tname, tr in report.tier_reports.items():
+        tags[f"tier:{tname}"] = tr.evidence
+    if component_evidence:
+        for k, v in component_evidence.items():
+            tags[k] = v
+    if not tags:
+        tags["system"] = EvidenceTag.ANALYTICAL
+
+    weakest_comp = min(tags, key=lambda k: (_EVIDENCE_RANK.get(tags[k], 0), k))
+    weakest_tag = tags[weakest_comp]
+    strongest_comp = max(tags, key=lambda k: (_EVIDENCE_RANK.get(tags[k], 0), k))
+    strongest_tag = tags[strongest_comp]
+
+    warnings: list[str] = []
+    if _EVIDENCE_RANK[strongest_tag] - _EVIDENCE_RANK[weakest_tag] >= 3:
+        warnings.append(
+            f"Mixed evidence fidelity: {strongest_comp} is {strongest_tag.value} "
+            f"while {weakest_comp} is {weakest_tag.value}."
+        )
+    if weakest_tag is EvidenceTag.ANALYTICAL:
+        warnings.append(
+            f"End-to-end latency includes analytical model(s) ({weakest_comp}); "
+            "do not report as silicon or live-QPU measurement."
+        )
+    return EvidenceAudit(
+        weakest_component=weakest_comp,
+        weakest_tag=weakest_tag,
+        component_tags={k: v.value for k, v in tags.items()},
+        warnings=tuple(warnings),
+    )
+
+
+def compute_ccdf_quantiles(samples_us: Sequence[float]) -> dict[str, float]:
+    """Compute compact log-spaced latency quantiles for tail CCDF plots."""
+    if not samples_us:
+        return {}
+    arr = np.asarray(samples_us, dtype=np.float64)
+    pcts = (50.0, 75.0, 90.0, 95.0, 98.0, 99.0, 99.5, 99.9, 99.95, 99.99)
+    vals = np.percentile(arr, pcts)
+    out = {f"{p:g}": float(v) for p, v in zip(pcts, vals, strict=True)}
+    out["100"] = float(np.max(arr))
+    return out
+
 
 @dataclasses.dataclass(frozen=True)
 class ComparisonReport:
@@ -149,6 +334,7 @@ class ComparisonReport:
     p99_latency_speedup: float
     power_ratio: float
     qlops_ratio: float
+    ci_overlaps: bool
     summary: str
 
 
@@ -216,8 +402,13 @@ def compare_to_baseline(
         if baseline.effective_qlops > 0
         else 1.0
     )
+    ci_overlaps = (
+        candidate.ler_ci_low <= baseline.ler_ci_high
+        and baseline.ler_ci_low <= candidate.ler_ci_high
+    )
+    iso_tag = "iso-LER OK" if ci_overlaps else "LER DIFFERS"
     summary = (
-        f"{candidate_name} vs {baseline_name}: "
+        f"{candidate_name} vs {baseline_name} [{iso_tag}]: "
         f"LER {candidate.logical_error_rate:.4g} vs {baseline.logical_error_rate:.4g} "
         f"({ler_ratio:.2f}x), p99 {candidate.latency_p99_us:.2f}us vs "
         f"{baseline.latency_p99_us:.2f}us ({p99_sp:.2f}x speedup), "
@@ -232,6 +423,7 @@ def compare_to_baseline(
         p99_latency_speedup=p99_sp,
         power_ratio=pwr_ratio,
         qlops_ratio=qlops_ratio,
+        ci_overlaps=ci_overlaps,
         summary=summary,
     )
 
@@ -272,3 +464,48 @@ def format_summary_table(
             f"{rep.buffer_drop_rate * 100:.2f}% | {rep.effective_qlops:.1f} | {tiers} |"
         )
     return "\n".join(lines)
+
+
+def format_latex_table(rows: Sequence[tuple[str, ShotReport]]) -> str:
+    """Format `(label, ShotReport)` rows as a booktabs LaTeX table."""
+    lines = [
+        r"\begin{tabular}{lrrrrrrr}",
+        r"\toprule",
+        r"Config & Shots & LER (95\% CI) & Mean ($\mu$s) & p99 ($\mu$s) "
+        r"& Drops (\%) & Eff.\ QLOPS & Weakest Evidence \\",
+        r"\midrule",
+    ]
+    for label, rep in rows:
+        safe_lbl = label.replace("_", r"\_").replace("%", r"\%")
+        ev = audit_evidence(rep).weakest_tag.value.replace("_", r"\_")
+        lines.append(
+            f"{safe_lbl} & {rep.num_shots} & "
+            f"{rep.logical_error_rate:.4g} [{rep.ler_ci_low:.3g}, {rep.ler_ci_high:.3g}] & "
+            f"{rep.latency_mean_us:.2f} & {rep.latency_p99_us:.2f} & "
+            f"{rep.buffer_drop_rate * 100:.2f} & {rep.effective_qlops:.1f} & "
+            f"\\texttt{{{ev}}} \\\\"
+        )
+    lines.extend([r"\bottomrule", r"\end{tabular}"])
+    return "\n".join(lines)
+
+
+def format_csv(rows: Sequence[tuple[str, ShotReport]]) -> str:
+    """Format `(label, ShotReport)` rows as RFC-4180 CSV."""
+    header = (
+        "config,workload,noise_model,p,distance,rounds,patches,shots,logical_errors,"
+        "ler,ler_ci_low,ler_ci_high,mean_us,p50_us,p99_us,p999_us,max_us,"
+        "drop_rate,deadline_miss_rate,effective_qlops,weakest_evidence"
+    )
+    out = [header]
+    for label, r in rows:
+        ev = audit_evidence(r).weakest_tag.value
+        safe_lbl = label.replace(",", ";")
+        out.append(
+            f"{safe_lbl},{r.workload_name},{r.noise_model},{r.p},{r.distance},{r.rounds},"
+            f"{r.num_patches},{r.num_shots},{r.logical_errors},{r.logical_error_rate:.8g},"
+            f"{r.ler_ci_low:.8g},{r.ler_ci_high:.8g},{r.latency_mean_us:.4f},"
+            f"{r.latency_p50_us:.4f},{r.latency_p99_us:.4f},{r.latency_p999_us:.4f},"
+            f"{r.latency_max_us:.4f},{r.buffer_drop_rate:.6f},{r.deadline_miss_rate:.6f},"
+            f"{r.effective_qlops:.2f},{ev}"
+        )
+    return "\n".join(out)

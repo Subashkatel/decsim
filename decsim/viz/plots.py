@@ -77,9 +77,10 @@ def plot_pareto(
     *,
     x_attr: str = "latency_p99_us",
     y_attr: str = "logical_error_rate",
+    show_ci: bool = True,
     ax: Any = None,
 ) -> tuple[Any, Any]:
-    """Scatter plot of `(x_attr, y_attr)` with highlighted non-dominated Pareto frontier."""
+    """Scatter plot of `(x_attr, y_attr)` with Wilson 95% CI bars and Pareto frontier."""
     plt = _get_pyplot()
     if ax is None:
         fig, ax = plt.subplots(figsize=(6.0, 4.2))
@@ -88,7 +89,22 @@ def plot_pareto(
 
     xs = [float(getattr(rep, x_attr)) for _, rep in rows]
     ys = [float(getattr(rep, y_attr)) for _, rep in rows]
-    ax.scatter(xs, ys, s=55, color="#4e79a7", zorder=3, label="Configurations")
+    if show_ci and y_attr == "logical_error_rate":
+        yerr_lo = [max(0.0, rep.logical_error_rate - rep.ler_ci_low) for _, rep in rows]
+        yerr_hi = [max(0.0, rep.ler_ci_high - rep.logical_error_rate) for _, rep in rows]
+        ax.errorbar(
+            xs,
+            ys,
+            yerr=[yerr_lo, yerr_hi],
+            fmt="o",
+            color="#4e79a7",
+            ecolor="#94a3b8",
+            capsize=3,
+            zorder=3,
+            label="Configurations (95% Wilson CI)",
+        )
+    else:
+        ax.scatter(xs, ys, s=55, color="#4e79a7", zorder=3, label="Configurations")
     for (name, _), x_v, y_v in zip(rows, xs, ys, strict=True):
         ax.annotate(name, (x_v, y_v), xytext=(5, 4), textcoords="offset points", fontsize=8)
 
@@ -102,6 +118,92 @@ def plot_pareto(
     ax.set_ylabel(y_attr.replace("_", " "))
     ax.set_title("Accuracy-Latency Pareto Frontier")
     ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_tail_ccdf(
+    rows: Sequence[tuple[str, ShotReport]],
+    *,
+    deadline_us: float | None = None,
+    ax: Any = None,
+) -> tuple[Any, Any]:
+    """Log-scale tail-latency CCDF `P(L_e2e > t)` down to `p99.9+`."""
+    plt = _get_pyplot()
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    else:
+        fig = ax.figure
+
+    for name, rep in rows:
+        ccdf = rep.extra.get("ccdf")
+        if isinstance(ccdf, dict) and ccdf:
+            pts = sorted(
+                ((float(v), max(1e-5, 1.0 - float(q) / 100.0)) for q, v in ccdf.items()),
+                key=lambda item: item[0],
+            )
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+        else:
+            xs = [rep.latency_p50_us, rep.latency_p99_us, rep.latency_p999_us, rep.latency_max_us]
+            ys = [0.5, 0.01, 0.001, 1e-4]
+        ax.step(xs, ys, where="post", linewidth=1.8, label=name)
+
+    if deadline_us is not None:
+        ax.axvline(
+            deadline_us,
+            color="#c62828",
+            linestyle="--",
+            linewidth=1.3,
+            label=f"Deadline ({deadline_us:g} us)",
+        )
+    ax.set_yscale("log")
+    ax.set_ylim(5e-5, 1.05)
+    ax.set_xlabel("End-to-End Latency L_e2e (us)")
+    ax.set_ylabel("Tail Probability P(L_e2e > t)")
+    ax.set_title("End-to-End Tail Latency CCDF")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(True, which="both", alpha=0.3)
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_queue_timeline(
+    events: Sequence[dict[str, Any]],
+    *,
+    counter_name: str = "buffer_occupancy",
+    shot_pid: int = 1,
+    ax: Any = None,
+) -> tuple[Any, Any]:
+    """Plot queue depth or buffer occupancy over time from `PerfettoTraceObserver.events`."""
+    plt = _get_pyplot()
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(6.6, 3.6))
+    else:
+        fig = ax.figure
+
+    series: dict[str, tuple[list[float], list[float]]] = {}
+    for ev in events:
+        if ev.get("ph") != "C" or ev.get("name") != counter_name:
+            continue
+        if int(ev.get("pid", 1)) != shot_pid:
+            continue
+        ts = float(ev.get("ts", 0.0))
+        args = ev.get("args", {})
+        if isinstance(args, dict):
+            for k, v in args.items():
+                xs, ys = series.setdefault(str(k), ([], []))
+                xs.append(ts)
+                ys.append(float(v))
+
+    for key, (xs, ys) in sorted(series.items()):
+        ax.step(xs, ys, where="post", linewidth=1.6, label=key)
+    ax.set_xlabel("Simulation Time (us)")
+    ax.set_ylabel(counter_name.replace("_", " "))
+    ax.set_title(f"{counter_name.replace('_', ' ').title()} Timeline (Shot {shot_pid})")
+    if series:
+        ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.3)
     fig.tight_layout()
     return fig, ax

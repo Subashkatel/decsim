@@ -5,17 +5,21 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "decsim"
 version = "3.0.0"
-description = "Industry-standard discrete-event simulator for real-time hierarchical QEC decoding architectures."
+description = "Discrete-event simulator and benchmarking suite for real-time hierarchical QEC decoding systems."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
+
+[project.scripts]
+decsim = "decsim.cli:main"
 
 [project.optional-dependencies]
 run = ["stim>=1.13", "pymatching>=2.2", "scipy>=1.11"]
 ldpc = ["ldpc>=2.0", "beliefmatching>=0.0.2"]
 bb-decoders = ["relay-bp", "tesseract-decoder"]
 test = ["pytest>=8.0", "sinter>=1.13", "qldpc", "ciw"]
-viz = ["matplotlib>=3.7", "plotly>=5.18"]
+viz = ["matplotlib>=3.7"]
+yaml = ["pyyaml>=6.0"]
 dev = ["ruff>=0.6"]
 
 [tool.setuptools.packages.find]

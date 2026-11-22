@@ -53,7 +53,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "collect": ("decsim.system", "collect"),
     # Reporting
     "ShotReport": ("decsim.observe.metrics", "ShotReport"),
+    "EvidenceAudit": ("decsim.observe.metrics", "EvidenceAudit"),
+    "audit_evidence": ("decsim.observe.metrics", "audit_evidence"),
     "compare_to_baseline": ("decsim.observe.metrics", "compare_to_baseline"),
+    "format_csv": ("decsim.observe.metrics", "format_csv"),
+    "format_latex_table": ("decsim.observe.metrics", "format_latex_table"),
     "format_summary_table": ("decsim.observe.metrics", "format_summary_table"),
     "pareto_frontier": ("decsim.observe.metrics", "pareto_frontier"),
     "PerfettoTraceObserver": ("decsim.observe.perfetto", "PerfettoTraceObserver"),
@@ -61,6 +65,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "to_mermaid": ("decsim.observe.topology", "to_mermaid"),
     # Subpackages (loaded on demand)
     "analytics": ("decsim.analytics", ""),
+    "benchmarks": ("decsim.benchmarks", ""),
     "benches": ("decsim.benches", ""),
     "buffers": ("decsim.buffers", ""),
     "confidence": ("decsim.confidence", ""),
@@ -68,6 +73,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "decoders": ("decsim.decoders", ""),
     "dem": ("decsim.dem", ""),
     "escalation": ("decsim.escalation", ""),
+    "interop": ("decsim.interop", ""),
     "links": ("decsim.links", ""),
     "microarch": ("decsim.microarch", ""),
     "observe": ("decsim.observe", ""),

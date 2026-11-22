@@ -1,53 +1,82 @@
-# `decsim` v3 — QEC Systems & Microarchitecture Simulator
+# `decsim`
 
-`decsim` v3 is a clean-break, continuous-time discrete-event simulator for real-time **quantum error correction (QEC) systems, interconnects, buffers, and hierarchical `L1 / L2 / L3 ...` decoding architectures**.
+Discrete-event simulator and benchmarking suite for real-time and hierarchical quantum error correction (QEC) decoding systems.
 
-## Core Architecture
+`decsim` models the closed-loop classical QEC data path — QPU stabilizer rounds, readout/controller digitization, syndrome buffers and active queue management, cryo/room-temperature interconnects, single- or multi-tier (`L1 / L2 / L3 ...`) decoder pools, sliding/parallel/adaptive windowing, commutation-aware Pauli frames, and non-Clifford feed-forward `T`-gate stalls — on an exact integer-picosecond discrete-event engine.
 
-- **Generic `L1 / L2 / L3 ...` `DecodeHierarchy` DAG** (`decsim/hierarchy.py`): build 1-tier baselines, 2-tier, 3-tier, or arbitrary acyclic multi-tier hierarchies with parallel racing (`race_group`) and all 5 typed inter-tier contracts (`all_or_fallback`, `residual_syndrome`, `prior_steering`, `timeout_fallback`, `code_concatenation`).
-- **Dual-Mode Zero-Divergence Design** (`decsim/benches/`): run 4 fast standalone micro-benches (`BufferBench`, `LinkBench`, `QueueBench`, `DecoderBench`) or capture closed-loop traces with `TraceRecorder` ("Record Once Closed-Loop -> Sweep Fast Open-Loop") using the **exact same** component classes as full closed-loop `System` runs.
-- **Composable `DecoderChip` Microarchitecture** (`decsim/microarch/`): assemble hardware decoders from `InputStage` (ping-pong slots + optional embedded `EventFormer`), `PredecoderStage` (`PinballPredecoder` LP/HP DVFS, `PromatchPredecoder`, `LazyPredecoder`), `MemoryModel` (`RegisterFile`, `PortedSRAM`, 22-bank `HashedBankMemory` w/ bank-conflict & RAW hazard stalls), `ComputeCore`, `InterconnectModel` (`MeshInterconnect`, `ConvergecastTree`, `RadixCrossbar`), and `TechLibrary` (FPGA/ASIC LUT/FF/BRAM/mm²/mW & 4K budget checks).
-- **11 Typed Plug-In `Protocol` Contracts** (`decsim/interfaces.py`): swap any `Decoder`, `TimingModel`, `PreDecoder`, `SyndromeBufferProtocol`, `AQMPolicy`, `WindowManagerProtocol`, `ConfidenceSignal`, `EscalationPolicy`, `Scheduler`, `LinkModel`, or `Observer` in ~15 lines with zero inheritance boilerplate.
-- **Mandatory C1–C5 Reporting & Visualization** (`decsim/observe/`, `decsim/viz/`): every `System.run()` emits C1–C5 metrics (Wilson 95% LER CI, Eq. 1 latency decomposition, conditional p99 attribution, per-tier escalation & thermal budgets, Peak & Effective QLOPS), `compare_to_baseline()`, `pareto_frontier()`, `format_summary_table()`, zero-dependency `to_dot()` / `to_mermaid()` thermal-clustered topology exporters, enhanced `PerfettoTraceObserver` (counters, causal flows, `DecoderChip` stage spans), and lazy-loaded `decsim.viz` (`export_html_dashboard` + 4 paper-ready `matplotlib` helpers).
-
-## Quickstart
+## Installation
 
 ```bash
-# Build compiled C Union-Find + Cluster-Gap kernels (and optional ASan/UBSan build)
-bash tools/build_union_find.sh
-bash tools/build_union_find.sh --sanitize
-
-# Run format, lint, and package-DAG checks
-bash tools/check.sh
-
-# Run full external-referent & plug-in verification suite
-pytest tests -q
+pip install -e ".[run]"         # core simulator + Stim + PyMatching
+pip install -e ".[run,viz]"     # + matplotlib publication figure exporter
+pip install -e ".[run,ldpc]"    # + BP-OSD & BeliefMatching decoders
+bash tools/build_union_find.sh  # compile C Union-Find & cluster-gap kernels
 ```
 
-### 5-Line Hierarchical QEC Simulation
+## 30-Second CLI Quickstart
+
+```bash
+# List locked canonical benchmark suites
+decsim list-suites
+
+# Run a resumable JSONL benchmark comparing 1-tier vs 2-tier architectures
+decsim bench --suite sc-si1000 --preset single_tier --preset two_tier \
+    --shots 1000 --out results.jsonl --perfetto trace.json --dot topology.dot
+
+# Resume an interrupted run, or compare with matched-accuracy Wilson CI checks
+decsim compare results.jsonl --baseline single_tier
+decsim compare results.jsonl --latex
+
+# Automatically find the lowest-latency escalation threshold at matched LER
+decsim iso-ler --suite sc-si1000 --shots 1000 --out iso.jsonl
+
+# Export publication-ready tail-latency CCDF, Eq. 1 breakdown & Pareto figures
+decsim plot results.jsonl --out figs/ --format pdf
+```
+
+Open `trace.json` directly in [ui.perfetto.dev](https://ui.perfetto.dev) for cycle-level span, counter, and causal-flow inspection, or render `topology.dot` with Graphviz (`dot -Tpdf topology.dot -o topology.pdf`).
+
+## Bring Your Own Hardware or External Decoder
+
+Hardware and software teams do not need to rewrite their decoder in Python:
+
+- **Offline hardware trace replay (`.stim` / `.dem` / `.b8`):**
+  ```bash
+  decsim trace export --suite sc-si1000 --shots 10000 --out trace_dir/
+  # Run your FPGA, ASIC, CUDA, or C++ decoder offline to produce hw_latencies.csv
+  decsim trace replay --trace trace_dir/ --latencies hw_latencies.csv --out replay.jsonl
+  ```
+- **Sinter adapter:** wrap any `sinter.Decoder` with `decsim.interop.SinterDecoderAdapter`.
+- **External binary adapter:** wrap any C++, Rust, CUDA, or Verilator executable over stdin/stdout JSON-lines with `decsim.interop.SubprocessDecoder`.
+- **Typed Python `Protocol` contracts:** replace any of the 11 subsystems (`Decoder`, `TimingModel`, `PreDecoder`, `SyndromeBufferProtocol`, `AQMPolicy`, `WindowManagerProtocol`, `ConfidenceSignal`, `EscalationPolicy`, `Scheduler`, `LinkModel`, `Observer`) with a standalone ~15-line class.
+
+## Python API Example
 
 ```python
 import decsim
-from decsim.workloads import multi_patch_memory
+from decsim.benchmarks import get_suite
 
-workload = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=3e-3, noise_model="si1000")
-r1 = decsim.System.single_tier().run(workload, shots=200, seed=0)
-r2 = decsim.System.two_tier().run(workload, shots=200, seed=0)
-r3 = decsim.System.three_tier().run(workload, shots=200, seed=0)
+suite = get_suite("sc-si1000")
+workload = suite.build_workload(distance=5, rounds=15, p=3e-3)
 
-print(decsim.format_summary_table([("1-tier", r1), ("2-tier", r2), ("3-tier", r3)]))
+r1 = decsim.System.single_tier(qpu=suite.build_qpu()).run(workload, shots=500, seed=0)
+r2 = decsim.System.two_tier(qpu=suite.build_qpu()).run(workload, shots=500, seed=0)
+
+print(decsim.format_summary_table([("1-tier MWPM", r1), ("2-tier UF->MWPM", r2)]))
 print(decsim.compare_to_baseline(r2, r1, candidate_name="2-tier", baseline_name="1-tier").summary)
 ```
 
-## Cookbook Examples (`examples/`)
+## Architecture & Documentation
 
-| Example | What It Demonstrates |
-|---|---|
-| `examples/bench_buffer_aqm.py` | Standalone `BufferBench`: capacity sweep, OpenRAM port contention, DART-Q SRAM-fit knee, PIE & CoDel AQM |
-| `examples/bench_link_ber.py` | Standalone `LinkBench`: Soft-RoCE BER retries, NVQLink replication, CryoSerDes 4K power, DECONET vs 2D Mesh |
-| `examples/bench_queue_aimd.py` | Standalone `QueueBench`: FIFO/EDF/SWIPER/Triage/ZygOS/Shinjuku vs Whitt $GI/G/m$ oracle + AIMD fairness |
-| `examples/bench_decoder_chip.py` | Standalone `DecoderBench`: composable 4K `DecoderChip` (Pinball DVFS + 22-bank SRAM + Helios UF) |
-| `examples/system_single_tier.py` | Full closed-loop 1-tier baseline with C1–C5 Eq. 1 & p99 latency decomposition |
-| `examples/system_two_tier.py` | Full 2-tier `L1 -> L2` (DoubleWindow) + `compare_to_baseline()` + `TraceRecorder` closed->open replay |
-| `examples/system_three_tier_multipatch.py` | 3-tier `L1 -> L2 -> L3` + LightStim multi-patch workload + Sinter-style `collect()` |
-| `examples/system_custom_plugins.py` | Custom ~15-line `TimingModel`, `EscalationPolicy`, `Scheduler`, and composable `DecoderChip` wired into `System` |
+- **[Quickstart & Declarative Configs](docs/quickstart.md)** — CLI workflows, TOML/JSON architecture files, Slurm checkpointing/resume, Perfetto & Graphviz visualization.
+- **[Custom Decoders & Hardware Trace Replay](docs/custom_decoders_and_traces.md)** — Integrating `sinter.Decoder`, C++/CUDA binaries, `.b8` trace bundles, and custom Python `Protocol` plugins.
+- **[Fidelity & Evidence Matrix](docs/fidelity_matrix.md)** — Explicit separation of exact discrete-event/DEM simulation vs. empirical timing models vs. first-order analytical models, plus automated `EvidenceTag` provenance audits.
+- **[Cookbook Examples](examples/)** — 8 self-contained Python scripts covering standalone micro-benches (`BufferBench`, `LinkBench`, `QueueBench`, `DecoderBench`) and multi-tier closed-loop systems.
+
+## Development & Verification
+
+```bash
+bash tools/build_union_find.sh --sanitize  # ASan/UBSan C kernel build
+bash tools/check.sh                        # ruff format, lint, and acyclic package-DAG check
+pytest tests -q                            # full test suite
+```

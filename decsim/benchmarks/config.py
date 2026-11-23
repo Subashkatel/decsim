@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import importlib
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 from decsim.buffers import PIE, CoDel, PortedSyndromeBuffer, RegionBuffer, SyndromeBuffer, TailDrop
 from decsim.confidence import (

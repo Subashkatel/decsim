@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import dataclasses
 import hashlib
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from decsim.observe.metrics import (
     ComparisonReport,
@@ -21,7 +23,7 @@ from decsim.observe.metrics import (
     quantiles_from_histogram,
     wilson_ci,
 )
-from decsim.system import System, Task
+from decsim.system import System, Task, _validate_process_backend
 from decsim.workloads import Workload
 
 
@@ -375,6 +377,20 @@ def load_jsonl_reports(path: str | Path) -> list[tuple[str, ShotReport]]:
     return [(name, merge_shot_reports(by_name[name])) for name in order]
 
 
+def _run_streaming_batch(
+    spec: tuple[Callable[[], System], Workload, int, int, int],
+) -> ShotReport:
+    """Execute one streaming batch inside a worker thread or process."""
+    factory, workload, n_run, batch_seed, shot_offset = spec
+    sys_inst = factory()
+    return sys_inst.run(
+        workload,
+        shots=n_run,
+        seed=batch_seed,
+        shot_offset=shot_offset,
+    )
+
+
 def collect_streaming(
     tasks: Sequence[Task],
     *,
@@ -382,15 +398,26 @@ def collect_streaming(
     batch_shots: int = 200,
     max_errors: int | None = None,
     resume: bool = True,
+    num_workers: int = 1,
+    backend: Literal["thread", "process"] = "thread",
+    mp_start_method: str | None = None,
 ) -> dict[str, ShotReport]:
     """Run tasks in checkpointed JSONL batches with resume & `max_errors` early stopping.
 
     Modelled after `sinter.collect(..., save_resume_filepath=...)`: every completed
-    batch is immediately appended to `save_resume_filepath` with its `run_key` so
-    long Slurm runs survive preemption and never merge incompatible configurations.
+    batch is immediately appended to `save_resume_filepath` in the parent process
+    with its `run_key` so long Slurm runs survive preemption and never merge
+    incompatible configurations.
+
+    Pass `num_workers > 1` with `backend='thread'` (default) or `backend='process'`
+    (requires picklable top-level `system_factory` and no in-process `observers`) to
+    parallelize batches across workers while preserving deterministic JSONL writes
+    and parent-side `max_errors` early stopping.
     """
     if batch_shots <= 0:
         raise ValueError(f"batch_shots must be >= 1, got {batch_shots!r}")
+    if backend not in ("thread", "process"):
+        raise ValueError(f"backend must be 'thread' or 'process', got {backend!r}")
 
     existing: dict[str, list[ShotReport]] = {}
     out_path = Path(save_resume_filepath) if save_resume_filepath is not None else None
@@ -409,74 +436,120 @@ def collect_streaming(
         elif not resume and out_path.exists():
             out_path.unlink()
 
-    results: dict[str, ShotReport] = {}
-    for task in tasks:
-        batches = list(existing.get(task.name, ()))
-        probe_sys = task.system_factory()
-        cur_rk = _task_run_key(task, probe_sys)
-        if batches:
-            prev_rk = batches[0].extra.get("run_key")
-            if prev_rk is not None and prev_rk != cur_rk:
-                raise ValueError(
-                    f"Cannot resume task {task.name!r}: existing checkpoint run_key "
-                    f"{prev_rk!r} does not match current run_key {cur_rk!r}. "
-                    "Use a new --out filepath or omit --resume."
-                )
-            # Also validate basic workload compatibility even for legacy checkpoints without run_key
-            primary = task.workload.primary_patch
-            b0 = batches[0]
-            if (
-                b0.workload_name != task.workload.name
-                or b0.noise_model != task.workload.noise_model
-                or abs(float(b0.p) - float(task.workload.p)) > 1e-12
-                or int(b0.distance) != int(primary.distance)
-                or int(b0.rounds) != int(primary.total_rounds)
-                or int(b0.num_patches) != int(task.workload.num_patches)
-            ):
-                raise ValueError(
-                    f"Cannot resume task {task.name!r}: checkpoint workload "
-                    f"(p={b0.p}, d={b0.distance}, R={b0.rounds}, noise={b0.noise_model}) "
-                    f"does not match current workload "
-                    f"(p={task.workload.p}, d={primary.distance}, R={primary.total_rounds}, "
-                    f"noise={task.workload.noise_model})."
-                )
-
-        done_shots = sum(r.num_shots for r in batches)
-        done_errs = sum(r.logical_errors for r in batches)
-        batch_idx = len(batches)
-        first_inst: System | None = probe_sys
-
-        while done_shots < task.shots:
-            if max_errors is not None and done_errs >= max_errors:
-                break
-            n_run = min(batch_shots, task.shots - done_shots)
-            sys_inst = first_inst if first_inst is not None else task.system_factory()
-            first_inst = None
-            batch_seed = task.seed + batch_idx * 100_003
-            rep = sys_inst.run(
-                task.workload,
-                shots=n_run,
-                seed=batch_seed,
-                shot_offset=done_shots,
+    pool_cm: contextlib.AbstractContextManager[concurrent.futures.Executor | None]
+    if num_workers > 1:
+        if backend == "process":
+            mp_ctx = _validate_process_backend(tasks, mp_start_method=mp_start_method)
+            pool_cm = concurrent.futures.ProcessPoolExecutor(
+                max_workers=num_workers, mp_context=mp_ctx
             )
-            rep.extra["run_key"] = cur_rk
-            batches.append(rep)
-            done_shots += rep.num_shots
-            done_errs += rep.logical_errors
-            batch_idx += 1
-            if out_path is not None:
-                line = json.dumps(
-                    {
-                        "name": task.name,
-                        "batch": batch_idx,
-                        "run_key": cur_rk,
-                        "report": rep.to_dict(),
-                    }
-                )
-                with out_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
+        else:
+            import stim
 
-        results[task.name] = merge_shot_reports(batches)
+            try:
+                import pymatching  # noqa: F401
+            except ImportError:
+                pass
+            for t in tasks:
+                for p in t.workload.patches:
+                    p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
+                    break
+                break
+            del stim
+            pool_cm = concurrent.futures.ThreadPoolExecutor(max_workers=num_workers)
+    else:
+        pool_cm = contextlib.nullcontext(None)
+
+    results: dict[str, ShotReport] = {}
+    with pool_cm as pool:
+        for task in tasks:
+            batches = list(existing.get(task.name, ()))
+            probe_sys = task.system_factory()
+            cur_rk = _task_run_key(task, probe_sys)
+            if batches:
+                prev_rk = batches[0].extra.get("run_key")
+                if prev_rk is not None and prev_rk != cur_rk:
+                    raise ValueError(
+                        f"Cannot resume task {task.name!r}: existing checkpoint run_key "
+                        f"{prev_rk!r} does not match current run_key {cur_rk!r}. "
+                        "Use a new --out filepath or omit --resume."
+                    )
+                # Also validate basic workload compatibility even for legacy checkpoints
+                primary = task.workload.primary_patch
+                b0 = batches[0]
+                if (
+                    b0.workload_name != task.workload.name
+                    or b0.noise_model != task.workload.noise_model
+                    or abs(float(b0.p) - float(task.workload.p)) > 1e-12
+                    or int(b0.distance) != int(primary.distance)
+                    or int(b0.rounds) != int(primary.total_rounds)
+                    or int(b0.num_patches) != int(task.workload.num_patches)
+                ):
+                    raise ValueError(
+                        f"Cannot resume task {task.name!r}: checkpoint workload "
+                        f"(p={b0.p}, d={b0.distance}, R={b0.rounds}, noise={b0.noise_model}) "
+                        f"does not match current workload "
+                        f"(p={task.workload.p}, d={primary.distance}, R={primary.total_rounds}, "
+                        f"noise={task.workload.noise_model})."
+                    )
+
+            done_shots = sum(r.num_shots for r in batches)
+            done_errs = sum(r.logical_errors for r in batches)
+            batch_idx = len(batches)
+            first_inst: System | None = probe_sys
+
+            while done_shots < task.shots:
+                if max_errors is not None and done_errs >= max_errors:
+                    break
+                if pool is None:
+                    n_run = min(batch_shots, task.shots - done_shots)
+                    sys_inst = first_inst if first_inst is not None else task.system_factory()
+                    first_inst = None
+                    batch_seed = task.seed + batch_idx * 100_003
+                    wave_reports = [
+                        sys_inst.run(
+                            task.workload,
+                            shots=n_run,
+                            seed=batch_seed,
+                            shot_offset=done_shots,
+                        )
+                    ]
+                else:
+                    first_inst = None
+                    wave_specs: list[tuple[Callable[[], System], Workload, int, int, int]] = []
+                    planned_shots = done_shots
+                    planned_idx = batch_idx
+                    while planned_shots < task.shots and len(wave_specs) < num_workers:
+                        n_run = min(batch_shots, task.shots - planned_shots)
+                        batch_seed = task.seed + planned_idx * 100_003
+                        wave_specs.append(
+                            (task.system_factory, task.workload, n_run, batch_seed, planned_shots)
+                        )
+                        planned_shots += n_run
+                        planned_idx += 1
+                    wave_reports = list(pool.map(_run_streaming_batch, wave_specs))
+
+                for rep in wave_reports:
+                    rep.extra["run_key"] = cur_rk
+                    batches.append(rep)
+                    done_shots += rep.num_shots
+                    done_errs += rep.logical_errors
+                    batch_idx += 1
+                    if out_path is not None:
+                        line = json.dumps(
+                            {
+                                "name": task.name,
+                                "batch": batch_idx,
+                                "run_key": cur_rk,
+                                "report": rep.to_dict(),
+                            }
+                        )
+                        with out_path.open("a", encoding="utf-8") as fh:
+                            fh.write(line + "\n")
+                    if max_errors is not None and done_errs >= max_errors:
+                        break
+
+            results[task.name] = merge_shot_reports(batches)
     return results
 
 

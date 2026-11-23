@@ -87,6 +87,12 @@ class PinballPredecoder:
         self.hp_invocations: int = 0
         self.local_resolves: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset DVFS invocation and local-resolve counters."""
+        self.lp_invocations = 0
+        self.hp_invocations = 0
+        self.local_resolves = 0
+
     def predecode(self, job: DecodeJob) -> DecodeResult:
         """Run Pinball DVFS pre-decode and return `DecodeResult` with `StageCycles`."""
         is_hp = job.defect_weight > self.hp_defect_threshold
@@ -136,6 +142,10 @@ class PromatchPredecoder:
         self.power_mw = power_mw
         self._lazy = LazyDecoder()
         self.local_resolves: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset local-resolve counter."""
+        self.local_resolves = 0
 
     def predecode(self, job: DecodeJob) -> DecodeResult:
         """Resolve sparse patterns locally in `match_cycles`, else signal escalation."""
@@ -187,6 +197,10 @@ class LazyPredecoder:
         self.clock = clock or FRIDGE_CLOCK_250MHZ
         self._lazy = LazyDecoder()
         self.local_resolves: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset local-resolve counter."""
+        self.local_resolves = 0
 
     def predecode(self, job: DecodeJob) -> DecodeResult:
         """Run hardware Lazy pre-decode and return `DecodeResult` with `StageCycles`."""
@@ -543,6 +557,17 @@ class DecoderChip:
     def reset_pipeline(self) -> None:
         """Reset inter-window ping-pong pipeline state between independent shots."""
         self._prev_compute_cycles = 0
+
+    def reset_stats(self) -> None:
+        """Reset chip decode/hit/timeout counters and predecoder stats."""
+        self.reset_pipeline()
+        self.total_decodes = 0
+        self.predecoder_hits = 0
+        self.timeouts = 0
+        if self.predecoder is not None and hasattr(self.predecoder, "reset_stats"):
+            self.predecoder.reset_stats()
+        if self.core.timing is not None and hasattr(self.core.timing, "reset_stats"):
+            self.core.timing.reset_stats()
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Execute full microarchitectural pipeline and return `DecodeResult` + `StageCycles`."""

@@ -95,25 +95,41 @@ def _load_library(path_str: str) -> ctypes.CDLL:
     return lib
 
 
+try:
+    from decsim.decoders.union_find import _uf_cext as _CEXT
+except ImportError:  # pragma: no cover - fallback when extension is not built in-place
+    _CEXT = None
+
+
+def _use_cext() -> bool:
+    """Use CPython C-API extension unless `DECSIM_UNION_FIND_LIBRARY` override is active."""
+    return _CEXT is not None and not os.environ.get("DECSIM_UNION_FIND_LIBRARY")
+
+
 def _library() -> ctypes.CDLL:
     override = os.environ.get("DECSIM_UNION_FIND_LIBRARY")
-    path = pathlib.Path(override) if override else (_LIB_DIR / "union_find.so")
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Compiled Union-Find library not found at {path}. Run `tools/build_union_find.sh`."
-        )
-    return _load_library(str(path))
+    path_str = override if override else str(_LIB_DIR / "union_find.so")
+    try:
+        return _load_library(path_str)
+    except OSError as exc:
+        if not pathlib.Path(path_str).exists():
+            raise FileNotFoundError(
+                f"Compiled Union-Find library not found at {path_str}. "
+                "Run `python setup.py build_ext --inplace` or `tools/build_union_find.sh`."
+            ) from exc
+        raise
 
 
-def decode_union_find(
+def decode_union_find_checked(
     model: WindowErrorModel,
     syndrome: np.ndarray,
     *,
     weight_step: float = 0.5,
     overlay: EdgeWeightOverlay | None = None,
     uniform_weights: bool = False,
-) -> tuple[np.ndarray, ClusterGrowthEvidence]:
-    """Run C weighted (or unweighted Helios) Union-Find & return ClusterGrowthEvidence."""
+    check_residual: bool = False,
+) -> tuple[np.ndarray, ClusterGrowthEvidence, bool | None]:
+    """Run C weighted/unweighted Union-Find & optional O(V+E) C residual check."""
     n_det = int(model.detector_count)
     n_edge = int(model.fault_count)
     syn = np.ascontiguousarray(syndrome, dtype=np.uint8)
@@ -124,17 +140,6 @@ def decode_union_find(
     ep_b = np.ascontiguousarray(model.endpoint_b, dtype=np.int32)
     if ep_a.shape != (n_edge,) or ep_b.shape != (n_edge,):
         raise ValueError(f"endpoint_a/endpoint_b shapes {ep_a.shape}/{ep_b.shape} != ({n_edge},)")
-    if n_edge > 0:
-        if int(ep_a.min()) < 0 or int(ep_a.max()) >= n_det:
-            raise ValueError(
-                f"endpoint_a out of range [0, {n_det}): "
-                f"min={int(ep_a.min())}, max={int(ep_a.max())}"
-            )
-        if int(ep_b.min()) < -1 or int(ep_b.max()) >= n_det:
-            raise ValueError(
-                f"endpoint_b out of range [-1, {n_det}): "
-                f"min={int(ep_b.min())}, max={int(ep_b.max())}"
-            )
     if uniform_weights:
         lengths = np.full(n_edge, 2, dtype=np.int64)
         if overlay is not None and overlay.zero_weight_edges:
@@ -167,58 +172,90 @@ def decode_union_find(
             weight_step=weight_step,
             buffer_boundary_edges=model.buffer_boundary_edges,
         )
-        return empty_u8, ev
+        c_conv = (not bool((syn & 1).any())) if check_residual else None
+        return empty_u8, ev, c_conv
 
     selected = np.zeros(n_edge, dtype=np.uint8)
     is_closed = np.zeros(n_edge, dtype=np.uint8)
     lo_tick = np.zeros(n_edge, dtype=np.int64)
     hi_tick = np.zeros(n_edge, dtype=np.int64)
-    contact_edges = np.zeros(n_edge, dtype=np.int32)
-    contact_count = np.zeros(1, dtype=np.int32)
-    forest_edges = np.zeros(n_edge, dtype=np.int32)
-    forest_count = np.zeros(1, dtype=np.int32)
-    step_edges = np.zeros(n_edge, dtype=np.int32)
-    step_hops = np.zeros(n_edge, dtype=np.int32)
-    step_ticks = np.zeros(n_edge, dtype=np.int64)
-    step_fusions = np.zeros(n_edge, dtype=np.uint8)
-    step_count = np.zeros(1, dtype=np.int32)
-    forest_depth = np.zeros(1, dtype=np.int32)
 
-    status = _library().union_find_decode(
-        n_det,
-        n_edge,
-        ep_a,
-        ep_b,
-        lengths,
-        syn,
-        selected,
-        is_closed,
-        lo_tick,
-        hi_tick,
-        contact_edges,
-        contact_count,
-        forest_edges,
-        forest_count,
-        step_edges,
-        step_hops,
-        step_ticks,
-        step_fusions,
-        step_count,
-        forest_depth,
-    )
-    if status != 0:
-        raise RuntimeError(f"union_find_decode failed with C status {status}")
-
-    sc = int(step_count[0])
-    steps = tuple(
-        GrowthStep(
-            edge_count=int(step_edges[i]),
-            hop_count=int(step_hops[i]),
-            growth_ticks=int(step_ticks[i]),
-            fusion_kind=int(step_fusions[i]),
+    if _use_cext():
+        assert _CEXT is not None
+        steps, f_depth, c_conv = _CEXT.decode(
+            n_det,
+            n_edge,
+            ep_a,
+            ep_b,
+            lengths,
+            syn,
+            selected,
+            is_closed,
+            lo_tick,
+            hi_tick,
+            GrowthStep,
+            bool(check_residual),
         )
-        for i in range(sc)
-    )
+    else:
+        if int(ep_a.min()) < 0 or int(ep_a.max()) >= n_det:
+            raise ValueError(
+                f"endpoint_a out of range [0, {n_det}): "
+                f"min={int(ep_a.min())}, max={int(ep_a.max())}"
+            )
+        if int(ep_b.min()) < -1 or int(ep_b.max()) >= n_det:
+            raise ValueError(
+                f"endpoint_b out of range [-1, {n_det}): "
+                f"min={int(ep_b.min())}, max={int(ep_b.max())}"
+            )
+        contact_edges = np.zeros(n_edge, dtype=np.int32)
+        contact_count = np.zeros(1, dtype=np.int32)
+        forest_edges = np.zeros(n_edge, dtype=np.int32)
+        forest_count = np.zeros(1, dtype=np.int32)
+        step_edges = np.zeros(n_edge, dtype=np.int32)
+        step_hops = np.zeros(n_edge, dtype=np.int32)
+        step_ticks = np.zeros(n_edge, dtype=np.int64)
+        step_fusions = np.zeros(n_edge, dtype=np.uint8)
+        step_count = np.zeros(1, dtype=np.int32)
+        forest_depth_arr = np.zeros(1, dtype=np.int32)
+
+        status = _library().union_find_decode(
+            n_det,
+            n_edge,
+            ep_a,
+            ep_b,
+            lengths,
+            syn,
+            selected,
+            is_closed,
+            lo_tick,
+            hi_tick,
+            contact_edges,
+            contact_count,
+            forest_edges,
+            forest_count,
+            step_edges,
+            step_hops,
+            step_ticks,
+            step_fusions,
+            step_count,
+            forest_depth_arr,
+        )
+        if status != 0:
+            raise RuntimeError(f"union_find_decode failed with C status {status}")
+
+        sc = int(step_count[0])
+        steps = tuple(
+            GrowthStep(
+                edge_count=int(step_edges[i]),
+                hop_count=int(step_hops[i]),
+                growth_ticks=int(step_ticks[i]),
+                fusion_kind=int(step_fusions[i]),
+            )
+            for i in range(sc)
+        )
+        f_depth = int(forest_depth_arr[0])
+        c_conv = None
+
     evidence = ClusterGrowthEvidence(
         detector_count=n_det,
         edge_count=n_edge,
@@ -231,9 +268,29 @@ def decode_union_find(
         interval_lower_tick=lo_tick,
         interval_upper_tick=hi_tick,
         steps=steps,
-        forest_depth=int(forest_depth[0]),
+        forest_depth=f_depth,
         weight_step=weight_step,
         buffer_boundary_edges=model.buffer_boundary_edges,
+    )
+    return selected, evidence, c_conv
+
+
+def decode_union_find(
+    model: WindowErrorModel,
+    syndrome: np.ndarray,
+    *,
+    weight_step: float = 0.5,
+    overlay: EdgeWeightOverlay | None = None,
+    uniform_weights: bool = False,
+) -> tuple[np.ndarray, ClusterGrowthEvidence]:
+    """Run C weighted (or unweighted Helios) Union-Find & return ClusterGrowthEvidence."""
+    selected, evidence, _ = decode_union_find_checked(
+        model,
+        syndrome,
+        weight_step=weight_step,
+        overlay=overlay,
+        uniform_weights=uniform_weights,
+        check_residual=False,
     )
     return selected, evidence
 
@@ -250,7 +307,35 @@ def cluster_gap_c(
     from the quotient walk so the walk cannot shortcut through the future/past
     time boundary.
     """
-    if evidence.edge_count == 0 or not evidence.logical_parity.any():
+    if evidence.edge_count == 0:
+        return math.inf
+
+    if _use_cext():
+        assert _CEXT is not None
+        bb = (
+            np.ascontiguousarray(evidence.buffer_boundary_edges, dtype=np.uint8)
+            if (closes_buffer_boundary and evidence.buffer_boundary_edges is not None)
+            else None
+        )
+        raw = int(
+            _CEXT.cluster_gap(
+                evidence.detector_count,
+                evidence.edge_count,
+                evidence.endpoint_a,
+                evidence.endpoint_b,
+                evidence.length_half_ticks,
+                evidence.logical_parity,
+                evidence.interval_is_closed,
+                evidence.interval_lower_tick,
+                evidence.interval_upper_tick,
+                bb,
+            )
+        )
+        if raw < 0:
+            return math.inf
+        return raw * 0.5 * evidence.weight_step
+
+    if not evidence.logical_parity.any():
         return math.inf
 
     if (
@@ -258,9 +343,6 @@ def cluster_gap_c(
         and evidence.buffer_boundary_edges is not None
         and evidence.buffer_boundary_edges.any()
     ):
-        # Mishima et al. (2605.14637 Sec. III-B2): exclude ALL buffer-boundary
-        # edges (open or closed) so quotient walks cannot shortcut through the
-        # future/past time cut back to spatial boundary_node (-1).
         keep = evidence.buffer_boundary_edges == 0
         ep_a = np.ascontiguousarray(evidence.endpoint_a[keep], dtype=np.int32)
         ep_b = np.ascontiguousarray(evidence.endpoint_b[keep], dtype=np.int32)
@@ -315,7 +397,30 @@ def extra_cluster_growth_c(
     growth limit is reached before the boundaries join (confident case), or
     `joined_ticks * weight_step` otherwise (satisfying Kishi Theorems 1 & 2).
     """
-    if evidence.edge_count == 0 or not evidence.logical_parity.any():
+    if evidence.edge_count == 0:
+        return math.inf, ()
+
+    if _use_cext():
+        assert _CEXT is not None
+        raw, steps = _CEXT.extra_growth(
+            evidence.detector_count,
+            evidence.edge_count,
+            evidence.endpoint_a,
+            evidence.endpoint_b,
+            evidence.length_half_ticks,
+            evidence.logical_parity,
+            evidence.residual_syndrome,
+            int(growth_limit_ticks),
+            evidence.interval_is_closed,
+            evidence.interval_lower_tick,
+            evidence.interval_upper_tick,
+            GrowthStep,
+        )
+        if int(raw) < 0:
+            return math.inf, steps
+        return int(raw) * evidence.weight_step, steps
+
+    if not evidence.logical_parity.any():
         return math.inf, ()
     n_edge = evidence.edge_count
     closed = evidence.interval_is_closed.copy()

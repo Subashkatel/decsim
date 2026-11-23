@@ -1,0 +1,14 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.0
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: decsim-uses-graph
+        name: Check decsim package dependency graph (acyclic)
+        entry: python tools/check_uses_graph.py
+        language: system
+        pass_filenames: false

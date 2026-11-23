@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from decsim.interfaces import BufferUnit
+from decsim.interfaces import BufferUnit, SyndromeBufferProtocol
 
 RetentionMode = Literal["pin_until_landed", "shadow_stream"]
 
@@ -40,10 +40,10 @@ class RoundRetention:
 
     def __init__(
         self,
-        primary_buffer: Any,
+        primary_buffer: SyndromeBufferProtocol,
         *,
         mode: RetentionMode = "pin_until_landed",
-        shadow_buffer: Any | None = None,
+        shadow_buffer: SyndromeBufferProtocol | None = None,
     ) -> None:
         if mode not in ("pin_until_landed", "shadow_stream"):
             raise ValueError(f"invalid retention mode: {mode!r}")

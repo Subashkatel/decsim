@@ -12,6 +12,7 @@ decoding (2506.09936; 2511.05465).
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import math
 from collections.abc import Callable
@@ -21,6 +22,35 @@ import scipy.sparse
 import stim
 
 from decsim.interfaces import EdgeWeightOverlay
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_fault_catalog(
+    circuit_digest: str,
+    circuit_str: str,
+    decompose_errors: bool,
+    fold_final_layer: bool,
+    round_count: int | None,
+) -> FaultCatalog:
+    del circuit_digest
+    return FaultCatalog(
+        stim.Circuit(circuit_str),
+        decompose_errors=decompose_errors,
+        fold_final_layer=fold_final_layer,
+        round_count=round_count,
+    )
+
+
+def _rebuild_fault_catalog(
+    circuit_str: str,
+    decompose_errors: bool,
+    fold_final_layer: bool,
+    round_count: int | None,
+) -> FaultCatalog:
+    digest = hashlib.blake2b(circuit_str.encode("utf-8"), digest_size=16).hexdigest()
+    return _cached_fault_catalog(
+        digest, circuit_str, decompose_errors, fold_final_layer, round_count
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -320,6 +350,9 @@ class FaultCatalog:
         if circuit.num_detectors == 0:
             raise ValueError("circuit must declare at least one DETECTOR")
         self.circuit = circuit
+        self._decompose_errors = bool(decompose_errors)
+        self._fold_final_layer = bool(fold_final_layer)
+        self._round_count_arg = round_count
         self.detector_count = circuit.num_detectors
         self.observable_count = circuit.num_observables
         self.dem = circuit.detector_error_model(
@@ -366,6 +399,18 @@ class FaultCatalog:
                 max_h_span = span
         self._max_hyper_span = max_h_span
         self._window_cache: dict[tuple[int, int, int, int, bool, bool, bool], WindowErrorModel] = {}
+
+    def __reduce__(self) -> tuple[Callable[..., FaultCatalog], tuple[object, ...]]:
+        """Compact pickling via Stim circuit text + per-worker LRU reconstruction."""
+        return (
+            _rebuild_fault_catalog,
+            (
+                str(self.circuit),
+                self._decompose_errors,
+                self._fold_final_layer,
+                self._round_count_arg,
+            ),
+        )
 
     def full_window(self) -> WindowErrorModel:
         """Return a WindowErrorModel covering the entire circuit."""

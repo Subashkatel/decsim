@@ -18,7 +18,7 @@ import dataclasses
 from collections.abc import Iterable, Sequence
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class WindowSpec:
     """Geometry and dependency metadata for one decode window."""
 

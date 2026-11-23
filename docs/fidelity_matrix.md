@@ -21,5 +21,5 @@ Systems simulators lose credibility when analytical approximations are presented
 4. `post_layout_estimate` — post-place-and-route / signoff timing & power
 5. `measured_fpga` — hardware FPGA measurements replayed via `HardwareTraceDecoder` or measured presets
 6. `measured_silicon` — measured ASIC / cryo-CMOS silicon characterization
-7. `measured_classical_loop` — measured classical host/control-to-decoder loop (`WallClockTimingModel`, `SubprocessDecoder`, `SinterDecoderAdapter`, loop link presets)
+7. `measured_classical_loop` — measured classical host/control-to-decoder loop (`MeasuredHostTiming`, `SubprocessDecoder`, `SinterDecoderAdapter`, loop link presets)
 8. `live_qpu_data` — live QPU closed-loop feed-forward measurement

@@ -16,14 +16,17 @@ from __future__ import annotations
 import dataclasses
 import enum
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
 from decsim.engine import ROOM_CLOCK_1GHZ, Clock, ticks_to_us
 
+if TYPE_CHECKING:
+    from decsim.windows.schemes import WindowSpec
 
-class EvidenceTag(str, enum.Enum):
+
+class EvidenceTag(enum.StrEnum):
     """Provenance label for any timing, area, or power model (arXiv:2611.16271)."""
 
     ANALYTICAL = "analytical"
@@ -36,7 +39,7 @@ class EvidenceTag(str, enum.Enum):
     LIVE_QPU_DATA = "live_qpu_data"
 
 
-class IntegrationScope(str, enum.Enum):
+class IntegrationScope(enum.StrEnum):
     """System integration boundary of a benchmark run (arXiv:2611.16271 Sec. V-F)."""
 
     KERNEL_ONLY = "kernel_only"
@@ -46,7 +49,7 @@ class IntegrationScope(str, enum.Enum):
     LOGICAL_FEED_FORWARD = "logical_feed_forward"
 
 
-class TierContract(str, enum.Enum):
+class TierContract(enum.StrEnum):
     """Typed information contract on an inter-tier TierEdge (arXiv:2611.16271)."""
 
     ALL_OR_FALLBACK = "all_or_fallback"
@@ -110,7 +113,7 @@ class HardwareFootprint:
 # ---------------------------------------------------------------------------
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class TransferItem:
     """One packet/message crossing an interconnect or link."""
 
@@ -130,7 +133,7 @@ class TransferItem:
         return self.size_bits + self.header_bits
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class BufferUnit:
     """One storage unit (e.g., syndrome round or region) held in a buffer."""
 
@@ -143,7 +146,7 @@ class BufferUnit:
     payload: Any = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class QueueJob:
     """One schedulable decode task for QueueBench or a Tier's DecoderPool."""
 
@@ -162,7 +165,7 @@ class QueueJob:
     payload: Any = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class CongestionSignal:
     """Signal emitted by an AQM policy (PIE / CoDel / TailDrop) to controllers."""
 
@@ -178,7 +181,7 @@ class CongestionSignal:
 # ---------------------------------------------------------------------------
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class SyndromePacket:
     """One round of syndrome / detection-event data with optional sideband info.
 
@@ -209,7 +212,7 @@ class EdgeWeightOverlay:
     edge_weight_overrides: tuple[tuple[int, float], ...] = ()
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class GrowthStep:
     """One Union-Find growth step returned by union_find.c for Helios cycle timing."""
 
@@ -239,7 +242,7 @@ class ClusterGrowthEvidence:
     buffer_boundary_edges: np.ndarray | None = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class SoftConfidence:
     """Standardized soft-output / confidence metric returned by any tier."""
 
@@ -250,7 +253,7 @@ class SoftConfidence:
     compute_ticks: int = 0
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class StageCycles:
     """Microarchitectural stage-by-stage cycle breakdown for a single decode."""
 
@@ -287,7 +290,7 @@ class StageCycles:
         return clk_ticks + self.memory_spill_ticks
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class DecodeJob:
     """One window or region decode task handed to a Decoder / DecoderChip."""
 
@@ -313,7 +316,7 @@ class DecodeJob:
         return int(np.count_nonzero(self.syndrome))
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class DecodeResult:
     """Universal decode output supporting hard, logical-only, residual, and soft."""
 
@@ -418,7 +421,7 @@ class AQMPolicy(Protocol):
 class WindowManagerProtocol(Protocol):
     """6. Windowing / pipelining strategy (Sliding, Parallel, Adaptive, Spec)."""
 
-    def plan_windows(self, total_rounds: int) -> list[Any]:
+    def plan_windows(self, total_rounds: int) -> list[WindowSpec]:
         """Return planned window geometries covering `total_rounds`."""
         ...
 

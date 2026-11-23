@@ -34,6 +34,10 @@ class InfiniteFactory:
         self.output_error_rate = output_error_rate
         self.states_consumed: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset cumulative consumption counter."""
+        self.states_consumed = 0
+
     def request_state(self, now: int) -> MagicStateOutcome:
         """Return a ready magic state immediately at `now`."""
         self.states_consumed += 1
@@ -73,7 +77,8 @@ class Distillation15To1:
         self.buffer_capacity = max(1, buffer_capacity)
         self._initial_states = min(self.buffer_capacity, max(0, initial_states))
         self.ready_states = self._initial_states
-        self._rng = np.random.default_rng(seed)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
         self._last_prod_tick: int = 0
         self.states_produced: int = self.ready_states
         self.states_consumed: int = 0
@@ -84,6 +89,15 @@ class Distillation15To1:
         """Reset per-shot distillation clock & buffer level between shots."""
         self._last_prod_tick = 0
         self.ready_states = self._initial_states
+
+    def reset_stats(self) -> None:
+        """Reset distillation RNG, buffer level, and cumulative counters."""
+        self.reset_for_shot()
+        self._rng = np.random.default_rng(self._seed)
+        self.states_produced = self.ready_states
+        self.states_consumed = 0
+        self.failed_attempts = 0
+        self.total_wait_ticks = 0
 
     @property
     def output_error_rate(self) -> float:
@@ -159,9 +173,16 @@ class MultiLevelDistillation:
         self.p_in = p_in
         self.levels = levels
         self.level_cycle_ticks = level_cycle_ticks
-        self._rng = np.random.default_rng(seed)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
         self.states_consumed: int = 0
         self.total_wait_ticks: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset distillation RNG and cumulative counters."""
+        self._rng = np.random.default_rng(self._seed)
+        self.states_consumed = 0
+        self.total_wait_ticks = 0
 
     @property
     def output_error_rate(self) -> float:
@@ -229,10 +250,18 @@ class GapPricedCultivator:
         self.base_accept = base_accept
         self.reject_slope = reject_slope
         self.cultivation_ticks = cultivation_ticks
-        self._rng = np.random.default_rng(seed)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
         self.states_consumed: int = 0
         self.rejected_attempts: int = 0
         self.total_wait_ticks: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset cultivator RNG and cumulative counters."""
+        self._rng = np.random.default_rng(self._seed)
+        self.states_consumed = 0
+        self.rejected_attempts = 0
+        self.total_wait_ticks = 0
 
     @property
     def output_error_rate(self) -> float:

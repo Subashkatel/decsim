@@ -24,7 +24,7 @@ def wilson_ci(successes: int, trials: int, *, z: float = 1.959963984540054) -> t
     return (max(0.0, center - half), min(1.0, center + half))
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class LatencyBreakdown:
     """Equation-1 end-to-end latency decomposition in microseconds."""
 

@@ -112,9 +112,14 @@ class SyndromeBuffer:
             self.spill_target.reset_for_shot()
 
     def reset_stats(self) -> None:
-        """Reset cumulative statistics at the start of a new `System.run()`."""
+        """Reset cumulative statistics and AQM state at the start of a new `System.run()`."""
         self.reset_for_shot()
+        self._next_res_id = 1
         self.stats = BufferStats()
+        if hasattr(self.aqm, "reset_stats"):
+            self.aqm.reset_stats()
+        elif hasattr(self.aqm, "reset"):
+            self.aqm.reset()
         if self.spill_target is not None:
             self.spill_target.reset_stats()
 

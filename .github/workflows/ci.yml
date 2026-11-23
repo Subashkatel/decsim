@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-type:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint & type-check dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.24" ruff mypy
+      - name: Ruff format, lint & dependency-graph check
+        run: bash tools/check.sh
+      - name: Strict static type check (mypy)
+        run: mypy decsim
+
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+            sanitize: false
+          - os: ubuntu-latest
+            python-version: "3.12"
+            sanitize: false
+          - os: ubuntu-latest
+            python-version: "3.13"
+            sanitize: true
+          - os: macos-latest
+            python-version: "3.12"
+            sanitize: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install editable package with CPython extension
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[run,dev]"
+      - name: Verify lazy imports
+        run: |
+          python -c "
+          import sys, decsim, decsim.viz, decsim.timing, decsim.cli
+          eager = [m for m in ('matplotlib','pymatching','ldpc','scipy','stim','sinter') if m in sys.modules]
+          assert not eager, f'Unexpected eager imports: {eager}'
+          "
+      - name: Run self-validation
+        run: decsim validate
+      - name: Run pytest suite
+        run: pytest tests -q
+      - name: Run ASan/UBSan C kernel check (Linux)
+        if: ${{ matrix.sanitize }}
+        run: |
+          bash tools/build_union_find.sh --sanitize
+          DECSIM_UNION_FIND_LIBRARY="$PWD/decsim/decoders/union_find/union_find_sanitized.so" \
+            LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
+            ASAN_OPTIONS=detect_leaks=0 \
+            pytest tests/test_combinatorial_matrix.py -k "uf_cext or parity" -q
+
+  pkg-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build platform wheel (PEP 517 isolated)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build
+          python -m build --wheel --outdir dist/
+      - name: Verify platform wheel tag, py.typed, and native extension
+        run: |
+          python -c "
+          import glob, zipfile
+          wheels = glob.glob('dist/*.whl')
+          assert len(wheels) == 1, wheels
+          whl = wheels[0]
+          assert not whl.endswith('py3-none-any.whl'), f'Wheel must be platform-tagged: {whl}'
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          assert any(n.endswith('decsim/py.typed') for n in names), 'Missing py.typed'
+          assert any('_uf_cext' in n and n.endswith('.so') for n in names), 'Missing _uf_cext binary'
+          print('Verified wheel:', whl)
+          "
+      - name: Smoke-test installed wheel in clean environment
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install dist/*.whl "stim>=1.12" "pymatching>=2.1" "sinter>=1.12"
+          /tmp/wheel-smoke/bin/decsim validate

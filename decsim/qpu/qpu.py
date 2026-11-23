@@ -150,6 +150,8 @@ class QPU:
         self.stall_induced_flips = 0
         self.burst_rounds_injected = 0
         self.erasure_events = 0
+        if hasattr(self.magic_factory, "reset_stats"):
+            self.magic_factory.reset_stats()
 
     def get_zone(self, zone_name: str | None = None) -> Zone:
         """Return named zone or the first/default zone."""

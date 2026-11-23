@@ -304,8 +304,13 @@ class GpuKernelPipeline:
         self.decode_us = decode_us
         self.tx_us = tx_us
         self.jitter_ns = jitter_ns
-        self._rng = random.Random(seed)
+        self._seed = int(seed)
+        self._rng = random.Random(self._seed)
         self.clock = clock
+
+    def reset_stats(self) -> None:
+        """Reseed GPU jitter RNG for idempotent runs."""
+        self._rng = random.Random(self._seed)
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Return RX/fetch, dispatch+decode, and TX/writeback cycles with jitter."""

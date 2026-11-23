@@ -550,6 +550,12 @@ class HardwareTraceDecoder:
         self.misses: int = 0
         self._fallback_stream_id: str | None = None
 
+    def reset_stats(self) -> None:
+        """Reset replay hit/miss counters for idempotent runs."""
+        self.hits = 0
+        self.misses = 0
+        self._fallback_stream_id = None
+
     @staticmethod
     def _parse_bounds(row: dict[str, Any]) -> tuple[int, int, int, int] | None:
         keys = ("round_start", "round_end", "commit_start", "commit_end")

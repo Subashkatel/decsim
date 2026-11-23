@@ -7,7 +7,7 @@ name = "decsim"
 version = "3.0.0"
 description = "Discrete-event simulator and benchmarking suite for real-time hierarchical QEC decoding systems."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.24"]
 
@@ -21,13 +21,14 @@ bb-decoders = ["relay-bp", "tesseract-decoder"]
 test = ["pytest>=8.0", "sinter>=1.13", "qldpc", "ciw"]
 viz = ["matplotlib>=3.7"]
 yaml = ["pyyaml>=6.0"]
-dev = ["ruff>=0.6"]
+dev = ["ruff>=0.6", "mypy>=1.10"]
 
 [tool.setuptools.packages.find]
 include = ["decsim*"]
 
 [tool.setuptools.package-data]
-"decsim.decoders.union_find" = ["*.so", "*.c", "*.h"]
+"decsim" = ["py.typed"]
+"decsim.decoders.union_find" = ["*.c", "*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -35,7 +36,7 @@ addopts = "-q --tb=short"
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "D"]
@@ -45,6 +46,23 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["D"]
-"examples/**" = ["D"]
-"tools/**" = ["D"]
+"tests/*" = ["D"]
+"tools/*" = ["D"]
+"examples/*" = ["D"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["decsim"]
+reportUnnecessaryTypeIgnoreComment = "error"

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from decsim.observe import ShotReport
+    from decsim.interfaces import WindowManagerProtocol
+    from decsim.observe import PerfettoTraceObserver, ShotReport
+    from decsim.system import System
 
 _PRESET_CHOICES = (
     "single_tier",
@@ -36,9 +39,60 @@ def _cmd_list_suites(_args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclasses.dataclass(frozen=True)
+class _ConfigSystemFactory:
+    """Top-level picklable factory loading a declarative config for CLI sweeps."""
+
+    config_path: str
+    suite_id: str
+    seed: int
+    deadline_us: float | None
+    observer: PerfettoTraceObserver | None = None
+
+    def __call__(self) -> System:
+        from decsim.benchmarks import get_suite, load_system_config
+
+        suite = get_suite(self.suite_id)
+        _, sys_obj = load_system_config(
+            self.config_path,
+            qpu=suite.build_qpu(seed=self.seed),
+            deadline_us=self.deadline_us,
+        )
+        if self.observer is not None:
+            sys_obj.observers.append(self.observer)
+        return sys_obj
+
+
+@dataclasses.dataclass(frozen=True)
+class _PresetSystemFactory:
+    """Top-level picklable factory building a named preset for CLI sweeps."""
+
+    preset_name: str
+    suite_id: str
+    seed: int
+    deadline_us: float | None
+    commit_rounds: int
+    buffer_rounds: int
+    observer: PerfettoTraceObserver | None = None
+
+    def __call__(self) -> System:
+        from decsim.benchmarks import build_preset, get_suite
+
+        suite = get_suite(self.suite_id)
+        sys_obj = build_preset(
+            self.preset_name,
+            qpu=suite.build_qpu(seed=self.seed),
+            deadline_us=self.deadline_us,
+            commit_rounds=self.commit_rounds,
+            buffer_rounds=self.buffer_rounds,
+        )
+        if self.observer is not None:
+            sys_obj.observers.append(self.observer)
+        return sys_obj
+
+
 def _cmd_bench(args: argparse.Namespace) -> int:
     from decsim.benchmarks import (
-        build_preset,
         collect_streaming,
         get_suite,
         load_system_config,
@@ -49,7 +103,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         format_summary_table,
         to_dot,
     )
-    from decsim.system import System, Task
+    from decsim.system import Task
 
     suite = get_suite(args.suite)
     workload = suite.build_workload(distance=args.distance, rounds=args.rounds, p=args.p)
@@ -60,22 +114,16 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     if args.config:
         for cfg_path in args.config:
             name, _ = load_system_config(cfg_path)
-
-            def _make_cfg(
-                p: str = cfg_path,
-                obs: PerfettoTraceObserver | None = perfetto_obs,
-            ) -> System:
-                _, sys_obj = load_system_config(
-                    p, qpu=suite.build_qpu(seed=args.seed), deadline_us=deadline_us
-                )
-                if obs is not None:
-                    sys_obj.observers.append(obs)
-                return sys_obj
-
             tasks.append(
                 Task(
                     name=name,
-                    system_factory=_make_cfg,
+                    system_factory=_ConfigSystemFactory(
+                        config_path=cfg_path,
+                        suite_id=args.suite,
+                        seed=args.seed,
+                        deadline_us=deadline_us,
+                        observer=perfetto_obs,
+                    ),
                     workload=workload,
                     shots=args.shots,
                     seed=args.seed,
@@ -84,26 +132,18 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     else:
         presets = args.preset or ["single_tier", "two_tier"]
         for preset_name in presets:
-
-            def _make_pre(
-                pn: str = preset_name,
-                obs: PerfettoTraceObserver | None = perfetto_obs,
-            ) -> System:
-                sys_obj = build_preset(
-                    pn,
-                    qpu=suite.build_qpu(seed=args.seed),
-                    deadline_us=deadline_us,
-                    commit_rounds=args.commit_rounds,
-                    buffer_rounds=args.buffer_rounds,
-                )
-                if obs is not None:
-                    sys_obj.observers.append(obs)
-                return sys_obj
-
             tasks.append(
                 Task(
                     name=preset_name,
-                    system_factory=_make_pre,
+                    system_factory=_PresetSystemFactory(
+                        preset_name=preset_name,
+                        suite_id=args.suite,
+                        seed=args.seed,
+                        deadline_us=deadline_us,
+                        commit_rounds=args.commit_rounds,
+                        buffer_rounds=args.buffer_rounds,
+                        observer=perfetto_obs,
+                    ),
                     workload=workload,
                     shots=args.shots,
                     seed=args.seed,
@@ -117,6 +157,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         batch_shots=batch_shots,
         max_errors=args.max_errors,
         resume=args.resume,
+        num_workers=args.workers,
+        backend=args.backend,
     )
     rows = [(t.name, results[t.name]) for t in tasks]
     print(format_summary_table(rows))
@@ -259,8 +301,9 @@ def _cmd_trace_replay(args: argparse.Namespace) -> int:
     )
     shots = args.shots if args.shots is not None else int(bundle.manifest["shots"])
     total_r = bundle.workload.primary_patch.total_rounds
+    wm: WindowManagerProtocol
     if args.window_mode == "whole":
-        wm: object = SlidingWindow(commit_rounds=total_r, buffer_rounds=0)
+        wm = SlidingWindow(commit_rounds=total_r, buffer_rounds=0)
     elif args.window_mode == "parallel":
         wm = ParallelWindow(
             a_rounds=args.commit_rounds,
@@ -275,7 +318,7 @@ def _cmd_trace_replay(args: argparse.Namespace) -> int:
 
     sys_obj = System(
         hierarchy=DecodeHierarchy(tiers=[Tier(name="HW", decoder=hw_dec)]),
-        window_manager=wm,  # type: ignore[arg-type]
+        window_manager=wm,
         deadline_us=args.deadline_us,
     )
     rep = sys_obj.run(bundle.workload, shots=shots, precomputed_samples=bundle.samples)
@@ -727,6 +770,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--buffer-rounds", type=int, default=3)
     p_bench.add_argument("--deadline-us", type=float, default=None)
     p_bench.add_argument("--seed", type=int, default=0)
+    p_bench.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel worker count for batch execution (default: 1).",
+    )
+    p_bench.add_argument(
+        "--backend",
+        choices=("thread", "process"),
+        default="thread",
+        help="Worker pool backend when --workers > 1 (default: thread).",
+    )
     p_bench.add_argument("--out", default=None, help="JSONL checkpoint output filepath.")
     p_bench.add_argument("--resume", action="store_true", help="Resume from existing --out JSONL.")
     p_bench.add_argument("--perfetto", default=None, help="Export Perfetto JSON trace.")

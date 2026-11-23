@@ -58,6 +58,12 @@ class TailDrop:
     def reset(self) -> None:
         """Reset per-shot internal state (counters preserved)."""
 
+    def reset_stats(self) -> None:
+        """Reset cumulative drop/mark counters for idempotent runs."""
+        self.reset()
+        self.drops = 0
+        self.marks = 0
+
     def on_enqueue(
         self, item: Any, now: int, occupancy: int, capacity: int
     ) -> CongestionSignal | None:
@@ -117,7 +123,8 @@ class PIE:
         )
         self.ecn_threshold = ecn_threshold
         self.ecn_mode = ecn_mode
-        self._rng = np.random.default_rng(seed)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
 
         self.drop_prob: float = 0.0
         self.qdelay_old_ticks: float = 0.0
@@ -135,6 +142,14 @@ class PIE:
         self.current_qdelay_ticks = 0.0
         self.burst_allowance_ticks = self.max_burst_ticks
         self._last_update_tick = None
+
+    def reset_stats(self) -> None:
+        """Reset PIE state, cumulative counters, and RNG for idempotent runs."""
+        self.reset()
+        self._rng = np.random.default_rng(self._seed)
+        self.drops = 0
+        self.marks = 0
+        self.updates = 0
 
     def _scale_delta(self, delta: float) -> float:
         """RFC 8033 Sec. 4.2 auto-tuning scaling of probability step."""
@@ -156,10 +171,12 @@ class PIE:
     def update_probability(self, now: int, qdelay_ticks: float) -> float:
         """Run one RFC 8033 drop-probability update step."""
         self.current_qdelay_ticks = max(0.0, qdelay_ticks)
-        if self._last_update_tick is None:
+        first_update = self._last_update_tick is None
+        if first_update:
             self._last_update_tick = now
+        assert self._last_update_tick is not None
         elapsed = now - self._last_update_tick
-        if elapsed < self.t_update_ticks and self.updates > 0:
+        if elapsed < self.t_update_ticks and not first_update:
             return self.drop_prob
         self._last_update_tick = now
         self.updates += 1
@@ -276,6 +293,12 @@ class CoDel:
         self.count = 0
         self.last_count = 0
         self.dropping = False
+
+    def reset_stats(self) -> None:
+        """Reset CoDel state and cumulative drop/mark counters."""
+        self.reset()
+        self.drops = 0
+        self.marks = 0
 
     def _control_law(self, t: int) -> int:
         """RFC 8289 Sec. 4.3 control law: t + interval / sqrt(count)."""

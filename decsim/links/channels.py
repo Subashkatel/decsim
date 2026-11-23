@@ -545,6 +545,19 @@ class PacketReplication:
         for lane in self.lanes:
             lane.attach_engine(engine)
 
+    def reset_for_shot(self) -> None:
+        """Reset per-shot wire state across all replication lanes."""
+        for lane in self.lanes:
+            if hasattr(lane, "reset_for_shot"):
+                lane.reset_for_shot()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative stats and lane RNGs for idempotent runs."""
+        for lane in self.lanes:
+            if hasattr(lane, "reset_stats"):
+                lane.reset_stats()
+        self.stats = LinkStats()
+
     def send(
         self,
         item: TransferItem,
@@ -600,6 +613,25 @@ class MultiHopLink:
         for hop in self.hops:
             if hasattr(hop, "attach_engine"):
                 hop.attach_engine(engine)
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot state across every hop."""
+        for hop in self.hops:
+            if hasattr(hop, "reset_for_shot"):
+                hop.reset_for_shot()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative stats, RNGs, and transport state across every hop."""
+        for hop in self.hops:
+            if hasattr(hop, "reset_stats"):
+                hop.reset_stats()
+        self.stats = LinkStats()
+
+    def release_credit(self, now: int, count: int = 1) -> None:
+        """Forward credit release to any credit-controlled hops."""
+        for hop in self.hops:
+            if hasattr(hop, "release_credit"):
+                hop.release_credit(now, count)
 
     def send(
         self,

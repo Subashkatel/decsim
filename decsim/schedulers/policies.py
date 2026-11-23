@@ -77,6 +77,14 @@ class RoundRobin:
     def __init__(self) -> None:
         self._stream_order: collections.deque[Any] = collections.deque()
 
+    def reset_for_shot(self) -> None:
+        """Clear per-shot stream rotation order."""
+        self._stream_order.clear()
+
+    def reset_stats(self) -> None:
+        """Clear stream rotation order for idempotent runs."""
+        self._stream_order.clear()
+
     def pop_next(self, queue: list[QueueJob], now: int) -> QueueJob:
         """Pop the oldest job from the next stream in round-robin order."""
         del now

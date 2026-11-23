@@ -132,6 +132,11 @@ class FixedThreshold:
         self.decisions: int = 0
         self.escalations: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset cumulative decision and escalation counters."""
+        self.decisions = 0
+        self.escalations = 0
+
     def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
         """Return True when downstream escalation is warranted."""
         del job, now
@@ -308,6 +313,12 @@ class DeadlinePolicy:
         self.decisions: int = 0
         self.escalations: int = 0
         self.deadline_sheds: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset cumulative decision, escalation, and deadline-shed counters."""
+        self.decisions = 0
+        self.escalations = 0
+        self.deadline_sheds = 0
 
     def should_escalate(self, job: DecodeJob, result: DecodeResult, now: int) -> bool:
         """Escalate when L1 needs help and sufficient deadline slack remains."""

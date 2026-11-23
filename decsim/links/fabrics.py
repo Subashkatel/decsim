@@ -52,6 +52,11 @@ class Mesh2DFabric:
         """Clear per-shot node-busy timestamps between shots."""
         self._node_free.clear()
 
+    def reset_stats(self) -> None:
+        """Reset cumulative fabric stats and per-shot node clocks."""
+        self.reset_for_shot()
+        self.stats = LinkStats()
+
     def hop_count(self, src: tuple[int, int], dst: tuple[int, int]) -> int:
         """Manhattan hop distance between `src` and `dst` on the 2D mesh."""
         return abs(src[0] - dst[0]) + abs(src[1] - dst[1])
@@ -162,6 +167,11 @@ class DeconetTreeGridFabric:
     def reset_for_shot(self) -> None:
         """Clear per-shot node-busy timestamps between shots."""
         self._node_free.clear()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative fabric stats and per-shot node clocks."""
+        self.reset_for_shot()
+        self.stats = LinkStats()
 
     def hop_count(self, src: tuple[int, int], dst: tuple[int, int]) -> tuple[int, int]:
         """Return `(grid_hops, tree_hops)` between `src` and `dst`."""

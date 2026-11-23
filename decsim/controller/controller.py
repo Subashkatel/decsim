@@ -34,7 +34,17 @@ class Digitizer:
         self.packets_digitized += 1
         ready = max(now, packet.t_ready_ticks) + self.adc_latency_ticks
         bits = packet.size_bits * (1 + self.soft_iq_bits)
-        out = dataclasses.replace(packet, t_ready_ticks=ready, size_bits=bits)
+        out = SyndromePacket(
+            block_id=packet.block_id,
+            round_idx=packet.round_idx,
+            t_ready_ticks=ready,
+            detectors=packet.detectors,
+            size_bits=bits,
+            erasure_flags=packet.erasure_flags,
+            leakage_flags=packet.leakage_flags,
+            soft_iq=packet.soft_iq,
+            is_final_round=packet.is_final_round,
+        )
         return out, ready
 
 
@@ -67,7 +77,18 @@ class EventFormer:
         self.events_formed += 1
         ready = max(now, packet.t_ready_ticks) + self.xor_latency_ticks
         if self.already_detection_events:
-            return dataclasses.replace(packet, t_ready_ticks=ready), ready
+            out = SyndromePacket(
+                block_id=packet.block_id,
+                round_idx=packet.round_idx,
+                t_ready_ticks=ready,
+                detectors=packet.detectors,
+                size_bits=packet.size_bits,
+                erasure_flags=packet.erasure_flags,
+                leakage_flags=packet.leakage_flags,
+                soft_iq=packet.soft_iq,
+                is_final_round=packet.is_final_round,
+            )
+            return out, ready
 
         raw = np.asarray(packet.detectors, dtype=np.uint8)
         prev = self._prev_meas.get(packet.block_id)
@@ -82,7 +103,18 @@ class EventFormer:
             self._prev_meas.popitem(last=False)
             self.history_evictions += 1
 
-        return dataclasses.replace(packet, detectors=det, t_ready_ticks=ready), ready
+        out = SyndromePacket(
+            block_id=packet.block_id,
+            round_idx=packet.round_idx,
+            t_ready_ticks=ready,
+            detectors=det,
+            size_bits=packet.size_bits,
+            erasure_flags=packet.erasure_flags,
+            leakage_flags=packet.leakage_flags,
+            soft_iq=packet.soft_iq,
+            is_final_round=packet.is_final_round,
+        )
+        return out, ready
 
     def reset(self) -> None:
         """Clear previous-round measurement state between shots."""
@@ -188,4 +220,5 @@ class Controller:
         self.digitizer.packets_digitized = 0
         self.event_former.events_formed = 0
         self.event_former.history_evictions = 0
+        self.packer._seq = 0
         self.pulse_gen.pulses_emitted = 0

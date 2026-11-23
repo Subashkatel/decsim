@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import scipy.sparse
 
-from decsim.decoders.union_find.binding import decode_union_find
+from decsim.decoders.union_find.binding import decode_union_find_checked
 from decsim.dem.model import WindowErrorModel
 from decsim.engine import ns_to_ticks
 from decsim.interfaces import DecodeJob, DecodeResult, EdgeWeightOverlay, SoftConfidence
@@ -28,6 +28,14 @@ class _ModelLruCache:
     def __init__(self, maxsize: int = 256) -> None:
         self._maxsize = max(1, int(maxsize))
         self._store: collections.OrderedDict[str, Any] = collections.OrderedDict()
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Drop non-picklable C++ matcher objects (PyMatching, LDPC, Tesseract) on pickle
+        return {"_maxsize": self._maxsize}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._maxsize = int(state.get("_maxsize", 256))
+        self._store = collections.OrderedDict()
 
     def get(self, model: WindowErrorModel) -> Any | None:
         key = model.content_digest()
@@ -74,16 +82,20 @@ class UnionFindDecoder:
                 (int(i), max(0.0, float(pw[i]))) for i in range(min(pw.size, model.fault_count))
             )
             overlay = EdgeWeightOverlay(edge_weight_overrides=overrides)
-        selected, evidence = decode_union_find(
+        selected, evidence, c_conv = decode_union_find_checked(
             model,
             job.syndrome,
             weight_step=self.weight_step,
             overlay=overlay,
             uniform_weights=self.uniform_weights and job.prior_weights is None,
+            check_residual=bool(model.is_graphlike),
         )
-        syn_u8 = np.asarray(job.syndrome, dtype=np.uint8)
-        residual = (syn_u8 ^ ((model.check_matrix @ selected) % 2)) & 1
-        converged = not bool(residual.any())
+        if c_conv is None:
+            syn_u8 = np.asarray(job.syndrome, dtype=np.uint8)
+            residual = (syn_u8 ^ ((model.check_matrix @ selected) % 2)) & 1
+            converged = not bool(residual.any())
+        else:
+            converged = c_conv
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -106,7 +118,9 @@ class PyMatchingDecoder:
         self.correlated = correlated
         self._cache = _ModelLruCache()
 
-    def _compile(self, model: WindowErrorModel, weights: np.ndarray):
+    def _compile(
+        self, model: WindowErrorModel, weights: np.ndarray
+    ) -> tuple[Any, Any | None, np.ndarray]:
         pm = importlib.import_module("pymatching")
         check = model.check_matrix.copy()
         plain = pm.Matching.from_check_matrix(

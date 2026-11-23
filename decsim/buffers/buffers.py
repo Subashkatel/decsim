@@ -274,11 +274,11 @@ class SyndromeBuffer:
         if notify_aqm:
             sig = self.aqm.on_dequeue(unit, t, enq_tick, len(self._entries))
             if sig is not None:
-                self.signals.append(sig)
+                # Release occurs AFTER decode; only ECN telemetry applies here
+                # (AQM drops happen strictly at enqueue or pre-decode dequeue).
                 if sig.kind == "ecn_mark":
+                    self.signals.append(sig)
                     self.stats.ecn_marks += 1
-                elif sig.kind == "drop":
-                    self.stats.writes_dropped += 1
 
     def contains(self, unit_key: tuple[Any, ...]) -> bool:
         """Return True if `unit_key` is currently stored."""

@@ -73,6 +73,7 @@ class Channel:
         self.thermal_domain = thermal_domain or ThermalDomain()
         self.evidence = evidence
         self.name = name
+        self._seed = seed
         self._rng = np.random.default_rng(seed)
 
         self._tx_free_at: int = 0
@@ -83,6 +84,17 @@ class Channel:
         """Bind this channel to a discrete-event Engine and reset wire clock."""
         self.engine = engine
         self._tx_free_at = 0
+
+    def reset_for_shot(self) -> None:
+        """Reset per-shot serialization clock and warmup state between shots."""
+        self._tx_free_at = 0
+        self._warmed_up = self.warmup_ticks == 0
+
+    def reset_stats(self) -> None:
+        """Reset cumulative stats, RNG, and wire state for idempotent runs."""
+        self.reset_for_shot()
+        self._rng = np.random.default_rng(self._seed)
+        self.stats = LinkStats()
 
     def serialization_ticks(self, total_bits: int) -> int:
         """Exact serialization time for `total_bits` at `bandwidth_bps`."""
@@ -175,7 +187,13 @@ class CreditChannel:
         """Reset per-shot credits and pending queue between shots."""
         self.available_credits = self.max_credits
         self._pending.clear()
-        self.channel._tx_free_at = 0
+        self.channel.reset_for_shot()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative credit/link stats and queues for idempotent runs."""
+        self.available_credits = self.max_credits
+        self._pending.clear()
+        self.channel.reset_stats()
 
     def send(
         self,
@@ -277,7 +295,7 @@ class ReliableChannel:
 
     def reset_for_shot(self) -> None:
         """Reset per-shot PSN / in-flight state while keeping cumulative stats."""
-        self._phy._tx_free_at = 0
+        self._phy.reset_for_shot()
         self._next_psn = 0
         self._expected_rx_psn = 0
         self._acked_psn = -1
@@ -285,6 +303,14 @@ class ReliableChannel:
         self._send_queue.clear()
         self._rtx_epoch = 0
         self._gbn_guard_until = -1
+
+    def reset_stats(self) -> None:
+        """Reset cumulative stats, RNG, and transport state for idempotent runs."""
+        self.reset_for_shot()
+        self._phy.reset_stats()
+        self.stats = LinkStats()
+        self.nak_count = 0
+        self.window_stalls = 0
 
     def send(
         self,

@@ -12,7 +12,9 @@ decoding (2506.09936; 2511.05465).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
+from collections.abc import Callable
 
 import numpy as np
 import scipy.sparse
@@ -63,17 +65,63 @@ class WindowErrorModel:
     owned_seam_detectors: tuple[tuple[int, ...], ...] = ()
     correlated_errors: tuple[tuple[float, tuple[int, ...]], ...] = ()
     past_seam_fault_mask: np.ndarray | None = None
+    pin_past_face: bool = False
+    pin_future_face: bool = False
     _half_ticks_cache: dict[float, np.ndarray] = dataclasses.field(
         default_factory=dict, repr=False, compare=False
     )
+    _digest_cache: list[str] = dataclasses.field(default_factory=list, repr=False, compare=False)
+    _corr_builder: Callable[[], tuple[tuple[float, tuple[int, ...]], ...]] | None = (
+        dataclasses.field(default=None, repr=False, compare=False)
+    )
+    _corr_cache: list[tuple[tuple[float, tuple[int, ...]], ...]] = dataclasses.field(
+        default_factory=list, repr=False, compare=False
+    )
 
-    def to_correlated_dem(self) -> stim.DetectorErrorModel:
+    def content_digest(self) -> str:
+        """Stable content hash for safe decoder caching (immune to GC `id()` reuse)."""
+        if self._digest_cache:
+            return self._digest_cache[0]
+        h = hashlib.blake2b(digest_size=16)
+        h.update(
+            f"{self.detector_count}:{self.observable_count}:{self.fault_count}:"
+            f"{self.round_start}:{self.round_end}:{self.commit_start}:{self.commit_end}:"
+            f"{int(self.pin_past_face)}:{int(self.pin_future_face)}".encode()
+        )
+        h.update(np.ascontiguousarray(self.global_detector_ids, dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(self.endpoint_a, dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(self.endpoint_b, dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(self.weights, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(self.owned_observable_matrix, dtype=np.uint8).tobytes())
+        h.update(np.ascontiguousarray(self.fault_is_owned, dtype=np.uint8).tobytes())
+        digest = h.hexdigest()
+        self._digest_cache.append(digest)
+        return digest
+
+    def _get_correlated_errors(self) -> tuple[tuple[float, tuple[int, ...]], ...]:
+        if self.correlated_errors:
+            return self.correlated_errors
+        if self._corr_cache:
+            return self._corr_cache[0]
+        if self._corr_builder is not None:
+            built = self._corr_builder()
+            self._corr_cache.append(built)
+            return built
+        return ()
+
+    def to_correlated_dem(
+        self,
+        *,
+        weights_override: np.ndarray | None = None,
+    ) -> stim.DetectorErrorModel:
         """Build a Stim DEM preserving `^`-separator hyperedge correlations.
 
         Each graphlike column `col` carries logical target `L{col}` so
         `pymatching.Matching.from_detector_error_model(..., enable_correlations=True)`
         returns the exact selected physical column bit-vector on two-pass Fowler
-        correlated decoding (Fowler arXiv:1310.0863).
+        correlated decoding (Fowler arXiv:1310.0863). When `weights_override` is
+        provided, overridden edges receive the corresponding channel probability
+        `1 / (1 + exp(w))` (supporting erasure overlays and posterior priors).
         """
         h_csc = self.check_matrix.tocsc()
         words: list[str] = []
@@ -83,22 +131,57 @@ class WindowErrorModel:
             toks.append(f"L{col}")
             words.append(" ".join(toks))
 
+        overridden: dict[int, float] = {}
+        if weights_override is not None:
+            w_arr = np.asarray(weights_override, dtype=np.float64)
+            if w_arr.shape != (self.fault_count,):
+                raise ValueError(f"weights_override shape {w_arr.shape} != ({self.fault_count},)")
+            diff = np.abs(w_arr - self.weights) > 1e-12
+            for c_idx in np.flatnonzero(diff):
+                c = int(c_idx)
+                wc = float(w_arr[c])
+                if not math.isfinite(wc):
+                    raise ValueError(f"non-finite weight override at edge {c}: {wc!r}")
+                wc_clamped = min(max(wc, -30.0), 30.0)
+                # PyMatching correlated DEM expects 0 < p <= 0.5 (w >= 0)
+                p_eff = min(max(1.0 / (1.0 + math.exp(wc_clamped)), 1e-12), 0.5)
+                overridden[c] = p_eff
+
+        corr_errs = self._get_correlated_errors()
         lines: list[str] = []
-        if self.correlated_errors:
+        if corr_errs:
             covered: set[int] = set()
-            for prob, cols in self.correlated_errors:
-                p_c = min(max(float(prob), 1e-12), 1.0 - 1e-12)
-                targets = " ^ ".join(words[c] for c in cols if 0 <= c < self.fault_count)
+            for prob, cols in corr_errs:
+                valid_cols = [c for c in cols if 0 <= c < self.fault_count]
+                if not valid_cols:
+                    continue
+                if len(valid_cols) == 1 and valid_cols[0] in overridden:
+                    # Single-edge mechanism overridden: emit exact overridden prob below
+                    continue
+                p_c = min(max(float(prob), 1e-12), 0.5)
+                if overridden and any(c in overridden for c in valid_cols):
+                    # Scale multi-edge hyperedge downward if any component became less likely
+                    ratios = [
+                        overridden[c] / max(1e-12, float(self.priors[c]))
+                        for c in valid_cols
+                        if c in overridden and overridden[c] < float(self.priors[c])
+                    ]
+                    if ratios:
+                        p_c = min(max(p_c * min(ratios), 1e-12), 0.5)
+                targets = " ^ ".join(words[c] for c in valid_cols)
                 if targets:
                     lines.append(f"error({p_c!r}) {targets}")
-                    covered.update(cols)
+                    covered.update(valid_cols)
             for col in range(self.fault_count):
-                if col not in covered and words[col]:
-                    p_c = min(max(float(self.priors[col]), 1e-12), 1.0 - 1e-12)
+                if col in overridden and words[col]:
+                    lines.append(f"error({overridden[col]!r}) {words[col]}")
+                elif col not in covered and words[col]:
+                    p_c = min(max(float(self.priors[col]), 1e-12), 0.5)
                     lines.append(f"error({p_c!r}) {words[col]}")
         else:
             for col in range(self.fault_count):
-                p_c = min(max(float(self.priors[col]), 1e-12), 1.0 - 1e-12)
+                p_raw = overridden[col] if col in overridden else float(self.priors[col])
+                p_c = min(max(p_raw, 1e-12), 0.5)
                 lines.append(f"error({p_c!r}) {words[col]}")
 
         if self.detector_count > 0:
@@ -149,33 +232,49 @@ class WindowErrorModel:
         Matches Huang, Newman & Brown (2004.04693) integer edge lengths in exact
         rational arithmetic: `0` for `w <= 0`, otherwise `2 * max(1, round_half_up(w / step))`.
         """
-        if weight_step <= 0:
-            raise ValueError(f"weight_step must be > 0, got {weight_step}")
+        if not math.isfinite(weight_step) or weight_step <= 0:
+            raise ValueError(f"weight_step must be finite and > 0, got {weight_step}")
         has_overlay = overlay is not None and bool(
             overlay.zero_weight_edges or overlay.edge_weight_overrides
         )
         ws = float(weight_step)
-        if not has_overlay:
-            cached = self._half_ticks_cache.get(ws)
-            if cached is not None:
-                return cached
-        w = self.apply_overlay(overlay)
-        step_num, step_den = ws.as_integer_ratio()
-        out = np.empty(w.shape[0], dtype=np.int64)
-        for i, val in enumerate(w):
-            fv = float(val)
+        max_ticks = 1 << 40  # keeps 2 * ticks safely below int64_t overflow in cluster_gap.c
+
+        def _quantize_scalar(fv: float, step_num: int, step_den: int) -> int:
+            if not math.isfinite(fv):
+                raise ValueError(f"edge weight must be finite, got {fv!r}")
             if fv <= 0.0:
-                out[i] = 0
-                continue
+                return 0
             w_num, w_den = fv.as_integer_ratio()
             num = w_num * step_den
             den = w_den * step_num
             whole, rem = divmod(num, den)
             ticks = whole + (1 if 2 * rem >= den else 0)
-            out[i] = 2 * max(1, ticks)
+            return 2 * min(max_ticks, max(1, ticks))
+
+        base = self._half_ticks_cache.get(ws)
+        if base is None:
+            step_num, step_den = ws.as_integer_ratio()
+            base_arr = np.empty(self.weights.shape[0], dtype=np.int64)
+            for i, val in enumerate(self.weights):
+                base_arr[i] = _quantize_scalar(float(val), step_num, step_den)
+            base_arr.setflags(write=False)
+            self._half_ticks_cache[ws] = base_arr
+            base = base_arr
+
         if not has_overlay:
-            out.setflags(write=False)
-            self._half_ticks_cache[ws] = out
+            return base
+
+        # Fast O(|overlay|) path: copy cached base lengths and update only touched edges
+        assert overlay is not None
+        out = base.copy()
+        step_num, step_den = ws.as_integer_ratio()
+        for idx in overlay.zero_weight_edges:
+            if 0 <= idx < self.fault_count:
+                out[idx] = 0
+        for idx, new_w in overlay.edge_weight_overrides:
+            if 0 <= idx < self.fault_count:
+                out[idx] = _quantize_scalar(float(new_w), step_num, step_den)
         return out
 
     def owned_observable_row(self, observable_index: int = 0) -> np.ndarray:
@@ -233,7 +332,39 @@ class FaultCatalog:
             round_count=round_count,
         )
         self.round_count = int(self.detector_rounds.max()) + 1 if self.detector_count else 0
+        self._det_rounds_list: list[int] = self.detector_rounds.tolist()
+        self._round_det_indices: list[tuple[int, ...]] = []
+        by_round: list[list[int]] = [[] for _ in range(self.round_count)]
+        for det_id, r_idx in enumerate(self._det_rounds_list):
+            if 0 <= r_idx < self.round_count:
+                by_round[r_idx].append(det_id)
+        self._round_det_indices = [tuple(xs) for xs in by_round]
         self.faults, self.hyperedges = _parse_dem_faults(self.dem, self.detector_rounds)
+        # Pre-index faults and hyperedges by round_min for O(window) slicing on large d
+        self._faults_by_rmin: list[list[FaultMechanism]] = [[] for _ in range(self.round_count)]
+        max_f_span = 0
+        for f in self.faults:
+            if 0 <= f.round_min < self.round_count:
+                self._faults_by_rmin[f.round_min].append(f)
+            span = f.round_max - f.round_min
+            if span > max_f_span:
+                max_f_span = span
+        self._max_fault_span = max_f_span
+
+        self._hyperedges_by_rmin: list[list[tuple[float, tuple[FaultMechanism, ...]]]] = [
+            [] for _ in range(self.round_count)
+        ]
+        max_h_span = 0
+        for h_entry in self.hyperedges:
+            comps = h_entry[1]
+            r_lo = min(c.round_min for c in comps)
+            r_hi = max(c.round_max for c in comps)
+            if 0 <= r_lo < self.round_count:
+                self._hyperedges_by_rmin[r_lo].append(h_entry)
+            span = r_hi - r_lo
+            if span > max_h_span:
+                max_h_span = span
+        self._max_hyper_span = max_h_span
         self._window_cache: dict[tuple[int, int, int, int, bool, bool, bool], WindowErrorModel] = {}
 
     def full_window(self) -> WindowErrorModel:
@@ -252,7 +383,9 @@ class FaultCatalog:
 
     def round_detector_indices(self, round_idx: int) -> tuple[int, ...]:
         """Return global detector indices belonging to `round_idx`."""
-        return tuple(int(i) for i in np.nonzero(self.detector_rounds == round_idx)[0])
+        if 0 <= round_idx < len(self._round_det_indices):
+            return self._round_det_indices[round_idx]
+        return ()
 
     def slice_window(
         self,
@@ -304,7 +437,10 @@ class FaultCatalog:
         global_dets = np.nonzero(
             (self.detector_rounds >= round_start) & (self.detector_rounds < round_end)
         )[0].astype(np.int32)
-        det_map = {int(g): local for local, g in enumerate(global_dets)}
+        det_map = [-1] * self.detector_count
+        for local, g in enumerate(global_dets.tolist()):
+            det_map[g] = local
+        det_rounds = self._det_rounds_list
 
         # Merge distinct faults that collapse onto the same
         # (local_dets, obs, owned, seam_dets, is_past_seam) key via independent combination.
@@ -319,9 +455,31 @@ class FaultCatalog:
                 return None
             if pin_future_face and fault.round_max >= round_end:
                 return None
-            local_dets = tuple(sorted(det_map[d] for d in fault.detectors if d in det_map))
-            if not local_dets:
-                return None
+            dets = fault.detectors
+            if len(dets) == 2:
+                l0 = det_map[dets[0]]
+                l1 = det_map[dets[1]]
+                if l0 >= 0:
+                    if l1 >= 0:
+                        local_dets: tuple[int, ...] = (l0, l1) if l0 <= l1 else (l1, l0)
+                    else:
+                        local_dets = (l0,)
+                elif l1 >= 0:
+                    local_dets = (l1,)
+                else:
+                    return None
+            elif len(dets) == 1:
+                l0 = det_map[dets[0]]
+                if l0 < 0:
+                    return None
+                local_dets = (l0,)
+            else:
+                lds = [det_map[d] for d in dets if det_map[d] >= 0]
+                if not lds:
+                    return None
+                lds.sort()
+                local_dets = tuple(lds)
+
             if own_past_seam:
                 is_past_seam = fault.round_min < commit_start <= fault.round_max
                 owned = (commit_start <= fault.round_min < commit_end) or is_past_seam
@@ -331,60 +489,76 @@ class FaultCatalog:
             obs = fault.observables if owned else ()
             if owned:
                 if own_past_seam:
-                    seam_dets = tuple(
-                        sorted(
-                            d
-                            for d in fault.detectors
-                            if int(self.detector_rounds[d]) >= commit_end
-                            or int(self.detector_rounds[d]) < commit_start
+                    if fault.round_max >= commit_end or fault.round_min < commit_start:
+                        seam_dets = tuple(
+                            sorted(
+                                d
+                                for d in dets
+                                if det_rounds[d] >= commit_end or det_rounds[d] < commit_start
+                            )
                         )
-                    )
+                    else:
+                        seam_dets = ()
+                elif fault.round_max >= commit_end:
+                    seam_dets = tuple(sorted(d for d in dets if det_rounds[d] >= commit_end))
                 else:
-                    seam_dets = tuple(
-                        sorted(
-                            d for d in fault.detectors if int(self.detector_rounds[d]) >= commit_end
-                        )
-                    )
+                    seam_dets = ()
             else:
                 seam_dets = ()
             return (local_dets, obs, owned, seam_dets, is_past_seam)
 
-        for fault in self.faults:
-            mkey = _fault_mkey(fault)
-            if mkey is None:
-                continue
-            crosses_future = any(int(self.detector_rounds[d]) >= round_end for d in fault.detectors)
-            crosses_past = (not pin_past) and any(
-                int(self.detector_rounds[d]) < round_start for d in fault.detectors
-            )
-            crosses_buf = crosses_future or crosses_past
-            if mkey not in merged:
-                merged[mkey] = [fault.probability, crosses_buf]
-            else:
-                p_old = merged[mkey][0]
-                p_new = fault.probability
-                merged[mkey][0] = p_old * (1.0 - p_new) + p_new * (1.0 - p_old)
-                merged[mkey][1] = merged[mkey][1] or crosses_buf
+        rmin_lo = max(0, round_start) if pin_past else max(0, round_start - self._max_fault_span)
+        rmin_hi = min(self.round_count, round_end)
+        for r_bucket in range(rmin_lo, rmin_hi):
+            for fault in self._faults_by_rmin[r_bucket]:
+                if fault.round_max < round_start:
+                    continue
+                mkey = _fault_mkey(fault)
+                if mkey is None:
+                    continue
+                crosses_buf = (fault.round_max >= round_end) or (
+                    (not pin_past) and fault.round_min < round_start
+                )
+                entry = merged.get(mkey)
+                if entry is None:
+                    merged[mkey] = [fault.probability, crosses_buf]
+                else:
+                    p_old = entry[0]
+                    p_new = fault.probability
+                    entry[0] = p_old * (1.0 - p_new) + p_new * (1.0 - p_old)
+                    if crosses_buf:
+                        entry[1] = True
 
         mkey_to_col = {mkey: col for col, mkey in enumerate(merged)}
-        corr_merged: dict[tuple[int, ...], float] = {}
-        for h_prob, comps in self.hyperedges:
-            cols_list: list[int] = []
-            for comp in comps:
-                mk = _fault_mkey(comp)
-                if mk is not None:
-                    c_idx = mkey_to_col.get(mk)
-                    if c_idx is not None:
-                        cols_list.append(c_idx)
-            if not cols_list:
-                continue
-            ckey = tuple(sorted(set(cols_list)))
-            if ckey not in corr_merged:
-                corr_merged[ckey] = h_prob
-            else:
-                p_old = corr_merged[ckey]
-                corr_merged[ckey] = p_old * (1.0 - h_prob) + h_prob * (1.0 - p_old)
-        corr_errors = tuple((p_val, ckey) for ckey, p_val in corr_merged.items())
+        h_rmin_lo = max(0, round_start - self._max_hyper_span)
+        h_rmin_hi = min(self.round_count, round_end)
+
+        def _build_correlated_errors(
+            _mkey_to_col: dict[
+                tuple[tuple[int, ...], tuple[int, ...], bool, tuple[int, ...], bool], int
+            ] = mkey_to_col,
+            _lo: int = h_rmin_lo,
+            _hi: int = h_rmin_hi,
+        ) -> tuple[tuple[float, tuple[int, ...]], ...]:
+            corr_merged: dict[tuple[int, ...], float] = {}
+            for rb in range(_lo, _hi):
+                for h_prob, comps in self._hyperedges_by_rmin[rb]:
+                    cols_list: list[int] = []
+                    for comp in comps:
+                        mk = _fault_mkey(comp)
+                        if mk is not None:
+                            c_idx = _mkey_to_col.get(mk)
+                            if c_idx is not None:
+                                cols_list.append(c_idx)
+                    if not cols_list:
+                        continue
+                    ckey = tuple(sorted(set(cols_list)))
+                    p_old = corr_merged.get(ckey)
+                    if p_old is None:
+                        corr_merged[ckey] = h_prob
+                    else:
+                        corr_merged[ckey] = p_old * (1.0 - h_prob) + h_prob * (1.0 - p_old)
+            return tuple((p_val, ckey) for ckey, p_val in corr_merged.items())
 
         n_dets = len(global_dets)
         n_faults = len(merged)
@@ -458,8 +632,11 @@ class FaultCatalog:
             endpoint_b=ep_b,
             is_graphlike=graphlike,
             owned_seam_detectors=tuple(seam_table),
-            correlated_errors=corr_errors,
+            correlated_errors=(),
             past_seam_fault_mask=past_seam_mask,
+            pin_past_face=pin_past,
+            pin_future_face=bool(pin_future_face),
+            _corr_builder=_build_correlated_errors,
         )
         self._window_cache[key] = wm
         return wm

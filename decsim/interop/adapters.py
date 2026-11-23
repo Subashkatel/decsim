@@ -413,8 +413,8 @@ class SubprocessDecoder:
         if wm is not None:
             mid = _model_content_key(wm)
             req["model_id"] = mid
-            req["pin_past_face"] = bool(wm.round_start > 0 and wm.round_start == wm.commit_start)
-            req["pin_future_face"] = bool(wm.past_seam_fault_mask is not None)
+            req["pin_past_face"] = bool(wm.pin_past_face)
+            req["pin_future_face"] = bool(wm.pin_future_face)
             if self.send_dem and mid not in self._sent_models:
                 req["dem"] = _window_to_stim_dem_text(wm)
                 self._sent_models.add(mid)
@@ -532,6 +532,11 @@ class HardwareTraceDecoder:
             )
             flips = v[0]
             lat_ns = float(v[1])
+            if not math.isfinite(lat_ns) or lat_ns < 0.0:
+                raise ValueError(
+                    f"HardwareTraceDecoder {name!r} requires finite non-negative latency_ns, "
+                    f"got {lat_ns!r} for key {norm_k!r}"
+                )
             conv = bool(v[2])
             phys = v[3] if len(v) > 3 else None
             lit = v[4] if len(v) > 4 else None

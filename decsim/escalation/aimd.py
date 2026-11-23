@@ -41,12 +41,19 @@ class AimdController:
         if not (0.0 < beta < 1.0):
             raise ValueError(f"beta must be in (0, 1), got {beta!r}")
         self.rate = initial_rate
+        self._initial_rate = initial_rate
         self.alpha = alpha
         self.beta = beta
         self.min_rate = min_rate
         self.max_rate = max_rate
         self.increases: int = 0
         self.decreases: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset rate and AI/MD step counters to initial state."""
+        self.rate = self._initial_rate
+        self.increases = 0
+        self.decreases = 0
 
     def step(self, *, congested: bool) -> float:
         """Apply one AIMD update step and return the updated rate."""
@@ -90,6 +97,12 @@ class AimdThreshold:
         )
         self.decisions: int = 0
         self.escalations: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset AIMD threshold and decision counters for idempotent runs."""
+        self._ctrl.reset_stats()
+        self.decisions = 0
+        self.escalations = 0
 
     @property
     def threshold(self) -> float:

@@ -246,9 +246,9 @@ def cluster_gap_c(
     """Compute the Meister cluster gap (in nats) via cluster_gap.c.
 
     When `closes_buffer_boundary=True` (Mishima et al. 2605.14637 Sec. III-B2),
-    open boundary edges crossing into the unowned buffer region are excluded
-    from the quotient walk so the walk cannot shortcut through the future
-    buffer boundary.
+    buffer-boundary edges crossing into the unowned buffer region are excluded
+    from the quotient walk so the walk cannot shortcut through the future/past
+    time boundary.
     """
     if evidence.edge_count == 0 or not evidence.logical_parity.any():
         return math.inf

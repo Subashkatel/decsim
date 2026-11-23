@@ -173,20 +173,53 @@ class QPU:
             out.append(t)
         return out
 
-    def stall_idling_error_prob(self, stall_ticks: int, *, zone_name: str | None = None) -> float:
-        """Compute idling error probability `1 - exp(-gamma * stall_us)` during a stall."""
+    def stall_idling_error_prob(
+        self,
+        stall_ticks: int,
+        *,
+        zone_name: str | None = None,
+        distance: int | None = None,
+    ) -> float:
+        """Compute idling error probability during a barrier stall.
+
+        When `distance` is provided (>= 3), models the stalled logical patch
+        running `n_rounds = stall_us / round_us` idle QEC cycles, each with
+        code-suppressed logical error rate `p_L_round = min(0.5, 0.1 * (p_round / 0.01)^((d+1)/2))`
+        where `p_round = 1 - exp(-gamma * round_us)`. Larger code distances
+        therefore exponentially suppress stall idling decoherence.
+        When `distance is None`, returns raw single-qubit `1 - exp(-gamma * stall_us)`.
+        """
         if stall_ticks <= 0:
             return 0.0
         zone = self.get_zone(zone_name)
         stall_us = ticks_to_us(stall_ticks)
-        return -math.expm1(-zone.idling_rate_per_us * stall_us)
+        if distance is None or distance < 3:
+            return -math.expm1(-zone.idling_rate_per_us * stall_us)
+        if zone.idling_rate_per_us <= 0.0:
+            return 0.0
+        round_us = max(1e-6, ticks_to_us(zone.round_clock.round_duration_ticks(0)))
+        n_rounds = stall_us / round_us
+        p_round = -math.expm1(-zone.idling_rate_per_us * round_us)
+        p_th = 0.01
+        p_l_round = min(0.5, 0.1 * ((p_round / p_th) ** (0.5 * (int(distance) + 1))))
+        if p_l_round <= 0.0:
+            return 0.0
+        if p_l_round >= 0.5:
+            return 0.5
+        return 0.5 * (1.0 - (1.0 - 2.0 * p_l_round) ** n_rounds)
 
-    def apply_stall(self, stall_ticks: int, *, zone_name: str | None = None) -> bool:
+    def apply_stall(
+        self,
+        stall_ticks: int,
+        *,
+        zone_name: str | None = None,
+        distance: int | None = None,
+    ) -> bool:
         """Record a QPU barrier stall; return True if idling noise triggers a flip."""
         if stall_ticks <= 0:
             return False
         self.total_stall_ticks += stall_ticks
-        p_idle = self.stall_idling_error_prob(stall_ticks, zone_name=zone_name)
+        p_idle = self.stall_idling_error_prob(stall_ticks, zone_name=zone_name, distance=distance)
         if float(self._rng.random()) < p_idle:
             self.stall_induced_flips += 1
             return True

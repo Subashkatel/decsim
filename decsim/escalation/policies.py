@@ -180,10 +180,12 @@ class OnlineThreshold:
         if not (0.0 <= probe_rate <= 1.0):
             raise ValueError(f"probe_rate must be in [0, 1], got {probe_rate!r}")
         self.threshold = initial_threshold
+        self._initial_threshold = initial_threshold
         self.target_rate = min(target_rate, max_escalation_rate)
         self.max_escalation_rate = max_escalation_rate
         self.step_size = step_size
         self.probe_rate = probe_rate
+        self._seed = seed
         self._rng = np.random.default_rng(seed)
 
         self._recent_escalations: collections.deque[int] = collections.deque(
@@ -195,6 +197,18 @@ class OnlineThreshold:
         self.decisions: int = 0
         self.escalations: int = 0
         self.probes: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset dynamic threshold, IPW accumulators, and RNG for idempotent runs."""
+        self.threshold = self._initial_threshold
+        self._rng = np.random.default_rng(self._seed)
+        self._recent_escalations.clear()
+        self._ipw_num = 0.0
+        self._ipw_den = 0
+        self.last_propensity = 1.0
+        self.decisions = 0
+        self.escalations = 0
+        self.probes = 0
 
     @property
     def empirical_escalation_rate(self) -> float:
@@ -265,9 +279,12 @@ class OnlineThreshold:
         if escalate:
             self.escalations += 1
 
-        # Stochastic approximation update toward target_rate (excluding random probes)
+        # Stochastic approximation update toward target_rate (excluding random probes).
+        # When Theorem 1 rate-capped (`capped=True`), treat the suppressed demand as
+        # excess escalation so threshold is strictly pulled DOWN rather than raised.
         if not probed:
-            err = self.target_rate - (1.0 if escalate else 0.0)
+            observed = 1.0 if (escalate or capped) else 0.0
+            err = self.target_rate - observed
             self.threshold = max(0.0, self.threshold + self.step_size * err)
 
         return escalate

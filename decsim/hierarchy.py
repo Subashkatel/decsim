@@ -188,8 +188,16 @@ class DecoderPool:
         self._observed_evidence = None
         if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
             self.buffer.reset_stats()
+        if hasattr(self.scheduler, "reset_stats"):
+            self.scheduler.reset_stats()
 
-    def _finalize_result(self, job: DecodeJob, res: DecodeResult) -> DecodeResult:
+    def _finalize_result(
+        self,
+        job: DecodeJob,
+        res: DecodeResult,
+        *,
+        enforce_timeout: bool = True,
+    ) -> DecodeResult:
         """Attach confidence, timing, and timeout enforcement to a decoded `DecodeResult`."""
         # Compute confidence BEFORE timing so HeliosFpgaCycleModel sees
         # result.confidence.compute_ticks in StageCycles.confidence cleanly!
@@ -218,7 +226,11 @@ class DecoderPool:
         # Timeout enforcement (for timeout_fallback contracts):
         # Never return a decoded correction after a timeout (Part K loudness rule).
         timed_out = res.timed_out
-        if self.timeout_ticks is not None and service_ticks > self.timeout_ticks:
+        if (
+            enforce_timeout
+            and self.timeout_ticks is not None
+            and service_ticks > self.timeout_ticks
+        ):
             service_ticks = self.timeout_ticks
             timed_out = True
             self.timeouts += 1
@@ -238,7 +250,7 @@ class DecoderPool:
             tier_name=self.name,
         )
 
-    def _compute_result(self, job: DecodeJob) -> DecodeResult:
+    def _compute_result(self, job: DecodeJob, *, enforce_timeout: bool = True) -> DecodeResult:
         def _run_decode() -> DecodeResult:
             if self.predecoder is not None:
                 pre_res = self.predecoder.predecode(job)
@@ -251,9 +263,11 @@ class DecoderPool:
             res = self.timing.time_call(_run_decode)
         else:
             res = _run_decode()
-        return self._finalize_result(job, res)
+        return self._finalize_result(job, res, enforce_timeout=enforce_timeout)
 
-    def _compute_batch_results(self, jobs: Sequence[DecodeJob]) -> list[DecodeResult]:
+    def _compute_batch_results(
+        self, jobs: Sequence[DecodeJob], *, enforce_timeout: bool = True
+    ) -> list[DecodeResult]:
         """Decode a micro-batch via optional `decoder.decode_batch(jobs)` or per-job fallback."""
         if self.predecoder is None and hasattr(self.decoder, "decode_batch"):
             raw = list(self.decoder.decode_batch(list(jobs)))
@@ -261,8 +275,11 @@ class DecoderPool:
                 raise RuntimeError(
                     f"{self.name}: decode_batch returned {len(raw)} results for {len(jobs)} jobs"
                 )
-            return [self._finalize_result(j, r) for j, r in zip(jobs, raw, strict=True)]
-        return [self._compute_result(j) for j in jobs]
+            return [
+                self._finalize_result(j, r, enforce_timeout=enforce_timeout)
+                for j, r in zip(jobs, raw, strict=True)
+            ]
+        return [self._compute_result(j, enforce_timeout=enforce_timeout) for j in jobs]
 
     def _dropped_record(
         self, job: DecodeJob, jid: int, arrival_ticks: int, link_ticks: int
@@ -421,101 +438,114 @@ class DecoderPool:
     def _dispatch_batch_async(self, engine: Engine) -> None:
         """Execute formed micro-batches on idle units with deterministic batch timing."""
         for unit_idx in range(self.num_units):
-            if self._unit_busy[unit_idx]:
-                continue
-            if not self._batch_ready_batches:
-                break
-            batch = self._batch_ready_batches.popleft()
-            surviving: list[tuple[QueueJob, dict[str, Any]]] = []
-            max_read_ready = engine.now
-            for qjob in batch:
-                meta = self._async_meta.get(qjob.job_id)
-                if meta is None:
-                    continue
-                if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
-                    dropped, read_ready = _buf_dequeue_check(
-                        self.buffer, meta["unit_key"], engine.now
-                    )
-                    if dropped:
-                        self._async_meta.pop(qjob.job_id, None)
-                        meta["on_complete"](
-                            self._dropped_record(
-                                meta["job"],
-                                qjob.job_id,
-                                meta["arrival_ticks"],
-                                meta["link_ticks"],
-                            )
-                        )
-                        self._drain_stalled_async(engine)
+            while not self._unit_busy[unit_idx] and self._batch_ready_batches:
+                batch = self._batch_ready_batches.popleft()
+                surviving: list[tuple[QueueJob, dict[str, Any]]] = []
+                max_read_ready = engine.now
+                for qjob in batch:
+                    meta = self._async_meta.get(qjob.job_id)
+                    if meta is None:
                         continue
-                    if read_ready > max_read_ready:
-                        max_read_ready = read_ready
-                surviving.append((qjob, meta))
+                    if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
+                        dropped, read_ready = _buf_dequeue_check(
+                            self.buffer, meta["unit_key"], engine.now
+                        )
+                        if dropped:
+                            self._async_meta.pop(qjob.job_id, None)
+                            meta["on_complete"](
+                                self._dropped_record(
+                                    meta["job"],
+                                    qjob.job_id,
+                                    meta["arrival_ticks"],
+                                    meta["link_ticks"],
+                                )
+                            )
+                            self._drain_stalled_async(engine)
+                            continue
+                        if read_ready > max_read_ready:
+                            max_read_ready = read_ready
+                    surviving.append((qjob, meta))
 
-            if not surviving:
-                continue
+                if not surviving:
+                    continue
 
-            jobs_in_batch = [m["job"] for _, m in surviving]
-            results = self._compute_batch_results(jobs_in_batch)
-            if self.timing is not None and hasattr(self.timing, "estimate_batch"):
-                batch_sc = self.timing.estimate_batch(jobs_in_batch, results)
-                batch_svc = batch_sc.total_ticks()
-                self._observed_evidence = batch_sc.evidence
-            else:
-                batch_svc = sum(r.service_ticks for r in results)
-            batch_svc += max(0, max_read_ready - engine.now)
+                jobs_in_batch = [m["job"] for _, m in surviving]
+                # Enforce timeout against the actual batch service time after estimate_batch
+                results = self._compute_batch_results(jobs_in_batch, enforce_timeout=False)
+                if self.timing is not None and hasattr(self.timing, "estimate_batch"):
+                    batch_sc = self.timing.estimate_batch(jobs_in_batch, results)
+                    batch_svc = batch_sc.total_ticks()
+                    self._observed_evidence = batch_sc.evidence
+                else:
+                    batch_svc = sum(r.service_ticks for r in results)
 
-            start_t = engine.now
-            self._unit_busy[unit_idx] = True
-            self.total_busy_ticks += batch_svc
+                if self.timeout_ticks is not None and batch_svc > self.timeout_ticks:
+                    batch_svc = self.timeout_ticks
+                    self.timeouts += len(results)
+                    results = [
+                        dataclasses.replace(
+                            r,
+                            logical_flips=tuple(0 for _ in r.logical_flips),
+                            physical_edges=None,
+                            converged=False,
+                            timed_out=True,
+                            service_ticks=batch_svc,
+                        )
+                        for r in results
+                    ]
 
-            def _on_batch_done(
-                u_idx: int = unit_idx,
-                items: list[tuple[QueueJob, dict[str, Any]]] = surviving,
-                res_list: list[DecodeResult] = results,
-                svc_t: int = batch_svc,
-                st_t: int = start_t,
-            ) -> None:
-                self._unit_busy[u_idx] = False
-                finish = engine.now
-                self.batches_executed += 1
-                self.total_batch_jobs += len(items)
-                recs_and_cbs: list[
-                    tuple[Callable[[TierExecutionRecord], None], TierExecutionRecord]
-                ] = []
-                for (qj, m), res in zip(items, res_list, strict=True):
-                    self._async_meta.pop(qj.job_id, None)
-                    if self.buffer is not None and _buf_contains(self.buffer, m["unit_key"]):
-                        _buf_release(self.buffer, m["unit_key"], finish, notify_aqm=False)
-                    final_res = dataclasses.replace(res, service_ticks=svc_t)
-                    self.jobs_executed += 1
-                    self.service_samples_us.append(ticks_to_us(svc_t))
-                    # Charge real batch-formation wait + pool queueing wait into queue_wait_ticks!
-                    total_q_wait = max(0, (finish - int(m["arrival_ticks"])) - svc_t)
-                    rec = TierExecutionRecord(
-                        tier_name=self.name,
-                        job_id=qj.job_id,
-                        arrival_ticks=int(m["arrival_ticks"]),
-                        start_ticks=st_t,
-                        finish_ticks=finish,
-                        queue_wait_ticks=total_q_wait,
-                        service_ticks=svc_t,
-                        link_ticks=int(m["link_ticks"]),
-                        dropped=False,
-                        result=final_res,
-                        escalated=False,
-                    )
-                    recs_and_cbs.append((m["on_complete"], rec))
-                self._drain_stalled_async(engine)
-                for cb, rec in recs_and_cbs:
-                    cb(rec)
-                self._dispatch_async(engine)
+                read_wait = max(0, max_read_ready - engine.now)
+                start_t = engine.now + read_wait
+                self._unit_busy[unit_idx] = True
+                self.total_busy_ticks += batch_svc
 
-            engine.schedule_in(
-                max(0, batch_svc),
-                _on_batch_done,
-                label=f"{self.name}:u{unit_idx}:batch({len(surviving)})",
-            )
+                def _on_batch_done(
+                    u_idx: int = unit_idx,
+                    items: list[tuple[QueueJob, dict[str, Any]]] = surviving,
+                    res_list: list[DecodeResult] = results,
+                    svc_t: int = batch_svc,
+                    st_t: int = start_t,
+                ) -> None:
+                    self._unit_busy[u_idx] = False
+                    finish = engine.now
+                    self.batches_executed += 1
+                    self.total_batch_jobs += len(items)
+                    recs_and_cbs: list[
+                        tuple[Callable[[TierExecutionRecord], None], TierExecutionRecord]
+                    ] = []
+                    for (qj, m), res in zip(items, res_list, strict=True):
+                        self._async_meta.pop(qj.job_id, None)
+                        if self.buffer is not None and _buf_contains(self.buffer, m["unit_key"]):
+                            _buf_release(self.buffer, m["unit_key"], finish, notify_aqm=False)
+                        final_res = dataclasses.replace(res, service_ticks=svc_t)
+                        self.jobs_executed += 1
+                        self.service_samples_us.append(ticks_to_us(svc_t))
+                        # Charge batch-formation wait + pool queueing + buffer read-port wait!
+                        total_q_wait = max(0, (finish - int(m["arrival_ticks"])) - svc_t)
+                        rec = TierExecutionRecord(
+                            tier_name=self.name,
+                            job_id=qj.job_id,
+                            arrival_ticks=int(m["arrival_ticks"]),
+                            start_ticks=st_t,
+                            finish_ticks=finish,
+                            queue_wait_ticks=total_q_wait,
+                            service_ticks=svc_t,
+                            link_ticks=int(m["link_ticks"]),
+                            dropped=False,
+                            result=final_res,
+                            escalated=False,
+                        )
+                        recs_and_cbs.append((m["on_complete"], rec))
+                    self._drain_stalled_async(engine)
+                    for cb, rec in recs_and_cbs:
+                        cb(rec)
+                    self._dispatch_async(engine)
+
+                engine.schedule_in(
+                    max(0, batch_svc + read_wait),
+                    _on_batch_done,
+                    label=f"{self.name}:u{unit_idx}:batch({len(surviving)})",
+                )
 
     def _dispatch_async(self, engine: Engine) -> None:
         if self.max_batch_size > 1:
@@ -524,51 +554,21 @@ class DecoderPool:
         is_ws = hasattr(self.scheduler, "pop_for_worker")
         is_preempt = hasattr(self.scheduler, "slice_service")
 
-        for unit_idx in range(self.num_units):
-            if self._unit_busy[unit_idx]:
-                continue
-            if is_ws:
-                qjob = self.scheduler.pop_for_worker(unit_idx)
-                if qjob is None:
-                    continue
-            else:
-                if not self._ready_q:
-                    break
-                qjob = self.scheduler.pop_next(self._ready_q, engine.now)
-
-            meta = self._async_meta.get(qjob.job_id)
-            if meta is None:
-                continue
-
-            if meta["result"] is None:
-                read_ready = engine.now
-                if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
-                    dropped, read_ready = _buf_dequeue_check(
-                        self.buffer, meta["unit_key"], engine.now
-                    )
-                    if dropped:
-                        self._async_meta.pop(qjob.job_id, None)
-                        meta["on_complete"](
-                            self._dropped_record(
-                                meta["job"],
-                                qjob.job_id,
-                                meta["arrival_ticks"],
-                                meta["link_ticks"],
-                            )
-                        )
-                        self._drain_stalled_async(engine)
-                        continue
-                res = self._compute_result(meta["job"])
-                meta["result"] = res
-                meta["remaining"] = res.service_ticks + max(0, read_ready - engine.now)
-                meta["first_start"] = engine.now
-
+        def _launch_slice(unit_idx: int, qjob: QueueJob, meta: dict[str, Any]) -> None:
             self._unit_busy[unit_idx] = True
             rem = int(meta["remaining"])
+            read_wait = int(meta.get("pending_read_wait", 0))
+            meta["pending_read_wait"] = 0
             if is_preempt and rem > 0:
-                run_t, left_t, preempted = self.scheduler.slice_service(rem)
+                quantum = int(getattr(self.scheduler, "quantum_ticks", rem))
+                if rem > quantum:
+                    run_t = quantum
+                    left_t = rem - quantum
+                else:
+                    run_t = rem
+                    left_t = 0
             else:
-                run_t, left_t, preempted = rem, 0, False
+                run_t, left_t = rem, 0
 
             meta["total_service"] += run_t
             self.total_busy_ticks += run_t
@@ -578,18 +578,41 @@ class DecoderPool:
                 qj: QueueJob = qjob,
                 m: dict[str, Any] = meta,
                 left: int = left_t,
-                was_pre: bool = preempted,
             ) -> None:
-                self._unit_busy[u_idx] = False
-                if was_pre and left > 0:
+                if is_preempt and left > 0:
                     m["remaining"] = left
-                    if is_ws:
-                        self.scheduler.enqueue_for_worker(u_idx, qj)
+                    has_waiting = (
+                        any(bool(q) for q in getattr(self.scheduler, "_queues", ()))
+                        if is_ws
+                        else bool(self._ready_q)
+                    )
+                    if not has_waiting:
+                        # No competing job arrived during this quantum: continue at 0 overhead
+                        _launch_slice(u_idx, qj, m)
+                        return
+                    # Competing job is waiting: perform real Shinjuku context switch & yield
+                    ov = int(getattr(self.scheduler, "preempt_overhead_ticks", 0))
+                    self.scheduler.preemptions = int(getattr(self.scheduler, "preemptions", 0)) + 1
+                    m["total_service"] += ov
+                    self.total_busy_ticks += ov
+
+                    def _after_yield() -> None:
+                        self._unit_busy[u_idx] = False
+                        if is_ws:
+                            self.scheduler.enqueue_for_worker(u_idx, qj)
+                        else:
+                            self._ready_q.append(qj)
+                        self._dispatch_async(engine)
+
+                    if ov > 0:
+                        engine.schedule_in(
+                            ov, _after_yield, label=f"{self.name}:u{u_idx}:preempt:{qj.job_id}"
+                        )
                     else:
-                        self._ready_q.append(qj)
-                    self._dispatch_async(engine)
+                        _after_yield()
                     return
 
+                self._unit_busy[u_idx] = False
                 finish = engine.now
                 self._async_meta.pop(qj.job_id, None)
                 if self.buffer is not None and _buf_contains(self.buffer, m["unit_key"]):
@@ -600,7 +623,7 @@ class DecoderPool:
                 final_res = dataclasses.replace(m["result"], service_ticks=svc_total)
                 self.jobs_executed += 1
                 self.service_samples_us.append(ticks_to_us(svc_total))
-                # Include both initial queue wait AND inter-slice preemption wait!
+                # Include initial queue wait, buffer read-port wait, AND inter-slice preemption!
                 total_q_wait = max(0, (finish - int(m["arrival_ticks"])) - svc_total)
                 rec = TierExecutionRecord(
                     tier_name=self.name,
@@ -619,8 +642,52 @@ class DecoderPool:
                 self._dispatch_async(engine)
 
             engine.schedule_in(
-                max(0, run_t), _on_slice_done, label=f"{self.name}:u{unit_idx}:j{qjob.job_id}"
+                max(0, run_t + read_wait),
+                _on_slice_done,
+                label=f"{self.name}:u{unit_idx}:j{qjob.job_id}",
             )
+
+        for unit_idx in range(self.num_units):
+            while not self._unit_busy[unit_idx]:
+                if is_ws:
+                    qjob = self.scheduler.pop_for_worker(unit_idx)
+                    if qjob is None:
+                        break
+                else:
+                    if not self._ready_q:
+                        break
+                    qjob = self.scheduler.pop_next(self._ready_q, engine.now)
+
+                meta = self._async_meta.get(qjob.job_id)
+                if meta is None:
+                    continue
+
+                if meta["result"] is None:
+                    read_ready = engine.now
+                    if self.buffer is not None and _buf_contains(self.buffer, meta["unit_key"]):
+                        dropped, read_ready = _buf_dequeue_check(
+                            self.buffer, meta["unit_key"], engine.now
+                        )
+                        if dropped:
+                            self._async_meta.pop(qjob.job_id, None)
+                            meta["on_complete"](
+                                self._dropped_record(
+                                    meta["job"],
+                                    qjob.job_id,
+                                    meta["arrival_ticks"],
+                                    meta["link_ticks"],
+                                )
+                            )
+                            self._drain_stalled_async(engine)
+                            continue
+                    res = self._compute_result(meta["job"])
+                    read_wait = max(0, read_ready - engine.now)
+                    meta["result"] = res
+                    meta["remaining"] = res.service_ticks
+                    meta["pending_read_wait"] = read_wait
+                    meta["first_start"] = engine.now + read_wait
+
+                _launch_slice(unit_idx, qjob, meta)
 
     # ------------------------------------------------------------------
     # Synchronous Direct Helpers (for unit tests & standalone batch calls)
@@ -943,9 +1010,14 @@ class DecodeHierarchy:
             pool.reset_timing()
 
     def reset_run_stats(self) -> None:
-        """Reset cumulative telemetry across all tier pools for a fresh run."""
+        """Reset cumulative telemetry across all tier pools, policies & links for a fresh run."""
         for pool in self.pools.values():
             pool.reset_run_stats()
+        for edge in self.edges:
+            if edge.policy is not None and hasattr(edge.policy, "reset_stats"):
+                edge.policy.reset_stats()
+            if edge.link is not None and hasattr(edge.link, "reset_stats"):
+                edge.link.reset_stats()
 
     def attach_engine(self, engine: Engine) -> None:
         """Attach all inter-tier links to `engine` and reset per-shot link state."""
@@ -962,26 +1034,32 @@ class DecodeHierarchy:
             if edge.policy is not None and hasattr(edge.policy, "on_congestion"):
                 edge.policy.on_congestion(signal)
 
-    def _triggered_edges(
+    def _triggered_edges_with_probe(
         self, tier_name: str, job: DecodeJob, result: DecodeResult, now: int
-    ) -> list[TierEdge]:
+    ) -> list[tuple[TierEdge, bool]]:
         out_edges = self._adj.get(tier_name, [])
         if not out_edges:
             return []
-        triggered: list[TierEdge] = []
+        triggered: list[tuple[TierEdge, bool]] = []
         for edge in out_edges:
             if edge.contract == TierContract.TIMEOUT_FALLBACK:
                 if result.timed_out or not result.converged:
-                    triggered.append(edge)
+                    triggered.append((edge, False))
             elif edge.contract == TierContract.CODE_CONCATENATION:
-                triggered.append(edge)
+                triggered.append((edge, False))
             else:
                 pol = edge.policy if edge.policy is not None else FixedThreshold(threshold=0.0)
                 if pol.should_escalate(job, result, now):
-                    triggered.append(edge)
+                    was_probed = float(getattr(pol, "last_propensity", 1.0)) < 1.0
+                    triggered.append((edge, was_probed))
                 elif hasattr(pol, "observe_outcome"):
                     pol.observe_outcome(escalated=False, probed=False, disagreed=False)
         return triggered
+
+    def _triggered_edges(
+        self, tier_name: str, job: DecodeJob, result: DecodeResult, now: int
+    ) -> list[TierEdge]:
+        return [e for e, _ in self._triggered_edges_with_probe(tier_name, job, result, now)]
 
     @staticmethod
     def _transfer_over_link(
@@ -1206,16 +1284,18 @@ class DecodeHierarchy:
                 else:
                     self.notify_congestion(None)
 
-            triggered = (
+            triggered_pairs = (
                 []
                 if cur_rec.dropped
-                else self._triggered_edges(cur_tier, cur_job, cur_result, cur_rec.finish_ticks)
+                else self._triggered_edges_with_probe(
+                    cur_tier, cur_job, cur_result, cur_rec.finish_ticks
+                )
             )
-            will_escalate = bool(triggered)
+            will_escalate = bool(triggered_pairs)
             if is_entry and on_provisional is not None:
                 on_provisional(cur_rec, will_escalate)
 
-            if cur_rec.dropped or not triggered:
+            if cur_rec.dropped or not triggered_pairs:
                 _finish(
                     cur_tier, cur_job, cur_result, cur_rec.finish_ticks, dropped=cur_rec.dropped
                 )
@@ -1224,11 +1304,11 @@ class DecodeHierarchy:
             self.pools[cur_tier].escalations_out += 1
             cur_rec.escalated = True
 
-            first_group = triggered[0].race_group
+            first_group = triggered_pairs[0][0].race_group
             racers = (
-                [e for e in triggered if e.race_group == first_group]
+                [(e, pr) for e, pr in triggered_pairs if e.race_group == first_group]
                 if first_group is not None
-                else [triggered[0]]
+                else [triggered_pairs[0]]
             )
 
             race_state: dict[str, Any] = {
@@ -1244,21 +1324,23 @@ class DecodeHierarchy:
                 link_lat: int,
                 hold_wait: int,
                 ds_job: DecodeJob,
+                was_probed: bool,
             ) -> None:
                 race_state["resolved"] = True
                 combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
-                # Update IPW online-threshold estimator (Toshio Eq. 4) if attached!
+                # Update IPW online-threshold estimator (Toshio Eq. 4) with captured propensity!
                 if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
-                    probed = getattr(edge.policy, "last_propensity", 1.0) < 1.0
                     disagreed = combined.logical_flips != cur_result.logical_flips
-                    edge.policy.observe_outcome(escalated=True, probed=probed, disagreed=disagreed)
+                    edge.policy.observe_outcome(
+                        escalated=True, probed=was_probed, disagreed=disagreed
+                    )
                 escalated_tiers.append(edge.dst)
                 acc["link"] += link_lat
                 acc["queue"] += ds_rec.queue_wait_ticks + hold_wait
                 acc["decode"] += ds_rec.service_ticks
                 _step_after(edge.dst, ds_job, ds_rec, combined, is_entry=False)
 
-            for edge in racers:
+            for edge, was_probed in racers:
                 esc_slice: EscalationSlice | None = None
                 if (
                     edge.contract != TierContract.RESIDUAL_SYNDROME
@@ -1284,6 +1366,7 @@ class DecodeHierarchy:
                 def _dispatch_edge(
                     send_start: int,
                     _edge: TierEdge = edge,
+                    _was_probed: bool = was_probed,
                     _esc_slice: EscalationSlice | None = esc_slice,
                     _t_esc: int = t_esc,
                 ) -> None:
@@ -1303,12 +1386,15 @@ class DecodeHierarchy:
                         rx_tick: int,
                         link_dropped: bool,
                         _e2: TierEdge = _edge,
+                        _wp2: bool = _was_probed,
                         _dj2: DecodeJob = ds_job,
                         _start: int = send_start,
                         _hw: int = hold_wait,
                     ) -> None:
                         link_lat = max(0, rx_tick - _start)
                         if link_dropped:
+                            if _e2.link is not None and hasattr(_e2.link, "release_credit"):
+                                _e2.link.release_credit(rx_tick, 1)
                             race_state["had_drop"] = True
                             race_state["remaining"] -= 1
                             if race_state["remaining"] == 0 and not race_state["resolved"]:
@@ -1326,10 +1412,13 @@ class DecodeHierarchy:
                         def _on_ds_done(
                             ds_rec: TierExecutionRecord,
                             _e: TierEdge = _e2,
+                            _wp: bool = _wp2,
                             _ll: int = link_lat,
                             _hw2: int = _hw,
                             _dj: DecodeJob = _dj2,
                         ) -> None:
+                            if _e.link is not None and hasattr(_e.link, "release_credit"):
+                                _e.link.release_credit(ds_rec.finish_ticks, 1)
                             records.append(ds_rec)
                             if observers:
                                 payload: dict[str, Any] = {
@@ -1374,7 +1463,7 @@ class DecodeHierarchy:
                                 and ds_rec.result.converged
                                 and not ds_rec.result.timed_out
                             ):
-                                _accept_racer(_e, ds_rec, _ll, _hw2, _dj)
+                                _accept_racer(_e, ds_rec, _ll, _hw2, _dj, _wp)
                             elif race_state["remaining"] == 0:
                                 # Downstream timed out, dropped, or failed to converge:
                                 # fall back to upstream `cur_result` while preserving real latency!

@@ -31,6 +31,7 @@ class PatchStream:
     is_multi_patch: bool = False
     t_barrier_rounds: tuple[int, ...] = ()
     entangled_with: tuple[str, ...] = ()
+    deadline_us: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)

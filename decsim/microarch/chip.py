@@ -596,6 +596,7 @@ class DecoderChip:
         # Stage 3: main compute core + decoupled timing model (respects core.timing.clock!)
         core_res = self.core.decoder.decode(job)
         overlap_mem = False
+        extra_wb_c = 0
         if self.core.timing is not None:
             base_stages = self.core.timing.estimate(job, core_res)
             src_clk = base_stages.clock if base_stages.clock is not None else active_clock
@@ -610,9 +611,22 @@ class DecoderChip:
                         src_clk.cycles_to_ticks(base_stages.confidence) / active_clock.period_ticks
                     )
                 )
+                extra_fetch_c = int(
+                    math.ceil(
+                        src_clk.cycles_to_ticks(base_stages.fetch) / active_clock.period_ticks
+                    )
+                )
+                extra_wb_c = int(
+                    math.ceil(
+                        src_clk.cycles_to_ticks(base_stages.writeback) / active_clock.period_ticks
+                    )
+                )
             else:
                 base_comp_c = base_stages.compute
                 conf_c = base_stages.confidence
+                extra_fetch_c = base_stages.fetch
+                extra_wb_c = base_stages.writeback
+            fetch_c += extra_fetch_c
             compute_c = max(self.core.ii_cycles, base_comp_c + self.core.pipe_depth)
             spill_t = base_stages.memory_spill_ticks
             overlap_mem = base_stages.overlap_memory
@@ -625,32 +639,53 @@ class DecoderChip:
 
         # Stage 4: on-chip interconnect sync + writeback
         sync_c = self.interconnect.sync_cycles(len(lit_addrs))
-        writeback_c = 1 + sync_c
+        writeback_c = 1 + sync_c + extra_wb_c
         comp_total = compute_c + mem_cost.access_cycles
         bank_c = mem_cost.bank_conflict_cycles
         raw_c = mem_cost.raw_hazard_cycles
 
         total_c = fetch_c + comp_total + conf_c + writeback_c + bank_c + raw_c
+        pre_timeout_ticks = StageCycles(
+            fetch=fetch_c,
+            compute=comp_total,
+            confidence=conf_c,
+            writeback=writeback_c,
+            bank_conflict_cycles=bank_c,
+            raw_hazard_cycles=raw_c,
+            memory_spill_ticks=spill_t,
+            overlap_memory=overlap_mem,
+            clock=active_clock,
+            evidence=ev,
+        ).total_ticks()
         timed_out = False
         escalated = core_res.escalated
-        if self.core.timeout_cycles is not None and total_c > self.core.timeout_cycles:
-            timed_out = True
-            self.timeouts += 1
-            # Strictly cap total_cycles <= timeout_cycles by truncating active compute/stalls
-            cap = max(0, self.core.timeout_cycles)
-            fetch_c = min(fetch_c, cap)
-            rem = cap - fetch_c
-            writeback_c = min(writeback_c, rem)
-            rem -= writeback_c
-            conf_c = min(conf_c, rem)
-            rem -= conf_c
-            bank_c = min(bank_c, rem)
-            rem -= bank_c
-            raw_c = min(raw_c, rem)
-            rem -= raw_c
-            comp_total = min(comp_total, rem)
-            if self.core.timeout_policy == "abort_escalate":
-                escalated = True
+        if self.core.timeout_cycles is not None:
+            cap_ticks = active_clock.cycles_to_ticks(max(0, self.core.timeout_cycles))
+            if total_c > self.core.timeout_cycles or pre_timeout_ticks > cap_ticks:
+                timed_out = True
+                self.timeouts += 1
+                # Strictly cap total_cycles <= timeout_cycles AND total_ticks <= cap_ticks
+                cap = max(0, self.core.timeout_cycles)
+                fetch_c = min(fetch_c, cap)
+                rem = cap - fetch_c
+                writeback_c = min(writeback_c, rem)
+                rem -= writeback_c
+                conf_c = min(conf_c, rem)
+                rem -= conf_c
+                bank_c = min(bank_c, rem)
+                rem -= bank_c
+                raw_c = min(raw_c, rem)
+                rem -= raw_c
+                comp_total = min(comp_total, rem)
+                non_spill_ticks = active_clock.cycles_to_ticks(
+                    fetch_c + comp_total + conf_c + writeback_c + bank_c + raw_c
+                )
+                if overlap_mem:
+                    spill_t = min(spill_t, cap_ticks)
+                else:
+                    spill_t = min(spill_t, max(0, cap_ticks - non_spill_ticks))
+                if self.core.timeout_policy == "abort_escalate":
+                    escalated = True
 
         self._prev_compute_cycles = comp_total
         stages = StageCycles(

@@ -57,7 +57,8 @@ def export_trace_bundle(
         circ_path.write_text(str(patch.circuit), encoding="utf-8")
         dem_path.write_text(str(patch.catalog.dem), encoding="utf-8")
 
-        sampler = patch.circuit.compile_detector_sampler(seed=seed + idx * 1009)
+        patch_seed = int(np.random.SeedSequence([seed, idx]).generate_state(1)[0])
+        sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
         dets, obs = sampler.sample(shots=shots, separate_observables=True)
         stim.write_shot_data_file(
             data=dets.astype(np.bool_),

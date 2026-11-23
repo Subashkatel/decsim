@@ -321,7 +321,7 @@ def compute_latency_histogram(samples_us: Sequence[float]) -> dict[str, int]:
     for x in samples_us:
         fx = float(x)
         if fx <= 0.0:
-            key = "0"
+            key = "zero"
         else:
             b = int(math.floor(math.log(max(fx, _HIST_MIN_US)) / _HIST_LOG_BASE))
             key = str(b)
@@ -350,7 +350,7 @@ def quantiles_from_histogram(
         c = int(cnt)
         if c <= 0:
             continue
-        if k == "0":
+        if k == "zero":
             val = 0.0
         else:
             b = int(k)
@@ -360,17 +360,30 @@ def quantiles_from_histogram(
         return [0.0 for _ in percentiles]
     items.sort(key=lambda kv: kv[0])
     total = sum(c for _, c in items)
-    out: list[float] = []
-    for pct in percentiles:
-        target = max(1, math.ceil((float(pct) / 100.0) * total))
+    if total == 1:
+        return [items[0][0] for _ in percentiles]
+
+    def _value_at_rank(rank_0: int) -> float:
         cum = 0
-        chosen = items[-1][0]
         for val, c in items:
             cum += c
-            if cum >= target:
-                chosen = val
-                break
-        out.append(chosen)
+            if cum > rank_0:
+                return val
+        return items[-1][0]
+
+    out: list[float] = []
+    for pct in percentiles:
+        p_clamped = min(100.0, max(0.0, float(pct)))
+        pos = (p_clamped / 100.0) * (total - 1)
+        lo = int(math.floor(pos))
+        hi = min(total - 1, lo + 1)
+        frac = pos - lo
+        v_lo = _value_at_rank(lo)
+        if hi == lo or frac <= 0.0:
+            out.append(v_lo)
+        else:
+            v_hi = _value_at_rank(hi)
+            out.append(v_lo + frac * (v_hi - v_lo))
     return out
 
 

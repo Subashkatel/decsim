@@ -138,6 +138,11 @@ class TriageDualMode:
         self.latency_mode_dispatches: int = 0
         self.throughput_mode_dispatches: int = 0
 
+    def reset_stats(self) -> None:
+        """Reset mode-dispatch counters for idempotent runs."""
+        self.latency_mode_dispatches = 0
+        self.throughput_mode_dispatches = 0
+
     def pop_next(self, queue: list[QueueJob], now: int) -> QueueJob:
         """Select next job using latency mode or congested throughput mode."""
         del now
@@ -186,9 +191,18 @@ class WorkStealingScheduler:
         self._queues: list[collections.deque[QueueJob]] = [
             collections.deque() for _ in range(num_workers)
         ]
+        self._seed = seed
         self._rng = np.random.default_rng(seed)
         self.steals: int = 0
         self.local_pops: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset worker queues, steal counters, and RNG for idempotent runs."""
+        for q in self._queues:
+            q.clear()
+        self._rng = np.random.default_rng(self._seed)
+        self.steals = 0
+        self.local_pops = 0
 
     def enqueue_for_worker(self, worker_id: int, job: QueueJob) -> None:
         """Push `job` onto `worker_id`'s local queue."""
@@ -239,6 +253,10 @@ class PreemptiveScheduler:
             raise ValueError("preempt_overhead_ticks must be >= 0")
         self.preempt_overhead_ticks = preempt_overhead_ticks
         self.preemptions: int = 0
+
+    def reset_stats(self) -> None:
+        """Reset preemption counter for idempotent runs."""
+        self.preemptions = 0
 
     def slice_service(self, remaining_ticks: int) -> tuple[int, int, bool]:
         """Compute `(run_ticks, left_ticks, preempted)` for one time slice."""

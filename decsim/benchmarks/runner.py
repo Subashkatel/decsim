@@ -25,6 +25,48 @@ from decsim.system import System, Task
 from decsim.workloads import Workload
 
 
+def _obj_params(obj: Any) -> dict[str, Any] | None:
+    if obj is None:
+        return None
+    out: dict[str, Any] = {"type": type(obj).__name__}
+    for attr in (
+        "latency_us",
+        "latency_ticks",
+        "cycles",
+        "_cycles",
+        "base_us",
+        "alpha_us_per_defect",
+        "jitter_ns",
+        "default_ns",
+        "bandwidth_bps",
+        "intercept_us",
+        "coefficient_us",
+        "exponent",
+        "scale",
+        "decode_us",
+        "rx_us",
+        "tx_us",
+        "threshold",
+        "target_rate",
+        "max_escalation_rate",
+        "probe_rate",
+        "min_slack_ticks",
+        "alpha",
+        "beta",
+        "buffer_rounds",
+        "absorbing",
+        "restart_reread_buffer_regions",
+        "window_aware",
+    ):
+        val = getattr(obj, attr, None)
+        if isinstance(val, (bool, int, float, str)):
+            out[attr] = val
+    clk = getattr(obj, "clock", None)
+    if clk is not None and hasattr(clk, "period_ticks"):
+        out["clock_period_ticks"] = int(clk.period_ticks)
+    return out
+
+
 def _system_config_fingerprint(sys_inst: System) -> str:
     """Deterministic structural fingerprint of a `System` for resume/merge safety."""
     tiers_desc = [
@@ -32,8 +74,9 @@ def _system_config_fingerprint(sys_inst: System) -> str:
             "name": t.name,
             "decoder": getattr(t.decoder, "name", type(t.decoder).__name__),
             "num_units": t.num_units,
-            "timing": type(t.timing).__name__ if t.timing is not None else None,
-            "confidence": type(t.confidence).__name__ if t.confidence is not None else None,
+            "timing": _obj_params(t.timing),
+            "confidence": _obj_params(t.confidence),
+            "timeout_ticks": t.timeout_ticks,
             "max_batch_size": t.max_batch_size,
             "max_batch_wait_us": t.max_batch_wait_us,
         }
@@ -44,9 +87,9 @@ def _system_config_fingerprint(sys_inst: System) -> str:
             "src": e.src,
             "dst": e.dst,
             "contract": e.contract.value,
-            "policy": type(e.policy).__name__ if e.policy is not None else None,
-            "scope": type(e.scope).__name__ if e.scope is not None else None,
-            "link": type(e.link).__name__ if e.link is not None else None,
+            "policy": _obj_params(e.policy),
+            "scope": _obj_params(e.scope),
+            "link": _obj_params(e.link),
         }
         for e in sys_inst.hierarchy.edges
     ]
@@ -57,6 +100,7 @@ def _system_config_fingerprint(sys_inst: System) -> str:
         "buffer_rounds": getattr(wm, "buffer_rounds", None),
         "a_rounds": getattr(wm, "a_rounds", None),
         "b_rounds": getattr(wm, "b_rounds", None),
+        "max_speculation_depth": getattr(wm, "max_speculation_depth", None),
     }
     payload = json.dumps(
         {
@@ -128,12 +172,42 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
     total_wins = sum(r.total_windows for r in reports)
     ler = total_errs / max(1, total_shots)
     ci_lo, ci_hi = wilson_ci(total_errs, total_shots)
-    if ler >= 0.5:
-        ler_pr = 0.5
-    elif ler <= 0.0:
-        ler_pr = 0.0
+
+    def _ler_per_round_from_rate(p_ler: float, n_rounds: int) -> float:
+        if p_ler >= 0.5:
+            return 0.5
+        if p_ler <= 0.0:
+            return 0.0
+        return 0.5 * (1.0 - (1.0 - 2.0 * p_ler) ** (1.0 / max(1, n_rounds)))
+
+    # Merge per_patch_ler across batches (shot-weighted) for exact multi-patch ler_per_round
+    merged_per_patch_ler: dict[str, float] | None = None
+    if all(isinstance(r.extra.get("per_patch_ler"), dict) for r in reports):
+        patch_ids = list(first.extra["per_patch_ler"].keys())
+        if patch_ids:
+            merged_per_patch_ler = {}
+            for pid in patch_ids:
+                p_errs = sum(
+                    float(r.extra["per_patch_ler"].get(pid, 0.0)) * r.num_shots for r in reports
+                )
+                merged_per_patch_ler[pid] = p_errs / max(1, total_shots)
+
+    per_patch_rounds = first.extra.get("per_patch_rounds")
+    if first.num_patches > 1 and merged_per_patch_ler:
+        ler_pr = float(
+            sum(
+                _ler_per_round_from_rate(
+                    p_ler,
+                    int(per_patch_rounds.get(pid, first.rounds))
+                    if isinstance(per_patch_rounds, dict)
+                    else first.rounds,
+                )
+                for pid, p_ler in merged_per_patch_ler.items()
+            )
+            / len(merged_per_patch_ler)
+        )
     else:
-        ler_pr = 0.5 * (1.0 - (1.0 - 2.0 * ler) ** (1.0 / max(1, first.rounds)))
+        ler_pr = _ler_per_round_from_rate(ler, first.rounds)
 
     w_sum = float(max(1, total_wins))
 
@@ -212,6 +286,30 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         extra_out["latency_hist"] = merged_hist
     if first_rk is not None:
         extra_out["run_key"] = first_rk
+    if merged_per_patch_ler is not None:
+        extra_out["per_patch_ler"] = merged_per_patch_ler
+    if isinstance(per_patch_rounds, dict):
+        extra_out["per_patch_rounds"] = dict(per_patch_rounds)
+    if all(isinstance(r.extra.get("pauli_frame"), dict) for r in reports):
+        pf_keys = first.extra["pauli_frame"].keys()
+        extra_out["pauli_frame"] = {
+            k: sum(r.extra["pauli_frame"].get(k, 0) for r in reports) for k in pf_keys
+        }
+    if all(isinstance(r.extra.get("speculation"), dict) for r in reports):
+        sp_out: dict[str, Any] = {}
+        for k in (
+            "total_verified",
+            "total_mismatches",
+            "total_restarts",
+            "total_squashed_windows",
+            "ui_window_count",
+            "rollback_us",
+        ):
+            sp_out[k] = sum(r.extra["speculation"].get(k, 0) for r in reports)
+        for k in ("max_temporal_blast_radius", "max_spatial_blast_radius"):
+            sp_out[k] = max(int(r.extra["speculation"].get(k, 0)) for r in reports)
+        sp_out["mismatch_rate"] = sp_out["total_mismatches"] / max(1, sp_out["total_verified"])
+        extra_out["speculation"] = sp_out
 
     agg = ShotReport(
         workload_name=first.workload_name,

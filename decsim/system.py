@@ -270,6 +270,10 @@ class System:
         self.retention.reset_stats()
         self.qpu.reset_stats()
         self.controller.reset_stats()
+        if self.uplink is not None and hasattr(self.uplink, "reset_stats"):
+            self.uplink.reset_stats()
+        if self.feedback_link is not None and hasattr(self.feedback_link, "reset_stats"):
+            self.feedback_link.reset_stats()
         if hasattr(self.window_manager, "reset_stats"):
             self.window_manager.reset_stats()
 
@@ -297,6 +301,7 @@ class System:
 
         logical_errors = 0
         patch_errors: dict[str, int] = {p.patch_id: 0 for p in workload.patches}
+        patch_stall_ticks: dict[str, int] = {p.patch_id: 0 for p in workload.patches}
         total_windows = 0
         total_rounds_emitted = 0
         deadline_misses = 0
@@ -351,6 +356,8 @@ class System:
                 logical_errors += 1
             for pid_f in st["patch_failed"]:
                 patch_errors[pid_f] = patch_errors.get(pid_f, 0) + 1
+            for pid_s, st_t in st["patch_stall_ticks"].items():
+                patch_stall_ticks[pid_s] = patch_stall_ticks.get(pid_s, 0) + int(st_t)
             total_windows += st["windows"]
             total_rounds_emitted += st["rounds_emitted"]
             deadline_misses += st["dl_misses"]
@@ -412,7 +419,7 @@ class System:
 
         # Heterogeneous patch round periods, distances, and survival probabilities
         peak_qlops = 0.0
-        max_patch_nominal_s = 0.0
+        max_patch_wall_s = 0.0
         total_patch_rounds = 0
         eff_logical_cycles = 0.0
         for patch in workload.patches:
@@ -422,16 +429,17 @@ class System:
             p_cycle_s = max(1e-9, p_round_us * 1e-6 * max(1, patch.distance))
             peak_qlops += 1.0 / p_cycle_s
             p_nominal_s = patch.total_rounds * p_round_us * 1e-6
-            if p_nominal_s > max_patch_nominal_s:
-                max_patch_nominal_s = p_nominal_s
+            p_avg_stall_s = (ticks_to_us(patch_stall_ticks.get(patch.patch_id, 0)) * 1e-6) / shots
+            p_wall_s = p_nominal_s + p_avg_stall_s
+            if p_wall_s > max_patch_wall_s:
+                max_patch_wall_s = p_wall_s
             total_patch_rounds += patch.total_rounds
             p_surv = (
                 (1.0 - ler) if workload.num_patches == 1 else (1.0 - per_patch_ler[patch.patch_id])
             )
             eff_logical_cycles += (patch.total_rounds / max(1, patch.distance)) * p_surv
 
-        avg_stall_per_shot_s = (ticks_to_us(total_stall_ticks) * 1e-6) / shots
-        shot_wall_s = max(1e-9, max_patch_nominal_s + avg_stall_per_shot_s)
+        shot_wall_s = max(1e-9, max_patch_wall_s)
         eff_rounds_per_s = total_patch_rounds / shot_wall_s
         effective_qlops = eff_logical_cycles / shot_wall_s
 
@@ -444,6 +452,9 @@ class System:
         )
 
         comp_ev: dict[str, Any] = {}
+        for z_name, z_obj in self.qpu.zones.items():
+            if hasattr(z_obj, "evidence"):
+                comp_ev[f"qpu:zone:{z_name}"] = z_obj.evidence
         if self.uplink is not None and hasattr(self.uplink, "evidence"):
             comp_ev["link:uplink"] = self.uplink.evidence
         if self.feedback_link is not None and hasattr(self.feedback_link, "evidence"):
@@ -456,6 +467,7 @@ class System:
             "ccdf": compute_ccdf_quantiles(latencies_us),
             "latency_hist": compute_latency_histogram(latencies_us),
             "per_patch_ler": per_patch_ler,
+            "per_patch_rounds": {p.patch_id: p.total_rounds for p in workload.patches},
             "pauli_frame": {
                 "provisional_commits": pf_totals["provisional_commits"],
                 "final_commits": pf_totals["final_commits"],
@@ -567,6 +579,7 @@ class System:
         shot_state: dict[str, Any] = {
             "failed": False,
             "patch_failed": set(),
+            "patch_stall_ticks": {p.patch_id: 0 for p in workload.patches},
             "max_tick": 0,
             "windows": 0,
             "rounds_emitted": 0,
@@ -675,6 +688,8 @@ class System:
                             r_idx_s, pkt_s.erasure_flags
                         )
                         c["landed_rounds"].add(r_s)
+                        if self.uplink is not None and hasattr(self.uplink, "release_credit"):
+                            self.uplink.release_credit(t_buf, 1)
                         occ = _sys_buf_occupancy(self.syndrome_buffer)
                         if occ > shot_state["peak_buf"]:
                             shot_state["peak_buf"] = occ
@@ -719,6 +734,7 @@ class System:
                 s_erased_edges = _erased_detectors_to_edges(s_erased_dets, swm)
                 s_overlay = self.qpu.build_erasure_overlay(s_erased_edges, swm.num_edges)
                 t_rel = max(eng.now, h["t_esc"])
+                hold_wait = max(0, t_rel - h["t_esc"])
                 sjob = DecodeJob(
                     stream_id=pid,
                     window_id=h["owner_wid"],
@@ -741,9 +757,14 @@ class System:
                     _h: dict[str, Any] = h,
                     _sjob: DecodeJob = sjob,
                     _t_ls: int = t_link_start,
+                    _hw: int = hold_wait,
                 ) -> None:
                     link_t_inter = max(0, _t_arr_l2 - _t_ls)
                     if _drop_link:
+                        if absorbing_edge.link is not None and hasattr(
+                            absorbing_edge.link, "release_credit"
+                        ):
+                            absorbing_edge.link.release_credit(_t_arr_l2, 1)
                         shot_state["window_drops"] += 1
                         # Fall back to upstream L1 decoder on the pinned strong slice
                         fb_res = self.hierarchy.pools[absorbing_edge.src].decoder.decode(_sjob)
@@ -761,7 +782,7 @@ class System:
                             finish_ticks=_t_arr_l2,
                             frame_ready_ticks=ctx["frame_ready"][_h["owner_wid"]],
                             total_link_ticks=link_t_inter,
-                            total_queue_ticks=_h["l1_rec"].queue_wait_ticks,
+                            total_queue_ticks=_h["l1_rec"].queue_wait_ticks + _hw,
                             total_decode_ticks=_h["l1_rec"].service_ticks,
                             dep_wait_ticks=_h["dep_wait_ticks"],
                             r_keys=_h["r_keys"],
@@ -769,6 +790,7 @@ class System:
                             deadline=_h["deadline"],
                             final_tier=absorbing_edge.src,
                             dropped=True,
+                            barrier_span=(_h["strong_start"], _h["strong_end"]),
                         )
                         return
 
@@ -777,7 +799,12 @@ class System:
                         _h2: dict[str, Any] = _h,
                         _sjob2: DecodeJob = _sjob,
                         _lt: int = link_t_inter,
+                        _hw2: int = _hw,
                     ) -> None:
+                        if absorbing_edge.link is not None and hasattr(
+                            absorbing_edge.link, "release_credit"
+                        ):
+                            absorbing_edge.link.release_credit(l2_rec.finish_ticks, 1)
                         if l2_rec.dropped:
                             shot_state["window_drops"] += 1
                         if l2_rec.dropped or l2_rec.result.timed_out or not l2_rec.result.converged:
@@ -787,6 +814,15 @@ class System:
                         else:
                             final_flips = l2_rec.result.logical_flips
                             final_tier_name = absorbing_edge.dst
+                            if absorbing_edge.policy is not None and hasattr(
+                                absorbing_edge.policy, "observe_outcome"
+                            ):
+                                disagreed = final_flips != _h2["l1_rec"].result.logical_flips
+                                absorbing_edge.policy.observe_outcome(
+                                    escalated=True,
+                                    probed=bool(_h2.get("was_probed", False)),
+                                    disagreed=disagreed,
+                                )
                         f_ready, _ = commit_stage.commit_final(
                             pid,
                             _h2["owner_wid"],
@@ -803,9 +839,9 @@ class System:
                             flips=final_flips,
                             finish_ticks=l2_rec.finish_ticks,
                             frame_ready_ticks=ctx["frame_ready"][_h2["owner_wid"]],
-                            total_link_ticks=_lt + l2_rec.link_ticks,
+                            total_link_ticks=_lt,
                             total_queue_ticks=(
-                                _h2["l1_rec"].queue_wait_ticks + l2_rec.queue_wait_ticks
+                                _h2["l1_rec"].queue_wait_ticks + l2_rec.queue_wait_ticks + _hw2
                             ),
                             total_decode_ticks=(_h2["l1_rec"].service_ticks + l2_rec.service_ticks),
                             dep_wait_ticks=_h2["dep_wait_ticks"],
@@ -814,6 +850,7 @@ class System:
                             deadline=_h2["deadline"],
                             final_tier=final_tier_name,
                             dropped=l2_rec.dropped,
+                            barrier_span=(_h2["strong_start"], _h2["strong_end"]),
                         )
 
                     dst_rt.submit_async(
@@ -888,6 +925,7 @@ class System:
             dropped: bool,
             release_retention: bool = True,
             spec_gen: int | None = None,
+            barrier_span: tuple[int, int] | None = None,
         ) -> None:
             ctx = patch_ctx[pid]
             patch: PatchStream = ctx["patch"]
@@ -901,6 +939,8 @@ class System:
             )
 
             def _on_fb(_it: TransferItem, t_fb_link: int, _drop: bool) -> None:
+                if self.feedback_link is not None and hasattr(self.feedback_link, "release_credit"):
+                    self.feedback_link.release_credit(t_fb_link, 1)
                 if (
                     is_speculative
                     and spec_gen is not None
@@ -919,10 +959,14 @@ class System:
                 fb_ticks = max(0, t_landed - finish_ticks)
                 ctx["window_landed_at"][spec.window_id] = t_landed
 
-                stall_ticks = 0
-                barriers_in_win = [
-                    b for b in patch.t_barrier_rounds if spec.commit_start <= b < spec.commit_end
-                ]
+                decoder_stall_ticks = 0
+                magic_wait_ticks = 0
+                b_lo, b_hi = (
+                    barrier_span
+                    if barrier_span is not None
+                    else (spec.commit_start, spec.commit_end)
+                )
+                barriers_in_win = [b for b in patch.t_barrier_rounds if b_lo <= b < b_hi]
                 if barriers_in_win and self.barrier_mode == "stall":
                     b_max = max(barriers_in_win)
                     # Count only NEW delay AFTER the last needed round left the QPU AND after
@@ -934,29 +978,40 @@ class System:
                         ctx.get("last_barrier_resolved_at", 0),
                     )
                     if t_landed > barrier_due:
-                        stall_ticks = t_landed - barrier_due
-                        shot_state["stall_ticks"] += stall_ticks
-                        if self.qpu.apply_stall(stall_ticks, zone_name=patch.zone_name):
+                        decoder_stall_ticks = t_landed - barrier_due
+                        shot_state["stall_ticks"] += decoder_stall_ticks
+                        shot_state["patch_stall_ticks"][pid] += decoder_stall_ticks
+                        if self.qpu.apply_stall(
+                            decoder_stall_ticks,
+                            zone_name=patch.zone_name,
+                            distance=patch.distance,
+                        ):
                             shot_state["failed"] = True
                             shot_state["patch_failed"].add(pid)
                     m_out = self.qpu.magic_factory.request_state(t_landed)
                     if m_out.wait_ticks > 0:
-                        stall_ticks += m_out.wait_ticks
-                        shot_state["stall_ticks"] += m_out.wait_ticks
-                        if self.qpu.apply_stall(m_out.wait_ticks, zone_name=patch.zone_name):
+                        magic_wait_ticks = m_out.wait_ticks
+                        shot_state["stall_ticks"] += magic_wait_ticks
+                        shot_state["patch_stall_ticks"][pid] += magic_wait_ticks
+                        if self.qpu.apply_stall(
+                            magic_wait_ticks,
+                            zone_name=patch.zone_name,
+                            distance=patch.distance,
+                        ):
                             shot_state["failed"] = True
                             shot_state["patch_failed"].add(pid)
+                    total_win_stall = decoder_stall_ticks + magic_wait_ticks
                     ctx["last_barrier_resolved_at"] = max(
                         ctx.get("last_barrier_resolved_at", 0),
-                        t_landed + m_out.wait_ticks,
+                        t_landed + magic_wait_ticks,
                     )
-                    if stall_ticks > 0:
-                        _apply_patch_stall(pid, b_max, stall_ticks)
+                    if total_win_stall > 0:
+                        _apply_patch_stall(pid, b_max, total_win_stall)
                     shot_frame.cross_non_clifford_barrier(
                         pid,
                         spec.window_id,
                         window_ids=(spec.window_id,),
-                        stall_ticks=stall_ticks,
+                        stall_ticks=total_win_stall,
                     )
 
                 if release_retention:
@@ -968,18 +1023,26 @@ class System:
                     )
                     _drain_stalled_rounds()
 
+                # AIMD additive increase once per uncongested completed window (not per QPU round)
+                if not (_drop or dropped):
+                    self.hierarchy.notify_congestion(None)
+
+                t_complete = t_landed + magic_wait_ticks
                 readout_t = ctx["round_readout_lat"][last_r]
                 link_t = ctx["round_uplink_lat"][last_r] + total_link_ticks
                 buf_t = ctx["round_buf_lat"][last_r]
+                # Eq. 1 wall-clock conservation: bd.stall_us holds strictly additive
+                # post-feedback wait (magic_wait_ticks); overlapping decoder_stall is
+                # already captured in readout+link+queue+decode+feedback and total_stall_us.
                 bd = LatencyBreakdown(
                     readout_us=ticks_to_us(readout_t),
                     link_us=ticks_to_us(link_t),
                     queue_us=ticks_to_us(total_queue_ticks + buf_t + dep_wait_ticks),
                     decode_us=ticks_to_us(total_decode_ticks),
                     feedback_us=ticks_to_us(fb_ticks),
-                    stall_us=ticks_to_us(stall_ticks),
+                    stall_us=ticks_to_us(magic_wait_ticks),
                 )
-                is_dl_miss = deadline is not None and t_landed > deadline
+                is_dl_miss = deadline is not None and t_complete > deadline
                 if is_speculative:
                     ctx["spec_window_metrics"][spec.window_id] = (bd, bd.total_us, is_dl_miss)
                 else:
@@ -987,8 +1050,8 @@ class System:
                     latencies_us.append(bd.total_us)
                     if is_dl_miss:
                         shot_state["dl_misses"] += 1
-                if t_landed > shot_state["max_tick"]:
-                    shot_state["max_tick"] = t_landed
+                if t_complete > shot_state["max_tick"]:
+                    shot_state["max_tick"] = t_complete
 
                 self._emit(
                     "window_complete",
@@ -1023,10 +1086,19 @@ class System:
             ctx = patch_ctx[pid]
             if is_speculative and eng.now < ctx.get("spec_cooldown_until", 0):
                 return
+            max_spec_depth = (
+                int(self.window_manager.max_speculation_depth)
+                if is_speculative and isinstance(self.window_manager, SpeculativeWindow)
+                else 0
+            )
             for spec in list(ctx["plans"]):
                 wid = spec.window_id
                 if wid in ctx["launched_windows"] or wid in ctx["absorbed_windows"]:
                     continue
+                if is_speculative and max_spec_depth > 0:
+                    in_flight = len(ctx["launched_windows"] - ctx["committed_windows"])
+                    if in_flight >= max_spec_depth:
+                        break
                 if not all(
                     r in ctx["landed_rounds"] for r in range(spec.start_round, spec.end_round)
                 ):
@@ -1066,39 +1138,71 @@ class System:
 
             my_spec_gen = ctx["spec_gen"].get(spec.window_id, 0)
             is_restart_win = spec.window_id in ctx["restart_own_past_seam"]
-            pin_past = (
-                use_seam_prop
-                and not is_restart_win
-                and spec.start_round > 0
-                and spec.start_round == spec.commit_start
-                and (bool(spec.depends_on) or is_speculative)
-            )
-            wm = self._get_window_model(
-                patch,
-                spec.start_round,
-                spec.end_round,
-                spec.commit_start,
-                spec.commit_end,
-                pin_past_face=pin_past,
-                own_past_seam=is_restart_win,
-            )
-            if is_speculative:
-                src_dets = _spec_causal_dets(ctx, spec.window_id)
-            elif use_seam_prop:
-                src_dets = ctx["residual_dets"]
+            if is_parallel:
+                if spec.kind == "parallel_a":
+                    wm = self._get_window_model(
+                        patch,
+                        spec.start_round,
+                        spec.end_round,
+                        spec.commit_start,
+                        spec.commit_end,
+                        pin_past_face=False,
+                        pin_future_face=False,
+                        own_past_seam=(spec.commit_start > 0),
+                    )
+                    src_dets = ctx["raw_dets"]
+                else:
+                    # Skoric 2-layer Layer B: both adjacent Layer A windows already
+                    # committed and pinned their seams into `residual_dets`!
+                    has_right_a = len(spec.depends_on) == 2
+                    wm = self._get_window_model(
+                        patch,
+                        spec.commit_start,
+                        spec.commit_end,
+                        spec.commit_start,
+                        spec.commit_end,
+                        pin_past_face=True,
+                        pin_future_face=has_right_a,
+                        own_past_seam=False,
+                    )
+                    src_dets = ctx["residual_dets"]
             else:
-                src_dets = ctx["raw_dets"]
+                pin_past = (
+                    use_seam_prop
+                    and not is_restart_win
+                    and spec.start_round > 0
+                    and spec.start_round == spec.commit_start
+                    and (bool(spec.depends_on) or is_speculative)
+                )
+                wm = self._get_window_model(
+                    patch,
+                    spec.start_round,
+                    spec.end_round,
+                    spec.commit_start,
+                    spec.commit_end,
+                    pin_past_face=pin_past,
+                    own_past_seam=is_restart_win,
+                )
+                if is_speculative:
+                    src_dets = _spec_causal_dets(ctx, spec.window_id)
+                elif use_seam_prop:
+                    src_dets = ctx["residual_dets"]
+                else:
+                    src_dets = ctx["raw_dets"]
             w_syn = wm.extract_syndrome(src_dets)
 
             win_erased_dets: list[int] = []
-            for r in range(spec.start_round, spec.end_round):
+            for r in range(wm.round_start, wm.round_end):
                 win_erased_dets.extend(ctx["round_erasures"].get(r, ()))
             erased_edges = _erased_detectors_to_edges(win_erased_dets, wm)
             overlay = self.qpu.build_erasure_overlay(erased_edges, wm.num_edges)
 
-            deadline = (
-                t_window_qpu + self.deadline_ticks if self.deadline_ticks is not None else None
+            patch_dl_ticks = (
+                us_to_ticks(patch.deadline_us)
+                if patch.deadline_us is not None
+                else self.deadline_ticks
             )
+            deadline = t_window_qpu + patch_dl_ticks if patch_dl_ticks is not None else None
             job = DecodeJob(
                 stream_id=pid,
                 window_id=spec.window_id,
@@ -1131,19 +1235,35 @@ class System:
 
             def _resolve_slice_bounds(
                 esc: EscalationSlice | None,
+                *,
+                count_redecode: bool = False,
                 _patch: PatchStream = patch,
                 _spec: WindowSpec = spec,
             ) -> tuple[int, int, int, int]:
                 if is_parallel and _spec.kind == "parallel_a":
                     assert isinstance(self.window_manager, ParallelWindow)
-                    seam_spec = self.window_manager.build_seam_redecode(
-                        _spec, _patch.total_rounds, new_window_id=_spec.window_id
-                    )
-                    s_r, e_r = seam_spec.start_round, seam_spec.end_round
-                    cs_r, ce_r = seam_spec.commit_start, seam_spec.commit_end
+                    if count_redecode:
+                        seam_spec = self.window_manager.build_seam_redecode(
+                            _spec, _patch.total_rounds, new_window_id=_spec.window_id
+                        )
+                        s_r, e_r = seam_spec.start_round, seam_spec.end_round
+                        cs_r, ce_r = seam_spec.commit_start, seam_spec.commit_end
+                    else:
+                        pad = self.window_manager.buffer_rounds
+                        s_r = max(0, _spec.start_round - pad)
+                        e_r = min(_patch.total_rounds, _spec.end_round + pad)
+                        cs_r, ce_r = _spec.commit_start, _spec.commit_end
+                elif is_parallel and _spec.kind == "parallel_b":
+                    s_r, e_r = _spec.commit_start, _spec.commit_end
+                    cs_r, ce_r = _spec.commit_start, _spec.commit_end
                 elif esc is not None:
                     s_r, e_r = esc.start_round, esc.end_round
                     cs_r, ce_r = esc.commit_start, esc.commit_end
+                    # Preserve already-committed past seam on forward sliding windows:
+                    # window k-1 already pinned commit_start in `residual_dets`, so L2
+                    # expands future buffer [cs_r, e_r) without unpinning past face!
+                    if use_seam_prop and _spec.start_round == _spec.commit_start > 0:
+                        s_r = max(s_r, cs_r)
                 else:
                     s_r, e_r = _spec.start_round, _spec.end_round
                     cs_r, ce_r = _spec.commit_start, _spec.commit_end
@@ -1157,7 +1277,7 @@ class System:
                 resume_fn: Callable[[int], None],
                 _ctx: dict[str, Any] = ctx,
             ) -> None:
-                s_r, e_r, _, _ = _resolve_slice_bounds(esc)
+                s_r, e_r, _, _ = _resolve_slice_bounds(esc, count_redecode=False)
                 if all(r in _ctx["landed_rounds"] for r in range(s_r, e_r)):
                     resume_fn(t_esc)
                 else:
@@ -1171,28 +1291,53 @@ class System:
                 _arr: int = t_window_arr,
                 _dl: int | None = deadline,
             ) -> DecodeJob:
-                s_r, e_r, cs_r, ce_r = _resolve_slice_bounds(esc)
+                s_r, e_r, cs_r, ce_r = _resolve_slice_bounds(esc, count_redecode=True)
                 if not all(r in _ctx["landed_rounds"] for r in range(s_r, e_r)):
                     raise RuntimeError(
                         f"Causality violation on patch {_patch.patch_id!r} window "
                         f"{_spec.window_id}: requested rounds [{s_r}, {e_r}) before all "
                         "rounds landed from QPU."
                     )
-                esc_pin = use_seam_prop and s_r > 0 and s_r == cs_r
-                ewm = self._get_window_model(
-                    _patch,
-                    s_r,
-                    e_r,
-                    cs_r,
-                    ce_r,
-                    pin_past_face=esc_pin,
-                )
-                if is_speculative and esc_pin:
-                    esrc = _spec_causal_dets(_ctx, _spec.window_id)
-                elif esc_pin:
+                if is_parallel and _spec.kind == "parallel_a":
+                    ewm = self._get_window_model(
+                        _patch,
+                        s_r,
+                        e_r,
+                        cs_r,
+                        ce_r,
+                        pin_past_face=False,
+                        pin_future_face=False,
+                        own_past_seam=(cs_r > 0),
+                    )
+                    esrc = _ctx["raw_dets"]
+                elif is_parallel and _spec.kind == "parallel_b":
+                    ewm = self._get_window_model(
+                        _patch,
+                        s_r,
+                        e_r,
+                        cs_r,
+                        ce_r,
+                        pin_past_face=True,
+                        pin_future_face=(len(_spec.depends_on) == 2),
+                        own_past_seam=False,
+                    )
                     esrc = _ctx["residual_dets"]
                 else:
-                    esrc = _ctx["raw_dets"]
+                    esc_pin = use_seam_prop and s_r > 0 and s_r == cs_r
+                    ewm = self._get_window_model(
+                        _patch,
+                        s_r,
+                        e_r,
+                        cs_r,
+                        ce_r,
+                        pin_past_face=esc_pin,
+                    )
+                    if is_speculative and esc_pin:
+                        esrc = _spec_causal_dets(_ctx, _spec.window_id)
+                    elif esc_pin:
+                        esrc = _ctx["residual_dets"]
+                    else:
+                        esrc = _ctx["raw_dets"]
                 esyn = ewm.extract_syndrome(esrc)
                 esc_erased_dets: list[int] = []
                 for r in range(s_r, e_r):
@@ -1251,9 +1396,12 @@ class System:
                         ctx["frame_ready"].get(spec.window_id, 0), f_ready
                     )
 
-                # Apply past-face seam propagation for sliding/adaptive/speculative windows
+                # Apply seam propagation for sliding/adaptive/speculative AND Skoric Layer A
                 final_wm = outcome.final_job.window_model
-                if use_seam_prop and final_wm is not None and spec.commit_end < patch.total_rounds:
+                needs_seam_prop = (use_seam_prop and spec.commit_end < patch.total_rounds) or (
+                    is_parallel and spec.kind == "parallel_a"
+                )
+                if needs_seam_prop and final_wm is not None:
                     if (
                         not outcome.dropped
                         and not outcome.final_result.timed_out
@@ -1262,12 +1410,11 @@ class System:
                         raise ValueError(
                             f"Decoder on tier {outcome.final_tier!r} returned physical_edges=None "
                             f"on non-final window {spec.window_id} (commit_end={spec.commit_end} < "
-                            f"total_rounds={patch.total_rounds}). Sliding/adaptive/speculative "
-                            "window seam propagation requires physical fault selections "
-                            "(`physical_edges`) to propagate boundary defects cleanly. Either "
-                            "return `physical_edges` from your decoder, use `ParallelWindow`, or "
-                            "run whole-shot decoding (`SlidingWindow(commit_rounds=total_rounds, "
-                            "buffer_rounds=0)`)."
+                            f"total_rounds={patch.total_rounds}). Window seam propagation requires "
+                            "physical fault selections (`physical_edges`) to propagate boundary "
+                            "defects cleanly. Either return `physical_edges` from your decoder "
+                            "or run whole-shot decoding (`SlidingWindow("
+                            "commit_rounds=total_rounds, buffer_rounds=0)`)."
                         )
                     if is_speculative:
                         if outcome.final_result.physical_edges is not None:
@@ -1403,7 +1550,16 @@ class System:
                         if edge.policy is not None
                         else False
                     )
+                    was_probed = (
+                        bool(will_esc)
+                        and edge.policy is not None
+                        and float(getattr(edge.policy, "last_propensity", 1.0)) < 1.0
+                    )
                     if not will_esc:
+                        if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
+                            edge.policy.observe_outcome(
+                                escalated=False, probed=False, disagreed=False
+                            )
                         if _is_restart or _spec.commit_end < p_obj.total_rounds:
                             if (
                                 not l1_rec.dropped
@@ -1540,6 +1696,7 @@ class System:
                             "dep_wait_ticks": _dep_wait,
                             "r_keys": _r_keys,
                             "last_r": _last_r,
+                            "was_probed": was_probed,
                             "launched": False,
                         }
                     )
@@ -1640,7 +1797,7 @@ class System:
                             arrival_ticks=t_link,
                         )
                         admitted, t_buf = self.retention.ingest(unit, t_link)
-                        # Consume NEW AQM signals once; AI when uncongested!
+                        # Consume NEW AQM signals once (AI fires per window, not per round)
                         new_sigs = (
                             self.syndrome_buffer.consume_signals()
                             if hasattr(self.syndrome_buffer, "consume_signals")
@@ -1649,13 +1806,12 @@ class System:
                         if new_sigs:
                             for sig in new_sigs:
                                 self.hierarchy.notify_congestion(sig)
-                        elif admitted:
-                            self.hierarchy.notify_congestion(None)
 
                         if not admitted:
-                            if (
-                                getattr(self.syndrome_buffer, "on_full", "drop") == "stall"
-                                and _sys_buf_occupancy(self.syndrome_buffer) > 0
+                            if getattr(
+                                self.syndrome_buffer, "on_full", "drop"
+                            ) == "stall" and not _sys_buf_has_room(
+                                self.syndrome_buffer, unit.size_bits
                             ):
                                 stalled_rounds.append(
                                     (
@@ -1672,6 +1828,9 @@ class System:
                                 )
                                 return
                             dropped_round = True
+
+                    if self.uplink is not None and hasattr(self.uplink, "release_credit"):
+                        self.uplink.release_credit(t_buf, 1)
 
                     if dropped_round:
                         shot_state["round_drops"] += 1

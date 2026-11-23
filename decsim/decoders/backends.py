@@ -7,6 +7,7 @@ sub-millisecond and never triggers eager matplotlib/scipy bloat.
 
 from __future__ import annotations
 
+import collections
 import importlib
 import math
 from collections.abc import Callable, Sequence
@@ -19,6 +20,28 @@ from decsim.decoders.union_find.binding import decode_union_find
 from decsim.dem.model import WindowErrorModel
 from decsim.engine import ns_to_ticks
 from decsim.interfaces import DecodeJob, DecodeResult, EdgeWeightOverlay, SoftConfidence
+
+
+class _ModelLruCache:
+    """Bounded content-digest LRU cache immune to CPython GC `id(model)` reuse."""
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._store: collections.OrderedDict[str, Any] = collections.OrderedDict()
+
+    def get(self, model: WindowErrorModel) -> Any | None:
+        key = model.content_digest()
+        val = self._store.get(key)
+        if val is not None:
+            self._store.move_to_end(key)
+        return val
+
+    def put(self, model: WindowErrorModel, value: Any) -> None:
+        key = model.content_digest()
+        self._store[key] = value
+        self._store.move_to_end(key)
+        while len(self._store) > self._maxsize:
+            self._store.popitem(last=False)
 
 
 def _owned_flips(model: WindowErrorModel, selected: np.ndarray) -> tuple[int, ...]:
@@ -81,7 +104,7 @@ class PyMatchingDecoder:
 
     def __init__(self, *, correlated: bool = False) -> None:
         self.correlated = correlated
-        self._cache: dict[int, tuple[Any, Any | None, np.ndarray]] = {}
+        self._cache = _ModelLruCache()
 
     def _compile(self, model: WindowErrorModel, weights: np.ndarray):
         pm = importlib.import_module("pymatching")
@@ -128,11 +151,10 @@ class PyMatchingDecoder:
             )
             plain, forced, _ = self._compile(model, weights)
         else:
-            key = id(model)
-            entry = self._cache.get(key)
+            entry = self._cache.get(model)
             if entry is None:
                 entry = self._compile(model, self._weights_for(model))
-                self._cache[key] = entry
+                self._cache.put(model, entry)
             plain, forced, _ = entry
 
         if job.forced_logical_class is not None:
@@ -199,16 +221,21 @@ class CorrelatedPyMatchingDecoder:
     name = "correlated_pymatching"
 
     def __init__(self) -> None:
-        self._cache: dict[int, Any] = {}
+        self._cache = _ModelLruCache()
         self._forced_fallback = PyMatchingDecoder()
 
-    def _compile(self, model: WindowErrorModel) -> Any:
+    def _compile(
+        self,
+        model: WindowErrorModel,
+        *,
+        weights_override: np.ndarray | None = None,
+    ) -> Any:
         pm = importlib.import_module("pymatching")
-        dem = model.to_correlated_dem()
+        dem = model.to_correlated_dem(weights_override=weights_override)
         return pm.Matching.from_detector_error_model(dem, enable_correlations=True)
 
     def decode(self, job: DecodeJob) -> DecodeResult:
-        """Run two-pass correlated MWPM on `job.window_model`."""
+        """Run two-pass correlated MWPM on `job.window_model` (honoring overlays & priors)."""
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("CorrelatedPyMatchingDecoder requires job.window_model")
@@ -216,11 +243,22 @@ class CorrelatedPyMatchingDecoder:
             return self._forced_fallback.decode(job)
 
         syn = np.asarray(job.syndrome, dtype=np.uint8)
-        key = id(model)
-        matcher = self._cache.get(key)
-        if matcher is None:
-            matcher = self._compile(model)
-            self._cache[key] = matcher
+        has_overlay = job.weight_overlay is not None and bool(
+            job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
+        )
+        use_custom_w = job.prior_weights is not None or has_overlay
+        eff_w = (
+            np.asarray(job.prior_weights, dtype=np.float64)
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay)
+        )
+        if use_custom_w:
+            matcher = self._compile(model, weights_override=eff_w)
+        else:
+            matcher = self._cache.get(model)
+            if matcher is None:
+                matcher = self._compile(model)
+                self._cache.put(model, matcher)
 
         try:
             pred = matcher.decode(syn, enable_correlations=True)
@@ -233,11 +271,6 @@ class CorrelatedPyMatchingDecoder:
         selected = np.zeros(model.fault_count, dtype=np.uint8)
         n_copy = min(len(pred), model.fault_count)
         selected[:n_copy] = np.asarray(pred[:n_copy], dtype=np.uint8)
-        eff_w = (
-            np.asarray(job.prior_weights, dtype=np.float64)
-            if job.prior_weights is not None
-            else model.apply_overlay(job.weight_overlay)
-        )
         weight = float(np.dot(selected, eff_w)) if eff_w.size == selected.size else 0.0
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
@@ -277,7 +310,7 @@ class BPOSDDecoder:
         self.bp_method = bp_method
         self.osd_method = osd_method
         self.osd_order = osd_order
-        self._cache: dict[int, Any] = {}
+        self._cache = _ModelLruCache()
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using lazy-imported `ldpc.BpOsdDecoder`, honoring overlays & priors."""
@@ -297,8 +330,7 @@ class BPOSDDecoder:
                 osd_order=self.osd_order,
             )
         else:
-            key = id(model)
-            dec = self._cache.get(key)
+            dec = self._cache.get(model)
             if dec is None:
                 ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
                 dec = ldpc_mod.BpOsdDecoder(
@@ -309,9 +341,13 @@ class BPOSDDecoder:
                     osd_method=self.osd_method,
                     osd_order=self.osd_order,
                 )
-                self._cache[key] = dec
+                self._cache.put(model, dec)
         selected = np.asarray(dec.decode(syn), dtype=np.uint8)
-        converged = bool(getattr(dec, "converge", True))
+        # In `ldpc >= 2`, `dec.converge` reflects BP-only convergence BEFORE OSD.
+        # Verify actual syndrome satisfaction H @ e == s (mod 2) so valid OSD solutions
+        # are never silently discarded by DecodeHierarchy!
+        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
+        converged = not bool(residual.any())
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -326,7 +362,7 @@ class BeliefMatchingDecoder:
 
     def __init__(self, *, max_bp_iters: int = 10) -> None:
         self.max_bp_iters = max_bp_iters
-        self._bp_cache: dict[int, Any] = {}
+        self._bp_cache = _ModelLruCache()
         self._mwpm = PyMatchingDecoder()
 
     def decode(self, job: DecodeJob) -> DecodeResult:
@@ -345,8 +381,7 @@ class BeliefMatchingDecoder:
                 bp_method="minimum_sum",
             )
         else:
-            key = id(model)
-            bp = self._bp_cache.get(key)
+            bp = self._bp_cache.get(model)
             if bp is None:
                 bp_mod = importlib.import_module("ldpc.bp_decoder")
                 bp = bp_mod.BpDecoder(
@@ -355,7 +390,7 @@ class BeliefMatchingDecoder:
                     max_iter=self.max_bp_iters,
                     bp_method="minimum_sum",
                 )
-                self._bp_cache[key] = bp
+                self._bp_cache.put(model, bp)
         selected = np.asarray(bp.decode(syn), dtype=np.uint8)
         if bool(getattr(bp, "converge", False)):
             return DecodeResult(
@@ -420,7 +455,7 @@ class TesseractDecoder:
     def __init__(self, *, det_beam: int = 15, pqlimit: int = 200_000) -> None:
         self.det_beam = det_beam
         self.pqlimit = pqlimit
-        self._cache: dict[int, Any] = {}
+        self._cache = _ModelLruCache()
 
     def _compile_dem(self, model: WindowErrorModel) -> Any:
         import stim
@@ -448,8 +483,7 @@ class TesseractDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("TesseractDecoder requires job.window_model")
-        key = id(model)
-        dec = self._cache.get(key)
+        dec = self._cache.get(model)
         if dec is None:
             cfg = td.TesseractConfig(
                 dem=self._compile_dem(model),
@@ -457,7 +491,7 @@ class TesseractDecoder:
                 pqlimit=self.pqlimit,
             )
             dec = cfg.compile_decoder()
-            self._cache[key] = dec
+            self._cache.put(model, dec)
         syn = np.asarray(job.syndrome, dtype=bool)
         pred_mask = int(dec.decode(syn))
         flips = tuple((pred_mask >> i) & 1 for i in range(model.observable_count))

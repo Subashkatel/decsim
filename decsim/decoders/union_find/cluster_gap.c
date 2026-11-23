@@ -451,7 +451,11 @@ static void relax_neighbors(struct search *search,
     int32_t neighbor = workspace->adjacency_neighbor[slot];
     int32_t crossed = parity ^ workspace->adjacency_parity[slot];
     int32_t neighbor_state = 2 * neighbor + crossed;
-    int64_t candidate = distance + workspace->adjacency_weight[slot];
+    int64_t weight = workspace->adjacency_weight[slot];
+    if (weight < 0 || weight >= unreachable_distance - distance) {
+      continue;
+    }
+    int64_t candidate = distance + weight;
     int64_t known = state_distance(search, neighbor_state);
     if (candidate >= known) {
       continue;

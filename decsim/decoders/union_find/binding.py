@@ -13,6 +13,7 @@ import functools
 import math
 import os
 import pathlib
+from typing import Any
 
 import numpy as np
 
@@ -95,8 +96,11 @@ def _load_library(path_str: str) -> ctypes.CDLL:
     return lib
 
 
+_CEXT: Any
 try:
-    from decsim.decoders.union_find import _uf_cext as _CEXT
+    from decsim.decoders.union_find import _uf_cext as _uf_cext_mod  # type: ignore[attr-defined]
+
+    _CEXT = _uf_cext_mod
 except ImportError:  # pragma: no cover - fallback when extension is not built in-place
     _CEXT = None
 

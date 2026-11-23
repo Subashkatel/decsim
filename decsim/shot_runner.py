@@ -27,13 +27,13 @@ from decsim.hierarchy import CommitStage
 from decsim.interfaces import BufferUnit, DecodeJob, TransferItem
 from decsim.observe.metrics import LatencyBreakdown
 from decsim.pauli_frame.frame import PauliFrame
+from decsim.pool import _buf_has_room
 from decsim.shot_state import (
     PatchRunState,
     ShotMetrics,
     SpeculationTotals,
     StalledRound,
     _erased_detectors_to_edges,
-    _sys_buf_has_room,
     _sys_buf_occupancy,
 )
 from decsim.windows.schemes import (
@@ -210,7 +210,7 @@ class ShotRunner:
         woke: list[PatchRunState] = []
         seen_woke: set[str] = set()
         for entry in self.stalled_rounds:
-            if _sys_buf_has_room(sys_inst.syndrome_buffer, entry.unit.size_bits):
+            if _buf_has_room(sys_inst.syndrome_buffer, entry.unit.size_bits):
                 admitted, t_buf = sys_inst.retention.ingest(entry.unit, self.eng.now)
                 if admitted:
                     st = self.patch_states[entry.patch_id]
@@ -602,7 +602,7 @@ class ShotRunner:
                     if not admitted:
                         if getattr(
                             sys_inst.syndrome_buffer, "on_full", "drop"
-                        ) == "stall" and not _sys_buf_has_room(
+                        ) == "stall" and not _buf_has_room(
                             sys_inst.syndrome_buffer, unit.size_bits
                         ):
                             self.stalled_rounds.append(

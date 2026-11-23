@@ -7,7 +7,7 @@ import dataclasses
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from decsim.interfaces import WindowManagerProtocol
@@ -487,7 +487,7 @@ def _cmd_validate(_args: argparse.Namespace) -> int:
                     continue
                 p_err = float(instr.args_copy()[0])
                 for comp in [list(instr.targets_copy())]:
-                    segs: list[list[object]] = [[]]
+                    segs: list[list[Any]] = [[]]
                     for tok in comp:
                         if tok.is_separator():
                             segs.append([])

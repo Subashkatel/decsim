@@ -427,9 +427,13 @@ class ReliableChannel:
                     on_delivered(item, arrive_tick, False)
                 ack_t = arrive_tick + self.ack_latency_ticks
                 assert self.engine is not None
+
+                def _ack_drain(t: int = ack_t) -> None:
+                    self._drain_send_queue(t)
+
                 self.engine.schedule_at(
                     ack_t,
-                    lambda t=ack_t: self._drain_send_queue(t),
+                    _ack_drain,
                     label=f"{self.name}:ack:{psn}",
                 )
                 return
@@ -449,9 +453,13 @@ class ReliableChannel:
                 on_delivered(item, arrive_tick, False)
                 ack_t = arrive_tick + self.ack_latency_ticks
                 assert self.engine is not None
+
+                def _ack_in_order(t: int = ack_t) -> None:
+                    self._drain_send_queue(t)
+
                 self.engine.schedule_at(
                     ack_t,
-                    lambda t=ack_t: self._drain_send_queue(t),
+                    _ack_in_order,
                     label=f"{self.name}:ack:{psn}",
                 )
                 # RFC 6298 / Soft-RoCE: re-arm head retransmit timer for new oldest unacked PSN
@@ -466,9 +474,13 @@ class ReliableChannel:
             nak_psn = self._expected_rx_psn
             nak_arrive = arrive_tick + self.ack_latency_ticks
             assert self.engine is not None
+
+            def _fire_nak(p: int = nak_psn, t: int = nak_arrive) -> None:
+                self._trigger_go_back_n(p, t, from_nak=True)
+
             self.engine.schedule_at(
                 nak_arrive,
-                lambda p=nak_psn, t=nak_arrive: self._trigger_go_back_n(p, t, from_nak=True),
+                _fire_nak,
                 label=f"{self.name}:nak:{nak_psn}",
             )
 

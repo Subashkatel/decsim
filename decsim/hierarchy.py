@@ -69,6 +69,16 @@ class TierEdge:
 
 
 @dataclasses.dataclass(slots=True)
+class _AsyncAcc:
+    """Typed mutable accumulator for `DecodeHierarchy.execute_async`."""
+
+    link: int = 0
+    queue: int = 0
+    decode: int = 0
+    provisional: DecodeResult | None = None
+
+
+@dataclasses.dataclass(slots=True)
 class HierarchyOutcome:
     """Final multi-tier outcome for one decoded window."""
 
@@ -443,7 +453,7 @@ class DecodeHierarchy:
         """Asynchronously route `job` through the L1/L2/L3... DAG on `engine`."""
         records: list[TierExecutionRecord] = []
         escalated_tiers: list[str] = []
-        acc = {"link": 0, "queue": 0, "decode": 0, "provisional": None}
+        acc = _AsyncAcc()
 
         def _finish(
             final_tier: str,
@@ -452,7 +462,7 @@ class DecodeHierarchy:
             finish_t: int,
             dropped: bool = False,
         ) -> None:
-            prov = acc["provisional"] if acc["provisional"] is not None else final_res
+            prov = acc.provisional if acc.provisional is not None else final_res
             on_final(
                 HierarchyOutcome(
                     final_result=final_res,
@@ -460,9 +470,9 @@ class DecodeHierarchy:
                     records=records,
                     final_tier=final_tier,
                     final_job=final_job,
-                    total_link_ticks=int(acc["link"]),
-                    total_queue_ticks=int(acc["queue"]),
-                    total_decode_ticks=int(acc["decode"]),
+                    total_link_ticks=acc.link,
+                    total_queue_ticks=acc.queue,
+                    total_decode_ticks=acc.decode,
                     finish_ticks=finish_t,
                     escalated_tiers=tuple(escalated_tiers),
                     dropped=dropped,
@@ -537,9 +547,9 @@ class DecodeHierarchy:
                         escalated=True, probed=was_probed, disagreed=disagreed
                     )
                 escalated_tiers.append(edge.dst)
-                acc["link"] += link_lat
-                acc["queue"] += ds_rec.queue_wait_ticks + hold_wait
-                acc["decode"] += ds_rec.service_ticks
+                acc.link += link_lat
+                acc.queue += ds_rec.queue_wait_ticks + hold_wait
+                acc.decode += ds_rec.service_ticks
                 _step_after(edge.dst, ds_job, ds_rec, combined, is_entry=False)
 
             for edge, was_probed in racers:
@@ -600,8 +610,8 @@ class DecodeHierarchy:
                             race_state["had_drop"] = True
                             race_state["remaining"] -= 1
                             if race_state["remaining"] == 0 and not race_state["resolved"]:
-                                acc["link"] += link_lat
-                                acc["queue"] += _hw
+                                acc.link += link_lat
+                                acc.queue += _hw
                                 _finish(
                                     cur_tier,
                                     cur_job,
@@ -669,9 +679,9 @@ class DecodeHierarchy:
                             elif race_state["remaining"] == 0:
                                 # Downstream timed out, dropped, or failed to converge:
                                 # fall back to upstream `cur_result` while preserving real latency!
-                                acc["link"] += _ll
-                                acc["queue"] += ds_rec.queue_wait_ticks + _hw2
-                                acc["decode"] += ds_rec.service_ticks
+                                acc.link += _ll
+                                acc.queue += ds_rec.queue_wait_ticks + _hw2
+                                acc.decode += ds_rec.service_ticks
                                 _finish(
                                     cur_tier,
                                     cur_job,
@@ -733,9 +743,9 @@ class DecodeHierarchy:
 
         def _on_entry_done(entry_rec: TierExecutionRecord) -> None:
             records.append(entry_rec)
-            acc["provisional"] = entry_rec.result
-            acc["queue"] += entry_rec.queue_wait_ticks
-            acc["decode"] += entry_rec.service_ticks
+            acc.provisional = entry_rec.result
+            acc.queue += entry_rec.queue_wait_ticks
+            acc.decode += entry_rec.service_ticks
             if observers:
                 payload_e: dict[str, Any] = {
                     "shot": shot_idx,

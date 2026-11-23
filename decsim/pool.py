@@ -644,14 +644,15 @@ class DecoderPool:
                         _launch_slice(u_idx, qj, m)
                         return
                     ov = int(getattr(self.scheduler, "preempt_overhead_ticks", 0))
-                    self.scheduler.preemptions = int(getattr(self.scheduler, "preemptions", 0)) + 1
+                    sched_any: Any = self.scheduler
+                    sched_any.preemptions = int(getattr(sched_any, "preemptions", 0)) + 1
                     m.total_service += ov
                     self.total_busy_ticks += ov
 
                     def _after_yield() -> None:
                         self._unit_busy[u_idx] = False
                         if is_ws:
-                            self.scheduler.enqueue_for_worker(u_idx, qj)
+                            sched_any.enqueue_for_worker(u_idx, qj)
                         else:
                             self._ready_q.append(qj)
                         self._dispatch_async(engine)
@@ -699,10 +700,11 @@ class DecoderPool:
                 label=f"{self.name}:u{unit_idx}:j{qjob.job_id}",
             )
 
+        ws_sched: Any = self.scheduler
         for unit_idx in range(self.num_units):
             while not self._unit_busy[unit_idx]:
                 if is_ws:
-                    qjob = self.scheduler.pop_for_worker(unit_idx)
+                    qjob = ws_sched.pop_for_worker(unit_idx)
                     if qjob is None:
                         break
                 else:
@@ -863,12 +865,13 @@ class DecoderPool:
             if self.footprint is not None
             else self.thermal_domain.stage
         )
+        dec_ev = getattr(self.decoder, "evidence", None)
         if self.timing is not None:
             ev = self.timing.evidence
         elif self._observed_evidence is not None:
             ev = self._observed_evidence
-        elif isinstance(getattr(self.decoder, "evidence", None), EvidenceTag):
-            ev = self.decoder.evidence
+        elif isinstance(dec_ev, EvidenceTag):
+            ev = dec_ev
         elif self.footprint is not None:
             ev = self.footprint.evidence
         else:

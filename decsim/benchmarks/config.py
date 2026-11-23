@@ -464,7 +464,7 @@ def load_system_config(
             cfg = json.loads(text)
         elif suffix in (".yaml", ".yml"):
             try:
-                import yaml
+                import yaml  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise ImportError(
                     "PyYAML is required for .yaml configs (`pip install decsim[yaml]`); "

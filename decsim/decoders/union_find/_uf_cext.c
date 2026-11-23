@@ -37,9 +37,19 @@ static int parse_i64(PyObject *obj, int64_t *out, const char *name) {
   return 0;
 }
 
-static int get_ro_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_bytes,
-                      const char *name) {
-  if (PyObject_GetBuffer(obj, buf, PyBUF_C_CONTIGUOUS) < 0) return -1;
+static int get_ro_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_elems,
+                      Py_ssize_t expected_itemsize, const char *name) {
+  if (PyObject_GetBuffer(obj, buf, PyBUF_STRIDES | PyBUF_C_CONTIGUOUS) < 0) {
+    return -1;
+  }
+  Py_ssize_t expected_bytes = expected_elems * expected_itemsize;
+  if (buf->itemsize != expected_itemsize) {
+    Py_ssize_t got_is = buf->itemsize;
+    PyBuffer_Release(buf);
+    PyErr_Format(PyExc_ValueError, "%s itemsize %zd != expected %zd", name,
+                 got_is, expected_itemsize);
+    return -1;
+  }
   if (buf->len != expected_bytes) {
     Py_ssize_t got = buf->len;
     PyBuffer_Release(buf);
@@ -50,9 +60,19 @@ static int get_ro_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_bytes,
   return 0;
 }
 
-static int get_rw_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_bytes,
-                      const char *name) {
-  if (PyObject_GetBuffer(obj, buf, PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) < 0) {
+static int get_rw_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_elems,
+                      Py_ssize_t expected_itemsize, const char *name) {
+  if (PyObject_GetBuffer(obj, buf,
+                         PyBUF_STRIDES | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) <
+      0) {
+    return -1;
+  }
+  Py_ssize_t expected_bytes = expected_elems * expected_itemsize;
+  if (buf->itemsize != expected_itemsize) {
+    Py_ssize_t got_is = buf->itemsize;
+    PyBuffer_Release(buf);
+    PyErr_Format(PyExc_ValueError, "%s itemsize %zd != expected %zd", name,
+                 got_is, expected_itemsize);
     return -1;
   }
   if (buf->len != expected_bytes) {
@@ -61,6 +81,29 @@ static int get_rw_buf(PyObject *obj, Py_buffer *buf, Py_ssize_t expected_bytes,
     PyErr_Format(PyExc_ValueError, "%s byte length %zd != expected %zd", name,
                  got, expected_bytes);
     return -1;
+  }
+  return 0;
+}
+
+static int validate_edges_and_lengths(int32_t n_det, int32_t n_edge,
+                                      const int32_t *ep_a, const int32_t *ep_b,
+                                      const int64_t *lengths) {
+  for (int32_t i = 0; i < n_edge; ++i) {
+    if (ep_a[i] < 0 || ep_a[i] >= n_det) {
+      PyErr_Format(PyExc_ValueError, "endpoint_a[%d]=%d out of range [0, %d)",
+                   (int)i, (int)ep_a[i], (int)n_det);
+      return -1;
+    }
+    if (ep_b[i] < -1 || ep_b[i] >= n_det) {
+      PyErr_Format(PyExc_ValueError, "endpoint_b[%d]=%d out of range [-1, %d)",
+                   (int)i, (int)ep_b[i], (int)n_det);
+      return -1;
+    }
+    if (lengths[i] < 0) {
+      PyErr_Format(PyExc_ValueError, "lengths[%d]=%lld must be >= 0", (int)i,
+                   (long long)lengths[i]);
+      return -1;
+    }
   }
   return 0;
 }
@@ -125,39 +168,31 @@ static PyObject *py_uf_decode(PyObject *self, PyObject *const *args,
   Py_buffer b_epa = {0}, b_epb = {0}, b_len = {0}, b_syn = {0};
   Py_buffer b_sel = {0}, b_cls = {0}, b_lo = {0}, b_hi = {0};
 
-  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge * 4, "endpoint_a") < 0)
+  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge, 4, "endpoint_a") < 0)
     goto fail0;
-  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge * 4, "endpoint_b") < 0)
+  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge, 4, "endpoint_b") < 0)
     goto fail1;
-  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge * 8, "lengths") < 0)
+  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge, 8, "lengths") < 0)
     goto fail2;
-  if (get_ro_buf(args[5], &b_syn, (Py_ssize_t)n_det, "syndrome") < 0)
+  if (get_ro_buf(args[5], &b_syn, (Py_ssize_t)n_det, 1, "syndrome") < 0)
     goto fail3;
-  if (get_rw_buf(args[6], &b_sel, (Py_ssize_t)n_edge, "selected") < 0)
+  if (get_rw_buf(args[6], &b_sel, (Py_ssize_t)n_edge, 1, "selected") < 0)
     goto fail4;
-  if (get_rw_buf(args[7], &b_cls, (Py_ssize_t)n_edge, "is_closed") < 0)
+  if (get_rw_buf(args[7], &b_cls, (Py_ssize_t)n_edge, 1, "is_closed") < 0)
     goto fail5;
-  if (get_rw_buf(args[8], &b_lo, (Py_ssize_t)n_edge * 8, "lo_tick") < 0)
+  if (get_rw_buf(args[8], &b_lo, (Py_ssize_t)n_edge, 8, "lo_tick") < 0)
     goto fail6;
-  if (get_rw_buf(args[9], &b_hi, (Py_ssize_t)n_edge * 8, "hi_tick") < 0)
+  if (get_rw_buf(args[9], &b_hi, (Py_ssize_t)n_edge, 8, "hi_tick") < 0)
     goto fail7;
 
   const int32_t *ep_a = (const int32_t *)b_epa.buf;
   const int32_t *ep_b = (const int32_t *)b_epb.buf;
+  const int64_t *lengths_ro = (const int64_t *)b_len.buf;
   const uint8_t *syn = (const uint8_t *)b_syn.buf;
   uint8_t *selected = (uint8_t *)b_sel.buf;
 
-  for (int32_t i = 0; i < n_edge; ++i) {
-    if (ep_a[i] < 0 || ep_a[i] >= n_det) {
-      PyErr_Format(PyExc_ValueError, "endpoint_a[%d]=%d out of range [0, %d)",
-                   (int)i, (int)ep_a[i], (int)n_det);
-      goto fail8;
-    }
-    if (ep_b[i] < -1 || ep_b[i] >= n_det) {
-      PyErr_Format(PyExc_ValueError, "endpoint_b[%d]=%d out of range [-1, %d)",
-                   (int)i, (int)ep_b[i], (int)n_det);
-      goto fail8;
-    }
+  if (validate_edges_and_lengths(n_det, n_edge, ep_a, ep_b, lengths_ro) < 0) {
+    goto fail8;
   }
 
   size_t ne = (size_t)(n_edge > 0 ? n_edge : 1);
@@ -289,22 +324,23 @@ static PyObject *py_cluster_gap(PyObject *self, PyObject *const *args,
   Py_buffer b_cls = {0}, b_lo = {0}, b_hi = {0}, b_bb = {0};
   int has_bb = (args[9] != Py_None);
 
-  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge * 4, "endpoint_a") < 0)
+  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge, 4, "endpoint_a") < 0)
     goto fail0;
-  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge * 4, "endpoint_b") < 0)
+  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge, 4, "endpoint_b") < 0)
     goto fail1;
-  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge * 8, "lengths") < 0)
+  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge, 8, "lengths") < 0)
     goto fail2;
-  if (get_ro_buf(args[5], &b_par, (Py_ssize_t)n_edge, "logical_parity") < 0)
+  if (get_ro_buf(args[5], &b_par, (Py_ssize_t)n_edge, 1, "logical_parity") < 0)
     goto fail3;
-  if (get_ro_buf(args[6], &b_cls, (Py_ssize_t)n_edge, "is_closed") < 0)
+  if (get_ro_buf(args[6], &b_cls, (Py_ssize_t)n_edge, 1, "is_closed") < 0)
     goto fail4;
-  if (get_ro_buf(args[7], &b_lo, (Py_ssize_t)n_edge * 8, "lo_tick") < 0)
+  if (get_ro_buf(args[7], &b_lo, (Py_ssize_t)n_edge, 8, "lo_tick") < 0)
     goto fail5;
-  if (get_ro_buf(args[8], &b_hi, (Py_ssize_t)n_edge * 8, "hi_tick") < 0)
+  if (get_ro_buf(args[8], &b_hi, (Py_ssize_t)n_edge, 8, "hi_tick") < 0)
     goto fail6;
   if (has_bb) {
-    if (get_ro_buf(args[9], &b_bb, (Py_ssize_t)n_edge, "buffer_boundary") < 0)
+    if (get_ro_buf(args[9], &b_bb, (Py_ssize_t)n_edge, 1, "buffer_boundary") <
+        0)
       goto fail7;
   }
 
@@ -316,6 +352,11 @@ static PyObject *py_cluster_gap(PyObject *self, PyObject *const *args,
   const int64_t *lo = (const int64_t *)b_lo.buf;
   const int64_t *hi = (const int64_t *)b_hi.buf;
   const uint8_t *bb = has_bb ? (const uint8_t *)b_bb.buf : NULL;
+
+  if (validate_edges_and_lengths(n_det, n_edge, ep_a, ep_b, lengths) < 0) {
+    if (has_bb) PyBuffer_Release(&b_bb);
+    goto fail7;
+  }
 
   int64_t gap_out = -1;
   int32_t status = 0;
@@ -465,22 +506,29 @@ static PyObject *py_extra_growth(PyObject *self, PyObject *const *args,
   Py_buffer b_epa = {0}, b_epb = {0}, b_len = {0}, b_par = {0}, b_syn = {0};
   Py_buffer b_cls = {0}, b_lo = {0}, b_hi = {0};
 
-  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge * 4, "endpoint_a") < 0)
+  if (get_ro_buf(args[2], &b_epa, (Py_ssize_t)n_edge, 4, "endpoint_a") < 0)
     goto fail0;
-  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge * 4, "endpoint_b") < 0)
+  if (get_ro_buf(args[3], &b_epb, (Py_ssize_t)n_edge, 4, "endpoint_b") < 0)
     goto fail1;
-  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge * 8, "lengths") < 0)
+  if (get_ro_buf(args[4], &b_len, (Py_ssize_t)n_edge, 8, "lengths") < 0)
     goto fail2;
-  if (get_ro_buf(args[5], &b_par, (Py_ssize_t)n_edge, "logical_parity") < 0)
+  if (get_ro_buf(args[5], &b_par, (Py_ssize_t)n_edge, 1, "logical_parity") < 0)
     goto fail3;
-  if (get_ro_buf(args[6], &b_syn, (Py_ssize_t)n_det, "syndrome") < 0)
+  if (get_ro_buf(args[6], &b_syn, (Py_ssize_t)n_det, 1, "syndrome") < 0)
     goto fail4;
-  if (get_ro_buf(args[8], &b_cls, (Py_ssize_t)n_edge, "is_closed") < 0)
+  if (get_ro_buf(args[8], &b_cls, (Py_ssize_t)n_edge, 1, "is_closed") < 0)
     goto fail5;
-  if (get_ro_buf(args[9], &b_lo, (Py_ssize_t)n_edge * 8, "lo_tick") < 0)
+  if (get_ro_buf(args[9], &b_lo, (Py_ssize_t)n_edge, 8, "lo_tick") < 0)
     goto fail6;
-  if (get_ro_buf(args[10], &b_hi, (Py_ssize_t)n_edge * 8, "hi_tick") < 0)
+  if (get_ro_buf(args[10], &b_hi, (Py_ssize_t)n_edge, 8, "hi_tick") < 0)
     goto fail7;
+
+  if (validate_edges_and_lengths(n_det, n_edge, (const int32_t *)b_epa.buf,
+                                 (const int32_t *)b_epb.buf,
+                                 (const int64_t *)b_len.buf) < 0) {
+    PyBuffer_Release(&b_hi);
+    goto fail7;
+  }
 
   const uint8_t *parity = (const uint8_t *)b_par.buf;
   uint8_t any_par = 0;

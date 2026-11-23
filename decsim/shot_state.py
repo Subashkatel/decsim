@@ -17,13 +17,6 @@ from decsim.windows.schemes import SpeculativeVerifier, WindowSpec
 from decsim.workloads.workloads import PatchStream
 
 
-def _sys_buf_has_room(buf: Any, size_bits: int) -> bool:
-    try:
-        return bool(buf.has_room(size_bits=size_bits, units=1))
-    except TypeError:
-        return bool(buf.has_room(size_bits))
-
-
 def _sys_buf_occupancy(buf: Any) -> int:
     if hasattr(buf, "occupancy_units"):
         return int(buf.occupancy_units)

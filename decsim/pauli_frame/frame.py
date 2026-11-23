@@ -13,7 +13,7 @@ Tracks logical Pauli frames per logical patch:
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 
 from decsim.engine import Clock
 
@@ -58,13 +58,13 @@ class PauliFrame:
         self._port_free: list[int] = [0] * write_ports
         self._frames: dict[object, list[int]] = {}
         # (patch_id, window_id) -> committed flips & finalized status
-        self._window_flips: dict[tuple[object, int], tuple[int, ...]] = {}
-        self._finalized: set[tuple[object, int]] = set()
+        self._window_flips: dict[tuple[object, Hashable], tuple[int, ...]] = {}
+        self._finalized: set[tuple[object, Hashable]] = set()
         # patch_id -> set of window_ids crossed by a non-Clifford T-barrier
-        self._crossed_barrier_windows: dict[object, set[int]] = {}
+        self._crossed_barrier_windows: dict[object, set[Hashable]] = {}
         self.stats = PauliFrameStats()
 
-    def _is_barrier_crossed(self, patch_id: object, window_id: int) -> bool:
+    def _is_barrier_crossed(self, patch_id: object, window_id: Hashable) -> bool:
         return window_id in self._crossed_barrier_windows.get(patch_id, ())
 
     def _claim_write_port(self, now: int) -> int:
@@ -94,7 +94,7 @@ class PauliFrame:
     def commit(
         self,
         patch_id: object,
-        window_id: int,
+        window_id: Hashable,
         flips: Sequence[int],
         now: int,
         *,

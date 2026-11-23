@@ -449,6 +449,48 @@ def test_uf_cext_differential_parity_and_refcount_stability(
     res_hg = uf_dec.decode(DecodeJob("P0", 0, np.array([1, 1, 0], dtype=np.uint8), 1, hg_model))
     assert res_hg.converged is False
 
+    # 2b. Direct C-API validation: reject negative lengths and wrong dtype itemsize
+    cext = uf_binding._CEXT
+    assert cext is not None
+    ep_a_ok = np.array([0, 1], dtype=np.int32)
+    ep_b_ok = np.array([1, -1], dtype=np.int32)
+    syn_ok = np.array([1, 0], dtype=np.uint8)
+    sel_ok = np.zeros(2, dtype=np.uint8)
+    cls_ok = np.zeros(2, dtype=np.uint8)
+    lo_ok = np.zeros(2, dtype=np.int64)
+    hi_ok = np.zeros(2, dtype=np.int64)
+    with pytest.raises(ValueError, match="must be >= 0"):
+        cext.decode(
+            2,
+            2,
+            ep_a_ok,
+            ep_b_ok,
+            np.array([-4, 2], dtype=np.int64),
+            syn_ok,
+            sel_ok,
+            cls_ok,
+            lo_ok,
+            hi_ok,
+            GrowthStep,
+            True,
+        )
+    # Matching total bytes (8 bytes) but wrong itemsize (int64 instead of int32)
+    with pytest.raises(ValueError, match="itemsize"):
+        cext.decode(
+            2,
+            2,
+            np.array([0], dtype=np.int64),
+            ep_b_ok,
+            np.array([2, 2], dtype=np.int64),
+            syn_ok,
+            sel_ok,
+            cls_ok,
+            lo_ok,
+            hi_ok,
+            GrowthStep,
+            True,
+        )
+
     # 3. 1,000-call CPython refcount stability check (zero reference leaks)
     syn_ref = dets[1].astype(np.uint8)
     # Warm caches first

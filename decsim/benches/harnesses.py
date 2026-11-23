@@ -213,9 +213,13 @@ class BufferBench:
             _schedule_consumer()
 
         for ev in events:
+
+            def _sched_arr(e: ArrivalEvent = ev) -> None:
+                _handle_arrival(e)
+
             eng.schedule_at(
                 ev.arrival_ticks,
-                lambda e=ev: _handle_arrival(e),
+                _sched_arr,
                 label=f"arr:{ev.seq_id}",
             )
 
@@ -605,7 +609,7 @@ class DecoderBench:
                     window_model=wm,
                 )
                 if self.timing is not None and hasattr(self.timing, "time_call"):
-                    res, stages = self.timing.time_call(lambda j=job: self.decoder.decode(j))  # type: ignore[attr-defined]
+                    res, stages = self.timing.time_call(lambda j=job: self.decoder.decode(j))
                     svc_ticks = stages.total_ticks()
                 else:
                     res = self.decoder.decode(job)

@@ -58,12 +58,12 @@ from decsim.observe.metrics import (
     wilson_ci,
 )
 from decsim.pauli_frame.frame import PauliFrame
+from decsim.pool import _buf_has_room as _sys_buf_has_room
 from decsim.qpu.qpu import QPU, SuperconductingQpu
 from decsim.schedulers.policies import MostCritical
 from decsim.shot_runner import (
     ShotRunner,
     _erased_detectors_to_edges,
-    _sys_buf_has_room,
     _sys_buf_occupancy,
 )
 from decsim.timing.models import FixedLatency, HeliosFpgaCycleModel

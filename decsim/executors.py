@@ -1082,9 +1082,13 @@ class SpeculativeExecutor(WindowExecutor):
                     if rb_pen > 0:
                         resume_at = runner.eng.now + rb_pen
                         sp.cooldown_until = max(sp.cooldown_until, resume_at)
+
+                        def _resume_rb(_st: PatchRunState = st) -> None:
+                            runner.try_launch_ready_windows(_st)
+
                         runner.eng.schedule_at(
                             resume_at,
-                            lambda _st=st: runner.try_launch_ready_windows(_st),
+                            _resume_rb,
                             label=f"spec_rb:{pid}:from_w{w_chk}",
                         )
                     break

@@ -52,7 +52,7 @@ jobs:
       - name: Install editable package with CPython extension
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[run,dev]"
+          python -m pip install -e ".[run,test,viz,yaml,dev]"
       - name: Verify lazy imports
         run: |
           python -c "
@@ -71,7 +71,7 @@ jobs:
           DECSIM_UNION_FIND_LIBRARY="$PWD/decsim/decoders/union_find/union_find_sanitized.so" \
             LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
             ASAN_OPTIONS=detect_leaks=0 \
-            pytest tests/test_combinatorial_matrix.py -k "uf_cext or parity" -q
+            pytest tests/test_union_find_and_gaps.py tests/test_combinatorial_matrix.py -k "union_find or gap or uf_cext or parity" -q
 
   pkg-smoke:
     runs-on: ubuntu-latest
@@ -102,5 +102,5 @@ jobs:
       - name: Smoke-test installed wheel in clean environment
         run: |
           python -m venv /tmp/wheel-smoke
-          /tmp/wheel-smoke/bin/pip install dist/*.whl "stim>=1.12" "pymatching>=2.1" "sinter>=1.12"
+          /tmp/wheel-smoke/bin/pip install dist/*.whl "stim>=1.13" "pymatching>=2.2" "scipy>=1.11" "sinter>=1.13"
           /tmp/wheel-smoke/bin/decsim validate

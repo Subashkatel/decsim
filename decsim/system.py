@@ -365,6 +365,9 @@ class System:
         total_horizon_ticks = 0
         total_stall_ticks = 0
         peak_buf_units = 0
+        shot_slopes: list[float] = []
+        shot_q_deltas: list[float] = []
+        max_windows_per_shot = 0
         pf_prov = 0
         pf_final = 0
         pf_rep = 0
@@ -389,6 +392,7 @@ class System:
         }
 
         for shot_idx in range(shots):
+            bd_start = len(breakdowns)
             st = ShotRunner(
                 system=self,
                 workload=workload,
@@ -398,6 +402,24 @@ class System:
                 latencies_us=latencies_us,
                 breakdowns=breakdowns,
             ).run()
+            n_bd = len(breakdowns) - bd_start
+            if n_bd > max_windows_per_shot:
+                max_windows_per_shot = n_bd
+            if n_bd >= 3:
+                q_arr = np.fromiter(
+                    (breakdowns[i].queue_us for i in range(bd_start, len(breakdowns))),
+                    dtype=np.float64,
+                    count=n_bd,
+                )
+                idx_mean = 0.5 * (n_bd - 1)
+                q_mean = float(q_arr.mean())
+                var_x = (n_bd * n_bd - 1) / 12.0
+                slope = float(
+                    np.dot(np.arange(n_bd, dtype=np.float64) - idx_mean, q_arr - q_mean)
+                ) / (n_bd * var_x)
+                half = n_bd // 2
+                shot_slopes.append(slope)
+                shot_q_deltas.append(float(q_arr[-half:].mean() - q_arr[:half].mean()))
             if st.failed:
                 logical_errors += 1
             for pid_f in st.patch_failed:
@@ -498,6 +520,20 @@ class System:
             1.0,
             (round_drops / max(1, total_rounds_emitted)) + (window_drops / max(1, total_windows)),
         )
+        total_qpu_emit_ticks = max(1, int(round(shot_wall_s * 1e12 * shots)))
+        offered_load = max(
+            (
+                pool.total_busy_ticks / max(1, pool.num_units * total_qpu_emit_ticks)
+                for pool in self.hierarchy.pools.values()
+            ),
+            default=0.0,
+        )
+        backlog_slope = float(sum(shot_slopes) / len(shot_slopes)) if shot_slopes else 0.0
+        mean_q_delta = float(sum(shot_q_deltas) / len(shot_q_deltas)) if shot_q_deltas else 0.0
+        is_diverging = (
+            max_windows_per_shot >= 3 and backlog_slope > 0.05 and mean_q_delta > 0.1
+        ) or (max_windows_per_shot >= 2 and offered_load >= 1.0)
+        keeps_up = not is_diverging
 
         comp_ev: dict[str, Any] = {}
         for z_name, z_obj in self.qpu.zones.items():
@@ -516,6 +552,9 @@ class System:
             "latency_hist": compute_latency_histogram(latencies_us),
             "per_patch_ler": per_patch_ler,
             "per_patch_rounds": {p.patch_id: p.total_rounds for p in workload.patches},
+            "offered_load": offered_load,
+            "keeps_up": keeps_up,
+            "backlog_slope_us_per_window": backlog_slope,
             "pauli_frame": {
                 "provisional_commits": pf_prov,
                 "final_commits": pf_final,
@@ -575,6 +614,8 @@ class System:
             effective_qlops=effective_qlops,
             effective_rounds_per_sec=eff_rounds_per_s,
             total_windows=total_windows,
+            keeps_up=keeps_up,
+            backlog_slope_us_per_window=backlog_slope,
             extra=extra_payload,
         )
         ev_audit = audit_evidence(report, component_evidence=comp_ev)

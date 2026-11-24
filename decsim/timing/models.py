@@ -284,9 +284,9 @@ class ChmSramSpillModel:
 
 
 class GpuKernelPipeline:
-    """GPU RX -> Dispatch -> Decode -> TX kernel pipeline with jitter (2510.25213)."""
+    """Analytical GPU RX -> Dispatch -> Decode -> TX kernel pipeline with batch scaling."""
 
-    evidence = EvidenceTag.MEASURED_CLASSICAL_LOOP
+    evidence = EvidenceTag.ANALYTICAL
 
     def __init__(
         self,

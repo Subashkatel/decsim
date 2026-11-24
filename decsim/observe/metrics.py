@@ -146,11 +146,13 @@ class ShotReport:
         default_factory=lambda: ThermalSummary(stage_mw={}, stage_budgets_mw={})
     )
 
-    # C5: Throughput & Effective QLOPS
+    # C5: Throughput, backlog stability & Effective QLOPS
     peak_qlops: float = 0.0
     effective_qlops: float = 0.0
     effective_rounds_per_sec: float = 0.0
     total_windows: int = 0
+    keeps_up: bool = True
+    backlog_slope_us_per_window: float = 0.0
     extra: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -199,6 +201,8 @@ class ShotReport:
             "effective_qlops": self.effective_qlops,
             "effective_rounds_per_sec": self.effective_rounds_per_sec,
             "total_windows": self.total_windows,
+            "keeps_up": self.keeps_up,
+            "backlog_slope_us_per_window": self.backlog_slope_us_per_window,
             "extra": dict(self.extra),
         }
 
@@ -259,6 +263,8 @@ class ShotReport:
             effective_qlops=float(data.get("effective_qlops", 0.0)),
             effective_rounds_per_sec=float(data.get("effective_rounds_per_sec", 0.0)),
             total_windows=int(data.get("total_windows", 0)),
+            keeps_up=bool(data.get("keeps_up", True)),
+            backlog_slope_us_per_window=float(data.get("backlog_slope_us_per_window", 0.0)),
             extra=dict(data.get("extra", {})),
         )
 
@@ -557,10 +563,15 @@ def format_summary_table(
         tiers = ", ".join(
             f"{k}:{v.escalation_rate * 100:.1f}%esc" for k, v in rep.tier_reports.items()
         )
+        mean_str = (
+            f"{rep.latency_mean_us:.2f}"
+            if rep.keeps_up
+            else f"{rep.latency_mean_us:.2f} [DIVERGING]"
+        )
         lines.append(
             f"| {label} | {rep.num_shots} | "
             f"{rep.logical_error_rate:.4g} [{rep.ler_ci_low:.3g},{rep.ler_ci_high:.3g}] | "
-            f"{rep.latency_mean_us:.2f} | {rep.latency_p99_us:.2f} | "
+            f"{mean_str} | {rep.latency_p99_us:.2f} | "
             f"{rep.buffer_drop_rate * 100:.2f}% | {rep.effective_qlops:.1f} | {tiers} |"
         )
     return "\n".join(lines)

@@ -18,26 +18,23 @@ Systems simulators lose credibility when analytical approximations are presented
 - **Independently Verified Core** (checked against Stim, PyMatching, `qLDPC`, brute-force Meister ClusterGap, Helios RTL, D/D/1 queueing theory, and `decsim` v1 Part J):
   - `Engine`, `FaultCatalog`, `WindowErrorModel`, `SlidingWindow`, absorbing `DoubleWindow`
   - `UnionFindDecoder`, `PyMatchingDecoder`, `CorrelatedPyMatchingDecoder`, `ClusterGap`, `ExtraClusterGap`
-  - `HeliosFpgaCycleModel`, `DetectionEventTime`, `FixedLatency`, `GpuKernelPipeline`, `PairCompare`
+  - `HeliosFpgaCycleModel`, `DetectionEventTime`, `FixedLatency`, `PairCompare`
   - `HardwareTraceDecoder`, `SubprocessDecoder`, `SinterDecoderAdapter`, `PauliFrame`, `SyndromeBuffer`
 - **Analytical / Research-Extension Modules** (unit- and A/B-tested internally, not independently cross-validated against external hardware/RTL):
-  - `ParallelWindow`, `AdaptiveWindow`, `SpeculativeWindow`, `MagicStateFactory` / `GapPricedCultivator`, `DecoderChip` / `TechLibrary`, `NeutralAtomQpu` / `HeliosQccdQpu` / `SpinQubitQpu`, transversal decoders, `NeuralProxyDecoder`, and `RelayBPDecoder` / `TesseractDecoder` / `bivariate_bicycle_memory`.
+  - `GpuKernelPipeline` (tagged `EvidenceTag.ANALYTICAL`; default `4 µs` decode and `0.15`/`0.20` batch slopes are analytical assumptions), `ParallelWindow`, `AdaptiveWindow`, `SpeculativeWindow`, `MagicStateFactory` / `GapPricedCultivator`, `DecoderChip` / `TechLibrary`, `NeutralAtomQpu` / `HeliosQccdQpu` / `SpinQubitQpu`, transversal decoders, `NeuralProxyDecoder`, and `RelayBPDecoder` / `TesseractDecoder` / `bivariate_bicycle_memory`.
 
-## Stall-Idling Noise Calibration vs. Exact Stim (`SI1000`)
+## Stall-Idling Noise Calibration vs. Exact Stim (`SD6` & `SI1000`)
 
-`QPU.stall_idling_error_prob` models `n_rounds = stall_us / round_us` idle QEC cycles with per-round logical error `p_L_round = (0.03 / d) * (p / p_th)^((d+1)/2)` (`p_th = 0.0068` for `SI1000`, `0.009` for `SD6`), and `ShotRunner` XORs stall-induced flips mod-2 onto the patch observable so multi-barrier stalls stay physically bounded (`<= 0.50`). Measured against 4,000-shot Stim + PyMatching `SI1000` idle rounds:
+`QPU.stall_idling_error_prob` models `n_rounds = stall_us / round_us` idle QEC cycles with per-round logical error `p_L_round = A * (p / p_th)^((d+1)/2)`, where `ShotRunner` XORs stall-induced flips mod-2 onto `obs_stall_mask` so multi-barrier stalls stay physically bounded (`<= 0.50`). Note: stalls do not dynamically splice extra decoded rounds into the Stim circuit (the feedback loop where stalled rounds generate additional decoding work is not modeled).
 
-| Distance `d` | Physical `p` | Idle Rounds | Stim LER | Formula LER | Ratio (Formula / Stim) |
-|---:|---:|---:|---:|---:|---:|
-| 3 | `2e-3` | 10 / 25 | `0.0095` / `0.0205` | `0.0086` / `0.0212` | `0.90x` / `1.03x` |
-| 3 | `4e-3` | 10 / 25 | `0.0415` / `0.0810` | `0.0335` / `0.0797` | `0.81x` / `0.98x` |
-| 3 | `6e-3` | 10 / 25 | `0.0835` / `0.1440` | `0.0726` / `0.1623` | `0.87x` / `1.13x` |
-| 5 | `2e-3` | 10 / 25 | `0.0020` / `0.0050` | `0.0015` / `0.0038` | `0.76x` / `0.76x` |
-| 5 | `4e-3` | 10 / 25 | `0.0238` / `0.0403` | `0.0121` / `0.0297` | `0.51x` / `0.74x` |
-| 5 | `6e-3` | 10 / 25 | `0.0573` / `0.1072` | `0.0397` / `0.0935` | `0.69x` / `0.87x` |
-| 7 | `2e-3` | 10 / 25 | `0.0005` / `0.0010` | `0.0003` / `0.0008` | `0.64x` / `0.80x` |
-| 7 | `4e-3` | 10 / 25 | `0.0075` / `0.0165` | `0.0051` / `0.0127` | `0.68x` / `0.77x` |
-| 7 | `6e-3` | 10 / 25 | `0.0445` / `0.0882` | `0.0254` / `0.0611` | `0.57x` / `0.69x` |
+Fitted against 200k–400k-shot Stim + PyMatching idle rounds across `d ∈ {3, 5, 7}` and `p ∈ [0.001, 0.005]` (`independent_check_2026-11-23_c1e46c8/t20_fit.py`):
+
+| Noise Model | Fitted Per-Round Formula | `d = 3` (Formula / Stim) | `d = 5` (Formula / Stim) | `d = 7` (Formula / Stim) |
+|---|---|---:|---:|---:|
+| **`SD6`** (default) | `0.018 * (p / 0.0089)^((d+1)/2)` | `0.96–1.06x` | `0.95–1.03x` | `0.95–1.09x` |
+| **`SI1000`** | `0.011 * (p / 0.0083)^((d+1)/2)` | `0.92–1.01x` | `0.92–1.40x`* | `0.94–1.03x` |
+
+*\*The `1.40x` SI1000 point is `d=5, p=0.001`, which carries a 14% Monte Carlo statistical error.*
 
 ## `EvidenceTag` Hierarchy (Weakest → Strongest)
 

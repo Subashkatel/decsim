@@ -362,6 +362,8 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         effective_rounds_per_sec=sum(r.effective_rounds_per_sec * r.num_shots for r in reports)
         / max(1, total_shots),
         total_windows=total_wins,
+        keeps_up=all(r.keeps_up for r in reports),
+        backlog_slope_us_per_window=_wavg(lambda r: r.backlog_slope_us_per_window),
         extra=extra_out,
     )
     agg.extra["evidence_audit"] = audit_evidence(agg).to_dict()

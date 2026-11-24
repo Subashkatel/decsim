@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Wired QPU round pause, timestamp shifting, and `total_stall_us` accounting on `SyndromeBuffer(on_full="stall")`.
   - Made `HardwareTraceDecoder` raise on duplicate `.csv`/`.jsonl`/dict keys and added `unused_row_count` / `unused_keys` reporting across `HardwareTraceDecoder`, `ReplayDecoder`, and `decsim trace replay`.
   - Added fail-fast `RuntimeError` when `feedback_link` drops/never invokes its delivery callback for a committed window.
-  - Fixed multi-barrier stall idling to XOR mod-2 onto `obs_stall_mask` (physically bounded `<= 0.50`) and calibrated `stall_idling_error_prob` to within `0.51–1.13x` of Stim `SI1000` (`d=3,5,7`).
+  - Fixed multi-barrier stall idling to XOR mod-2 onto `obs_stall_mask` (physically bounded `<= 0.50`) and refitted `stall_idling_error_prob` per noise model against 200k–400k-shot Stim (`SD6`: `0.018 * (p / 0.0089)^((d+1)/2)`, `0.95–1.09x`; `SI1000`: `0.011 * (p / 0.0083)^((d+1)/2)`, `0.92–1.03x`).
+  - Re-tagged `GpuKernelPipeline` as `EvidenceTag.ANALYTICAL` and moved it out of the verified core list.
+  - Added `ShotReport.keeps_up`, `ShotReport.backlog_slope_us_per_window`, `extra["offered_load"]`, and `[DIVERGING]` flagging in `format_summary_table` so overloaded runs (`rho >= 1`) are explicitly identified.
   - Added `scipy>=1.11`, `stim>=1.13`, and `pymatching>=2.2` to `[project].dependencies` in `pyproject.toml` while preserving lazy top-level imports (`loaded == []`).
 - **Physics & Hypergraph Extensions**: Added activity + link cryo-thermal power (`thermal_model="activity"`), catalog-level DEM bursts, `mismatched_workload`, entangled cross-patch barriers (`sync_entangled_barriers=True`), `barrier_violation_policy`, `color_code_workload`, lazy `bivariate_bicycle_memory`, and hardened `PyMatchingDecoder(correlated=True)`, `BeliefMatchingDecoder`, `RelayBPDecoder`, and `TesseractDecoder`.

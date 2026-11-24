@@ -699,3 +699,43 @@ def test_step1_audit_closure_batch_stall_trace_feedback_erasure_xor(tmp_path: ob
         barrier_mode="stall",
     ).run(wl_heavy, shots=200, seed=0)
     assert rep_heavy.logical_error_rate <= 0.58
+
+    # 7. Option A: SD6 & SI1000 stall fits, GpuKernelPipeline ANALYTICAL tag, & keeps_up flagging
+    from decsim.interfaces import EvidenceTag
+    from decsim.observe import format_summary_table
+
+    assert GpuKernelPipeline().evidence == EvidenceTag.ANALYTICAL
+    qpu_fit = SuperconductingQpu(distance=5)
+    p_sd6_d5 = qpu_fit.stall_idling_error_prob(
+        us_to_ticks(25.0), distance=5, physical_error_rate=3e-3, noise_model="sd6"
+    )
+    p_si_d5 = qpu_fit.stall_idling_error_prob(
+        us_to_ticks(25.0), distance=5, physical_error_rate=3e-3, noise_model="si1000"
+    )
+    # 0.018*(0.003/0.0089)^3 ~= 6.9e-4/r -> ~0.017 over 25r; SI1000 ~0.013 over 25r
+    assert 0.012 < p_sd6_d5 < 0.024
+    assert 0.009 < p_si_d5 < 0.018
+
+    wl_q = multi_patch_memory(num_patches=1, distance=3, rounds=30, p=2e-3)
+    rep_fast = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=1.0))
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+    ).run(wl_q, shots=3, seed=0)
+    rep_slow = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=5.0))
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+    ).run(wl_q, shots=3, seed=0)
+    assert rep_fast.keeps_up is True
+    assert rep_fast.backlog_slope_us_per_window == pytest.approx(0.0, abs=1e-6)
+    assert rep_slow.keeps_up is False
+    assert rep_slow.backlog_slope_us_per_window > 1.0
+    assert "[DIVERGING]" in format_summary_table([("slow", rep_slow)])
+    assert "[DIVERGING]" not in format_summary_table([("fast", rep_fast)])

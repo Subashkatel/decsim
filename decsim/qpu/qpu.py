@@ -198,11 +198,12 @@ class QPU:
 
         When `distance >= 3`, models the stalled logical patch running
         `n_rounds = stall_us / round_us` idle QEC cycles with code-suppressed
-        logical error rate `p_L_round = min(0.5, 0.1 * (p_eff / p_th)^((d+1)/2))`.
+        per-round logical error rate `p_L_round = min(0.5, A * (p_eff / p_th)^((d+1)/2))`.
         When `physical_error_rate` is supplied (from `workload.p`), uses
-        calibrated threshold `p_th = 0.0068` (SI1000) or `0.009` (SD6/depolarizing)
-        so stall decoherence matches circuit-level Stim idle rounds within `<2x`;
-        otherwise falls back to `zone.idling_rate_per_us`.
+        high-shot Stim-fitted constants (`SI1000`: `A=0.011, p_th=0.0083`,
+        `SD6`/default: `A=0.018, p_th=0.0089`, matching Stim across `d=3..7`
+        and `p=0.001..0.005` within `0.92-1.09x`); otherwise falls back to
+        `zone.idling_rate_per_us`.
         """
         if stall_ticks <= 0:
             return 0.0
@@ -214,9 +215,11 @@ class QPU:
         n_rounds = stall_us / round_us
         if physical_error_rate is not None and physical_error_rate > 0.0:
             nm = (noise_model or zone.noise_model or "si1000").lower()
-            p_th = 0.0068 if "si1000" in nm else 0.009
+            if "si1000" in nm:
+                prefactor, p_th = 0.011, 0.0083
+            else:
+                prefactor, p_th = 0.018, 0.0089
             p_eff = float(physical_error_rate)
-            prefactor = 0.03 / float(int(distance))
         else:
             if zone.idling_rate_per_us <= 0.0:
                 return 0.0

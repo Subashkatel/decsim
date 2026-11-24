@@ -416,6 +416,12 @@ def test_interop_hardening_subprocess_timeout_hw_trace_strict_and_sinter_overlay
         "    def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:\n"
         "        return StageCycles(\n"
         "            compute=self.compute_cycles, clock=ROOM_CLOCK_1GHZ, evidence=self.evidence\n"
+        "        )\n"
+        "    def estimate_batch(self, jobs, results) -> StageCycles:\n"
+        "        return StageCycles(\n"
+        "            compute=self.compute_cycles + 50 * max(0, len(jobs) - 1),\n"
+        "            clock=ROOM_CLOCK_1GHZ,\n"
+        "            evidence=self.evidence,\n"
         "        )\n",
         encoding="utf-8",
     )
@@ -484,6 +490,8 @@ def test_deterministic_cpu_gpu_links_and_micro_batching() -> None:
     # 4 patches arriving simultaneously -> coalesced into micro-batches of size 4!
     wl4 = multi_patch_memory(num_patches=4, distance=3, rounds=6, p=4e-3)
     gpu_dec = _BatchTrackingDecoder()
+    from decsim.timing import GpuKernelPipeline
+
     sys_gpu = System(
         hierarchy=DecodeHierarchy(
             tiers=[
@@ -491,7 +499,7 @@ def test_deterministic_cpu_gpu_links_and_micro_batching() -> None:
                     name="GPU",
                     decoder=gpu_dec,
                     num_units=1,
-                    timing=FixedLatency(latency_us=2.0),
+                    timing=GpuKernelPipeline(decode_us=2.0, jitter_ns=0.0, seed=0),
                     max_batch_size=4,
                     max_batch_wait_us=0.5,
                 )
@@ -530,7 +538,7 @@ def test_deterministic_cpu_gpu_links_and_micro_batching() -> None:
                     name="GPU",
                     decoder=PyMatchingDecoder(),  # No decode_batch -> tests fallback cleanly!
                     num_units=1,
-                    timing=FixedLatency(latency_us=1.0),
+                    timing=GpuKernelPipeline(decode_us=1.0, jitter_ns=0.0, seed=0),
                     max_batch_size=2,
                     max_batch_wait_us=1.0,
                 )

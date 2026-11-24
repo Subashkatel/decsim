@@ -530,6 +530,10 @@ class HardwareTraceDecoder:
                 if len(k) == 2
                 else (str(k[0]) if k[0] is not None else None, int(k[1]), int(k[2]))
             )
+            if norm_k in self._records:
+                raise ValueError(
+                    f"HardwareTraceDecoder {name!r} duplicate trace row for key {norm_k!r}"
+                )
             flips = v[0]
             lat_ns = float(v[1])
             if not math.isfinite(lat_ns) or lat_ns < 0.0:
@@ -548,12 +552,29 @@ class HardwareTraceDecoder:
         self.default_latency_ns = default_latency_ns
         self.hits: int = 0
         self.misses: int = 0
+        self._used_keys: set[tuple[str | None, int, int]] = set()
         self._fallback_stream_id: str | None = None
 
+    @property
+    def unused_keys(self) -> tuple[tuple[str | None, int, int], ...]:
+        """Trace row keys loaded from file/dict that were never queried during replay."""
+        return tuple(
+            sorted(
+                (k for k in self._records if k not in self._used_keys),
+                key=lambda x: ("" if x[0] is None else x[0], x[1], x[2]),
+            )
+        )
+
+    @property
+    def unused_row_count(self) -> int:
+        """Number of loaded trace rows never consumed during replay."""
+        return len(self._records) - len(self._used_keys)
+
     def reset_stats(self) -> None:
-        """Reset replay hit/miss counters for idempotent runs."""
+        """Reset replay hit/miss/usage counters for idempotent runs."""
         self.hits = 0
         self.misses = 0
+        self._used_keys.clear()
         self._fallback_stream_id = None
 
     @staticmethod
@@ -582,7 +603,7 @@ class HardwareTraceDecoder:
         p = Path(path)
         records: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         if p.suffix.lower() == ".jsonl":
-            for raw in p.read_text(encoding="utf-8").splitlines():
+            for line_no, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -590,6 +611,11 @@ class HardwareTraceDecoder:
                 pid_raw = row.get("patch_id")
                 pid = str(pid_raw) if pid_raw is not None and str(pid_raw) != "" else None
                 key = (pid, int(row["shot_id"]), int(row.get("window_id", 0)))
+                if key in records:
+                    raise ValueError(
+                        f"HardwareTraceDecoder {name!r} duplicate trace row for key {key!r} "
+                        f"at line {line_no} of {p}"
+                    )
                 flips = _parse_flips(row["logical_flips"])
                 lat_ns = float(row["latency_ns"])
                 conv = bool(row.get("converged", True))
@@ -603,7 +629,7 @@ class HardwareTraceDecoder:
                 )
         else:
             with p.open("r", encoding="utf-8", newline="") as fh:
-                for row in csv.DictReader(fh):
+                for row_no, row in enumerate(csv.DictReader(fh), start=2):
                     pid_raw = row.get("patch_id")
                     pid = (
                         str(pid_raw).strip()
@@ -611,6 +637,11 @@ class HardwareTraceDecoder:
                         else None
                     )
                     key = (pid, int(row["shot_id"]), int(row.get("window_id", 0)))
+                    if key in records:
+                        raise ValueError(
+                            f"HardwareTraceDecoder {name!r} duplicate trace row for key {key!r} "
+                            f"at row {row_no} of {p}"
+                        )
                     flips = _parse_flips(row["logical_flips"])
                     lat_ns = float(row["latency_ns"])
                     conv = str(row.get("converged", "true")).strip().lower() not in (
@@ -641,9 +672,12 @@ class HardwareTraceDecoder:
         shot_idx = int(job.metadata.get("shot_idx", 0))
         wid = int(job.window_id)
         pid = str(job.stream_id)
-        entry = self._records.get((pid, shot_idx, wid))
+        primary_key: tuple[str | None, int, int] = (pid, shot_idx, wid)
+        matched_key: tuple[str | None, int, int] | None = primary_key
+        entry = self._records.get(primary_key)
         if entry is None:
-            fallback_entry = self._records.get((None, shot_idx, wid))
+            fallback_key: tuple[str | None, int, int] = (None, shot_idx, wid)
+            fallback_entry = self._records.get(fallback_key)
             if fallback_entry is not None:
                 if job.is_multi_patch or (
                     self._fallback_stream_id is not None and self._fallback_stream_id != pid
@@ -656,6 +690,9 @@ class HardwareTraceDecoder:
                     )
                 self._fallback_stream_id = pid
                 entry = fallback_entry
+                matched_key = fallback_key
+            else:
+                matched_key = None
         if entry is None:
             self.misses += 1
             if self.strict:
@@ -671,6 +708,8 @@ class HardwareTraceDecoder:
             phys_edges = None
         else:
             self.hits += 1
+            if matched_key is not None:
+                self._used_keys.add(matched_key)
             flips, lat_ns, conv, raw_phys, raw_lit, rec_bounds = entry
             if rec_bounds is not None and job.window_model is not None:
                 wm = job.window_model

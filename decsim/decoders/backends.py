@@ -581,12 +581,30 @@ class ReplayDecoder:
     ) -> None:
         self._records = dict(records)
         self._default_ticks = default_ticks
+        self._used_keys: set[tuple[Any, int]] = set()
+
+    @property
+    def unused_keys(self) -> tuple[tuple[Any, int], ...]:
+        """Record keys never queried during replay."""
+        return tuple(k for k in self._records if k not in self._used_keys)
+
+    @property
+    def unused_row_count(self) -> int:
+        """Number of loaded records never consumed during replay."""
+        return len(self._records) - len(self._used_keys)
+
+    def reset_stats(self) -> None:
+        """Reset consumed-key tracking for idempotent runs."""
+        self._used_keys.clear()
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Look up recorded (logical_flips, service_ticks) for (stream_id, window_id)."""
-        flips, ticks = self._records.get(
-            (job.stream_id, job.window_id), ((0,), self._default_ticks)
-        )
+        key = (job.stream_id, job.window_id)
+        if key in self._records:
+            self._used_keys.add(key)
+            flips, ticks = self._records[key]
+        else:
+            flips, ticks = ((0,), self._default_ticks)
         return DecodeResult(
             logical_flips=flips,
             service_ticks=ticks,

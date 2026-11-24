@@ -136,6 +136,15 @@ class DecoderPool:
             raise ValueError(f"num_units must be >= 1, got {num_units!r}")
         if max_batch_size < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+        if max_batch_size > 1 and (
+            timing is None or not callable(getattr(timing, "estimate_batch", None))
+        ):
+            raise ValueError(
+                f"Tier {name!r}: max_batch_size={max_batch_size} requires a TimingModel "
+                "implementing estimate_batch(jobs, results) -> StageCycles (e.g. "
+                "GpuKernelPipeline or a custom batch-aware TimingModel) so batch latency "
+                "scaling is explicit."
+            )
         if max_batch_wait_us < 0.0:
             raise ValueError(f"max_batch_wait_us must be >= 0, got {max_batch_wait_us!r}")
         self.name = name

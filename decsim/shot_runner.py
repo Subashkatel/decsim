@@ -134,6 +134,7 @@ class ShotRunner:
                 plans=plans,
                 plans_by_id={sp.window_id: sp for sp in plans},
                 obs_burst_mask=np.zeros(max(1, patch.catalog.num_observables), dtype=np.uint8),
+                obs_stall_mask=np.zeros(max(1, patch.catalog.num_observables), dtype=np.uint8),
             )
             self.executor.init_patch_extras(st)
             self.patch_states[patch.patch_id] = st
@@ -203,6 +204,26 @@ class ShotRunner:
         for t_esc, resume_fn in to_fire:
             resume_fn(max(self.eng.now, t_esc))
 
+    def _charge_qpu_stall(self, st: PatchRunState, stall_ticks: int) -> None:
+        """Record QPU stall ticks and XOR any physical idling flip onto `obs_stall_mask`."""
+        if stall_ticks <= 0:
+            return
+        pid = st.patch.patch_id
+        self.metrics.stall_ticks += stall_ticks
+        self.metrics.patch_stall_ticks[pid] += stall_ticks
+        if self.system.qpu.apply_stall(
+            stall_ticks,
+            zone_name=st.patch.zone_name,
+            distance=st.patch.distance,
+            physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
+            noise_model=self.workload.noise_model,
+        ):
+            if st.obs_stall_mask.size > 0:
+                st.obs_stall_mask[0] ^= 1
+            else:
+                self.metrics.failed = True
+                self.metrics.patch_failed.add(pid)
+
     def _drain_stalled_rounds(self) -> None:
         if not self.stalled_rounds:
             return
@@ -227,6 +248,18 @@ class ShotRunner:
                         entry.r_indices, entry.pkt.erasure_flags
                     )
                     st.landed_rounds.add(entry.round_idx)
+                    if st.buffer_stall_count > 0:
+                        st.buffer_stall_count -= 1
+                        if st.buffer_stall_count == 0:
+                            buf_stall = max(0, self.eng.now - st.buffer_stall_started_at)
+                            if buf_stall > 0:
+                                self._charge_qpu_stall(st, buf_stall)
+                                rts = st.round_ts
+                                for j in range(st.next_round_idx, len(rts)):
+                                    rts[j] += buf_stall
+                            if st.next_round_idx < st.patch.total_rounds:
+                                st.qpu_round_gen += 1
+                                self._schedule_next_qpu_round(st)
                     if sys_inst.uplink is not None and hasattr(sys_inst.uplink, "release_credit"):
                         sys_inst.uplink.release_credit(t_buf, 1)
                     occ = _sys_buf_occupancy(sys_inst.syndrome_buffer)
@@ -248,7 +281,11 @@ class ShotRunner:
         rts = st.round_ts
         for j in range(start_j, len(rts)):
             rts[j] += stall_ticks
-        if st.next_round_idx < st.patch.total_rounds and st.next_round_idx >= start_j:
+        if (
+            st.buffer_stall_count == 0
+            and st.next_round_idx < st.patch.total_rounds
+            and st.next_round_idx >= start_j
+        ):
             st.qpu_round_gen += 1
             self._schedule_next_qpu_round(st)
 
@@ -261,17 +298,7 @@ class ShotRunner:
             self.metrics.patch_failed.add(pid)
         elif policy == "rollback_stall":
             rb_ticks = max(self.shot_frame.rollback_penalty_ticks, us_to_ticks(1.0))
-            self.metrics.stall_ticks += rb_ticks
-            self.metrics.patch_stall_ticks[pid] += rb_ticks
-            if self.system.qpu.apply_stall(
-                rb_ticks,
-                zone_name=st.patch.zone_name,
-                distance=st.patch.distance,
-                physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
-                noise_model=self.workload.noise_model,
-            ):
-                self.metrics.failed = True
-                self.metrics.patch_failed.add(pid)
+            self._charge_qpu_stall(st, rb_ticks)
             self._apply_patch_stall(st, barrier_round, rb_ticks)
 
     def _sync_entangled_barrier(self, st: PatchRunState, b_round: int) -> None:
@@ -296,18 +323,8 @@ class ShotRunner:
             st_q.barrier_synced.add(b_round)
             sync_wait = max(0, t_sync - st_q.barrier_landed_at[b_round])
             if sync_wait > 0:
-                self.metrics.stall_ticks += sync_wait
-                self.metrics.patch_stall_ticks[q] += sync_wait
                 st_q.last_barrier_resolved_at = max(st_q.last_barrier_resolved_at, t_sync)
-                if self.system.qpu.apply_stall(
-                    sync_wait,
-                    zone_name=st_q.patch.zone_name,
-                    distance=st_q.patch.distance,
-                    physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
-                    noise_model=self.workload.noise_model,
-                ):
-                    self.metrics.failed = True
-                    self.metrics.patch_failed.add(q)
+                self._charge_qpu_stall(st_q, sync_wait)
                 self._apply_patch_stall(st_q, b_round, sync_wait)
 
     def prepare_window_timing(
@@ -512,31 +529,11 @@ class ShotRunner:
                 )
                 if t_landed > barrier_due:
                     decoder_stall_ticks = t_landed - barrier_due
-                    self.metrics.stall_ticks += decoder_stall_ticks
-                    self.metrics.patch_stall_ticks[pid] += decoder_stall_ticks
-                    if sys_inst.qpu.apply_stall(
-                        decoder_stall_ticks,
-                        zone_name=patch.zone_name,
-                        distance=patch.distance,
-                        physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
-                        noise_model=self.workload.noise_model,
-                    ):
-                        self.metrics.failed = True
-                        self.metrics.patch_failed.add(pid)
+                    self._charge_qpu_stall(st, decoder_stall_ticks)
                 m_out = sys_inst.qpu.magic_factory.request_state(t_landed)
                 if m_out.wait_ticks > 0:
                     magic_wait_ticks = m_out.wait_ticks
-                    self.metrics.stall_ticks += magic_wait_ticks
-                    self.metrics.patch_stall_ticks[pid] += magic_wait_ticks
-                    if sys_inst.qpu.apply_stall(
-                        magic_wait_ticks,
-                        zone_name=patch.zone_name,
-                        distance=patch.distance,
-                        physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
-                        noise_model=self.workload.noise_model,
-                    ):
-                        self.metrics.failed = True
-                        self.metrics.patch_failed.add(pid)
+                    self._charge_qpu_stall(st, magic_wait_ticks)
                 total_win_stall = decoder_stall_ticks + magic_wait_ticks
                 st.last_barrier_resolved_at = max(
                     st.last_barrier_resolved_at,
@@ -710,6 +707,10 @@ class ShotRunner:
                                     r_indices=r_det_indices,
                                 )
                             )
+                            if st.buffer_stall_count == 0:
+                                st.buffer_stall_started_at = self.eng.now
+                                st.qpu_round_gen += 1
+                            st.buffer_stall_count += 1
                             return
                         dropped_round = True
 
@@ -795,6 +796,19 @@ class ShotRunner:
                     f"{patch.patch_id!r}: {missing_wids} (e.g. a link plug-in never invoked "
                     "its delivery callback or a window stalled permanently)."
                 )
+            missing_fb = [
+                sp.window_id
+                for sp in st.plans
+                if sp.window_id in st.committed_windows
+                and not self.executor.is_absorbed(st, sp.window_id)
+                and sp.window_id not in st.window_landed_at
+            ]
+            if missing_fb:
+                raise RuntimeError(
+                    f"Shot {self.shot_idx} ended with undelivered feedback for committed "
+                    f"window(s) on patch {patch.patch_id!r}: {missing_fb} (e.g. feedback_link "
+                    "never invoked its delivery callback)."
+                )
             covered_end = max((sp.commit_end for sp in st.plans), default=0)
             if covered_end < patch.total_rounds:
                 raise RuntimeError(
@@ -810,7 +824,8 @@ class ShotRunner:
             for obs_i in range(obs_true.size):
                 p_bit = pred[obs_i] if obs_i < len(pred) else 0
                 b_bit = int(st.obs_burst_mask[obs_i]) if obs_i < st.obs_burst_mask.size else 0
-                if (p_bit ^ int(obs_true[obs_i]) ^ b_bit) & 1:
+                s_bit = int(st.obs_stall_mask[obs_i]) if obs_i < st.obs_stall_mask.size else 0
+                if (p_bit ^ int(obs_true[obs_i]) ^ b_bit ^ s_bit) & 1:
                     self.metrics.failed = True
                     self.metrics.patch_failed.add(patch.patch_id)
                     break

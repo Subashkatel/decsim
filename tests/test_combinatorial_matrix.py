@@ -816,11 +816,17 @@ def _instantiate_case(case: _MatrixCase) -> System:
         if case.case_id % 7 == 0
         else ClusterGap(window_aware=True)
     )
+    from decsim.timing import GpuKernelPipeline
+
     l1 = Tier(
         name="L1",
         decoder=UnionFindDecoder(),
         num_units=2 if case.num_patches > 1 else 1,
-        timing=HeliosFpgaCycleModel(),
+        timing=(
+            GpuKernelPipeline(decode_us=0.5, jitter_ns=0.0, seed=0)
+            if case.max_batch_size > 1
+            else HeliosFpgaCycleModel()
+        ),
         confidence=conf,
         scheduler=sched,
         max_batch_size=case.max_batch_size,

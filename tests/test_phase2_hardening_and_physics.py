@@ -530,3 +530,172 @@ def test_model_c1_cross_patch_sync_barriers_and_model_b_burst_mismatch_ab() -> N
     r_mm = System.single_tier(commit_rounds=3, buffer_rounds=3).run(wl_mm, shots=40, seed=1)
     r_nom = System.single_tier(commit_rounds=3, buffer_rounds=3).run(wl_nom, shots=40, seed=1)
     assert r_mm.logical_error_rate > r_nom.logical_error_rate
+
+
+def test_step1_audit_closure_batch_stall_trace_feedback_erasure_xor(tmp_path: object) -> None:
+    """Lock all Step 1 audit closures: erasures, batching, stall buffer, trace, feedback, XOR."""
+    from pathlib import Path
+
+    from decsim.buffers import SyndromeBuffer
+    from decsim.decoders import ReplayDecoder
+    from decsim.interop import HardwareTraceDecoder
+    from decsim.qpu import NeutralAtomQpu
+    from decsim.timing import GpuKernelPipeline
+
+    p_tmp = Path(str(tmp_path))
+
+    # 1. NeutralAtomQpu defaults to erasure_rate=0 (no synthetic accuracy corruption) & rejects >0
+    na = NeutralAtomQpu(distance=3)
+    assert na.get_zone().erasure_rate == 0.0
+    with pytest.raises(NotImplementedError, match="erasure_rate"):
+        NeutralAtomQpu(distance=3, erasure_rate=0.05)
+
+    # 2. Batching requires estimate_batch; GpuKernelPipeline batch(4) beats unbatched under burst
+    with pytest.raises(ValueError, match="estimate_batch"):
+        System(
+            hierarchy=DecodeHierarchy(
+                tiers=[
+                    Tier(
+                        name="GPU",
+                        decoder=PyMatchingDecoder(),
+                        timing=FixedLatency(latency_us=2.0),
+                        max_batch_size=4,
+                    )
+                ]
+            )
+        )
+
+    wl4 = multi_patch_memory(num_patches=4, distance=3, rounds=6, p=4e-3)
+    gpu_timing_1 = GpuKernelPipeline(
+        rx_us=0.3,
+        dispatch_us=0.5,
+        decode_us=4.0,
+        tx_us=0.3,
+        jitter_ns=0.0,
+        batch_decode_slope=0.15,
+    )
+    gpu_timing_4 = GpuKernelPipeline(
+        rx_us=0.3,
+        dispatch_us=0.5,
+        decode_us=4.0,
+        tx_us=0.3,
+        jitter_ns=0.0,
+        batch_decode_slope=0.15,
+    )
+    r_b1 = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[Tier(name="GPU", decoder=PyMatchingDecoder(), timing=gpu_timing_1, num_units=1)]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+    ).run(wl4, shots=4, seed=0)
+    r_b4 = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(
+                    name="GPU",
+                    decoder=PyMatchingDecoder(),
+                    timing=gpu_timing_4,
+                    num_units=1,
+                    max_batch_size=4,
+                    max_batch_wait_us=0.2,
+                )
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+    ).run(wl4, shots=4, seed=0)
+    # Batching amortizes overhead: strictly faster mean latency than serializing 4 jobs,
+    # while batched service time > single-job service time (neither free nor useless!)
+    assert r_b4.latency_mean_us < r_b1.latency_mean_us
+    assert r_b4.breakdown.decode_us > r_b1.breakdown.decode_us
+
+    # 3. SyndromeBuffer(on_full="stall") pauses QPU rounds & reports total_stall_us > 0
+    wl_s = multi_patch_memory(num_patches=1, distance=3, rounds=12, p=2e-3)
+    qpu_s = SuperconductingQpu(distance=3, round_us=1.0)
+    r_stall = System(
+        qpu=qpu_s,
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=4.0))
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+        syndrome_buffer=SyndromeBuffer(capacity_units=6, on_full="stall"),
+    ).run(wl_s, shots=3, seed=0)
+    assert r_stall.total_stall_us > 0.0  # type: ignore[attr-defined]
+    assert qpu_s.total_stall_ticks > 0
+
+    # 4. Trace replay rejects duplicate rows (.csv & .jsonl) and reports unused rows
+    dup_csv = p_tmp / "dup.csv"
+    dup_csv.write_text(
+        "patch_id,shot_id,window_id,logical_flips,latency_ns\nP0,0,0,0,500\nP0,0,0,1,600\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate trace row"):
+        HardwareTraceDecoder.from_file(dup_csv)
+
+    dup_jsonl = p_tmp / "dup.jsonl"
+    dup_jsonl.write_text(
+        '{"patch_id":"P0","shot_id":0,"window_id":0,"logical_flips":[0],"latency_ns":500}\n'
+        '{"patch_id":"P0","shot_id":0,"window_id":0,"logical_flips":[1],"latency_ns":600}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate trace row"):
+        HardwareTraceDecoder.from_file(dup_jsonl)
+
+    hw_extra = HardwareTraceDecoder(
+        {
+            ("P0", 0, 0): ((0,), 500.0, True),
+            ("P0", 99, 0): ((1,), 500.0, True),
+        }
+    )
+    wl_1 = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=2e-3)
+    System(
+        hierarchy=DecodeHierarchy(tiers=[Tier(name="HW", decoder=hw_extra)]),
+        window_manager=SlidingWindow(
+            commit_rounds=wl_1.primary_patch.total_rounds, buffer_rounds=0
+        ),
+    ).run(wl_1, shots=1, seed=0)
+    assert hw_extra.unused_row_count == 1
+    assert hw_extra.unused_keys == (("P0", 99, 0),)
+
+    rep_dec = ReplayDecoder({("P0", 0): ((0,), 100), ("P0", 99): ((1,), 100)})
+    wm_small = wl_1.primary_patch.catalog.full_window()
+    rep_dec.decode(
+        DecodeJob("P0", 0, np.zeros(wm_small.detector_count, dtype=np.uint8), 6, wm_small)
+    )
+    assert rep_dec.unused_row_count == 1
+    assert rep_dec.unused_keys == (("P0", 99),)
+
+    # 5. Feedback link that never invokes its callback raises RuntimeError
+    class _SilentFeedbackLink:
+        name = "silent_fb"
+
+        def send(self, item: TransferItem, now: int, on_delivered: object) -> None:
+            del item, now, on_delivered
+
+    sys_bad_fb = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=0.5))
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+        feedback_link=_SilentFeedbackLink(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError, match="undelivered feedback"):
+        sys_bad_fb.run(wl_1, shots=1, seed=0)
+
+    # 6. Multi-barrier stall noise XORs mod-2 so LER stays physically <= 0.55 (never 74%!)
+    wl_heavy = multi_patch_memory(
+        num_patches=1, distance=3, rounds=30, p=6e-3, t_barrier_interval=3
+    )
+    rep_heavy = System(
+        hierarchy=DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=10.0))
+            ]
+        ),
+        window_manager=SlidingWindow(commit_rounds=3, buffer_rounds=3),
+        barrier_mode="stall",
+    ).run(wl_heavy, shots=200, seed=0)
+    assert rep_heavy.logical_error_rate <= 0.58

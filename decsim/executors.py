@@ -1133,6 +1133,7 @@ class SpeculativeExecutor(SlidingExecutor):
                     sp.spec_gen[w_sq] = sp.spec_gen.get(w_sq, 0) + 1
                     st.launched_windows.discard(w_sq)
                     st.committed_windows.discard(w_sq)
+                    st.window_landed_at.pop(w_sq, None)
                     st.frame_ready.pop(w_sq, None)
                     sp.spec_window_metrics.pop(w_sq, None)
                 if rb_pen > 0:

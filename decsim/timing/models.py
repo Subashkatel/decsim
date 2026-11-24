@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from decsim.engine import (
     ROOM_CLOCK_1GHZ,
@@ -296,14 +296,20 @@ class GpuKernelPipeline:
         decode_us: float = 4.0,
         tx_us: float = 0.3,
         jitter_ns: float = 159.0,  # Backline GPU spread (2611.16271 Sec. V-C)
+        batch_decode_slope: float = 0.15,
+        batch_transfer_slope: float = 0.20,
         seed: int = 0,
         clock: Clock = ROOM_CLOCK_1GHZ,
     ) -> None:
+        if batch_decode_slope < 0.0 or batch_transfer_slope < 0.0:
+            raise ValueError("batch_decode_slope and batch_transfer_slope must be >= 0")
         self.rx_us = rx_us
         self.dispatch_us = dispatch_us
         self.decode_us = decode_us
         self.tx_us = tx_us
         self.jitter_ns = jitter_ns
+        self.batch_decode_slope = float(batch_decode_slope)
+        self.batch_transfer_slope = float(batch_transfer_slope)
         self._seed = int(seed)
         self._rng = random.Random(self._seed)
         self.clock = clock
@@ -314,15 +320,27 @@ class GpuKernelPipeline:
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Return RX/fetch, dispatch+decode, and TX/writeback cycles with jitter."""
-        del job, result
+        return self.estimate_batch((job,), (result,))
+
+    def estimate_batch(
+        self,
+        jobs: Sequence[DecodeJob],
+        results: Sequence[DecodeResult],
+    ) -> StageCycles:
+        """Return batch-amortized RX, single dispatch + sublinear decode, and TX cycles."""
+        del results
+        b = max(1, len(jobs))
         jit_ns = max(0.0, self._rng.gauss(0.0, self.jitter_ns)) if self.jitter_ns > 0 else 0.0
         p = self.clock.period_ticks
-        fetch = max(0, int(round(us_to_ticks(self.rx_us) / p)))
+        rx_total = self.rx_us * (1.0 + self.batch_transfer_slope * (b - 1))
+        dec_total = self.decode_us * (1.0 + self.batch_decode_slope * (b - 1))
+        tx_total = self.tx_us * (1.0 + self.batch_transfer_slope * (b - 1))
+        fetch = max(0, int(round(us_to_ticks(rx_total) / p)))
         comp = max(
             1,
-            int(round((us_to_ticks(self.dispatch_us + self.decode_us) + ns_to_ticks(jit_ns)) / p)),
+            int(round((us_to_ticks(self.dispatch_us + dec_total) + ns_to_ticks(jit_ns)) / p)),
         )
-        wb = max(0, int(round(us_to_ticks(self.tx_us) / p)))
+        wb = max(0, int(round(us_to_ticks(tx_total) / p)))
         return StageCycles(
             fetch=fetch,
             compute=comp,

@@ -119,6 +119,16 @@ class Zone:
     burst_error_multiplier: float = 5.0
     evidence: EvidenceTag = EvidenceTag.ANALYTICAL
 
+    def __post_init__(self) -> None:
+        if self.erasure_rate < 0.0 or self.erasure_rate > 1.0:
+            raise ValueError(f"erasure_rate must be in [0, 1], got {self.erasure_rate!r}")
+        if self.erasure_rate > 0.0:
+            raise NotImplementedError(
+                "Synthetic detector-level Zone.erasure_rate > 0 is disabled because random "
+                "uncoupled zero-weight overlays corrupt decoding accuracy. Sample true heralded "
+                "erasures in a Stim circuit and supply their edge indices via EdgeWeightOverlay."
+            )
+
 
 class QPU:
     """Multi-zone QPU model with erasure sideband, bursts, and stall idling noise."""
@@ -358,10 +368,10 @@ def NeutralAtomQpu(
     *,
     distance: int = 5,
     base_error_rate: float = 1e-3,
-    erasure_rate: float = 0.005,
+    erasure_rate: float = 0.0,
     seed: int = 0,
 ) -> QPU:
-    """Neutral-atom tweezer QPU preset with atom-loss erasure sideband."""
+    """Neutral-atom tweezer QPU preset (shuttling transport clock; erasure_rate=0 default)."""
     return QPU(
         zones={
             "compute": Zone(

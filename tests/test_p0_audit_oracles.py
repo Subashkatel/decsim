@@ -523,13 +523,22 @@ def test_p0_11_plugin_hardening_and_p1_p2_invariants(tmp_path: Path) -> None:
             sched_calls[0] += 1
             return super().pop_next(queue, now)
 
+    from decsim.timing import GpuKernelPipeline
+
     sys_b = System(
         hierarchy=DecodeHierarchy(
             tiers=[
                 Tier(
                     name="GPU",
                     decoder=PyMatchingDecoder(),
-                    timing=FixedLatency(latency_us=2.0),
+                    timing=GpuKernelPipeline(
+                        rx_us=0.2,
+                        dispatch_us=0.1,
+                        decode_us=2.0,
+                        tx_us=0.2,
+                        jitter_ns=0.0,
+                        batch_decode_slope=0.25,
+                    ),
                     scheduler=_CountingFifo(),
                     max_batch_size=2,
                     max_batch_wait_us=0.5,
@@ -539,8 +548,8 @@ def test_p0_11_plugin_hardening_and_p1_p2_invariants(tmp_path: Path) -> None:
     )
     rep_b = sys_b.run(wl2, shots=2, seed=0)
     assert sched_calls[0] > 0
-    # Batch of 2 jobs @ 2.0 us each -> linear default 4.0 us (NOT free 2.0 us!)
-    assert rep_b.breakdown.decode_us >= 3.9
+    # Batch of 2 on GpuKernelPipeline: strictly > single job (2.5 us) and < 2x serial (5.0 us)
+    assert 2.6 < rep_b.breakdown.decode_us < 4.5
 
     # 9. Perfetto truncation warning
     perf = PerfettoTraceObserver(max_events=2)

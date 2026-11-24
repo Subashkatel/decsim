@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from decsim import (
     DecodeHierarchy,
@@ -262,36 +263,9 @@ def test_closed_loop_adaptive_parallel_speculative_aimd_observers_barriers_erasu
     rep_spec = _make_barrier_sys("speculative").run(wl, shots=5, seed=1)
     assert rep_spec.barrier_violations > 0 and rep_spec.total_stall_us == 0.0
 
-    # 5. Escalated L2 jobs preserve erasure weight_overlay & erasure_flags!
-    seen_overlays: list[bool] = []
-
-    class _InspectOverlayL2:
-        name = "inspect_l2"
-
-        def decode(self, job: DecodeJob) -> DecodeResult:
-            seen_overlays.append(job.weight_overlay is not None and len(job.erasure_flags) > 0)
-            return PyMatchingDecoder().decode(job)
-
-    qpu_erasure = QPU(zones={"compute": Zone(name="compute", erasure_rate=0.4)}, seed=3)
-    sys_er = System(
-        qpu=qpu_erasure,
-        hierarchy=DecodeHierarchy(
-            tiers=[
-                Tier(name="L1", decoder=_AlwaysZeroL1(), timing=FixedLatency(latency_us=0.1)),
-                Tier(name="L2", decoder=_InspectOverlayL2(), timing=FixedLatency(latency_us=1.0)),
-            ],
-            edges=[
-                TierEdge(
-                    src="L1",
-                    dst="L2",
-                    policy=FixedThreshold(threshold=1.0),
-                    scope=DoubleWindow(buffer_rounds=2),
-                )
-            ],
-        ),
-    )
-    sys_er.run(wl, shots=5, seed=1)
-    assert seen_overlays and any(seen_overlays)
+    # 5. Synthetic detector-level erasure_rate > 0 fails loudly (no silent accuracy corruption)
+    with pytest.raises(NotImplementedError, match="erasure_rate"):
+        QPU(zones={"compute": Zone(name="compute", erasure_rate=0.4)}, seed=3)
 
 
 def test_soft_roce_true_go_back_n_ordering_and_nvqlink_power() -> None:
@@ -672,23 +646,10 @@ def test_dual_audit_physics_backlog_bursts_erasures_and_causality() -> None:
     ).run(wl, shots=20, seed=5)
     assert rep_raw.total_windows > 0
 
-    # 4. Erasure flags map local detector IDs -> global detector IDs -> touching DEM edges
-    seen_overlays: list[tuple[int, ...]] = []
-
-    class _OverlaySpyDecoder:
-        name = "overlay_spy"
-
-        def decode(self, job: DecodeJob) -> DecodeResult:
-            if job.weight_overlay is not None and job.weight_overlay.zero_weight_edges:
-                seen_overlays.append(job.weight_overlay.zero_weight_edges)
-            return PyMatchingDecoder().decode(job)
-
-    qpu_erase = NeutralAtomQpu(erasure_rate=0.4, seed=9)
-    System(
-        hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=_OverlaySpyDecoder())]),
-        qpu=qpu_erase,
-    ).run(wl, shots=5, seed=9)
-    assert len(seen_overlays) > 0
+    # 4. NeutralAtomQpu rejects synthetic erasure_rate > 0 and defaults to 0.0
+    assert NeutralAtomQpu(seed=9).get_zone().erasure_rate == 0.0
+    with pytest.raises(NotImplementedError, match="erasure_rate"):
+        NeutralAtomQpu(erasure_rate=0.4, seed=9)
 
     # 5. Escalation scopes (DoubleWindow) NEVER time-travel into future unmeasured rounds
     #    AND never silently truncate the requested double-window buffer!

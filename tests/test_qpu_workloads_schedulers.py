@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from decsim import System
 from decsim.controller import Controller, Digitizer, EventFormer, PulseGenerator, RoundPacker
@@ -47,20 +48,23 @@ from decsim.workloads import (
 def test_qpu_modalities_erasures_bursts_and_stall_idling() -> None:
     sc = SuperconductingQpu(round_us=1.0)
     spin = SpinQubitQpu(round_us=10.0)
-    na = NeutralAtomQpu(erasure_rate=0.1, seed=4)
+    na = NeutralAtomQpu(seed=4)
     qccd = HeliosQccdQpu()
 
     assert ticks_to_us(sc.round_timestamps(1)[0]) == 1.0
     assert ticks_to_us(spin.round_timestamps(1)[0]) == 10.0
     assert ticks_to_us(na.round_timestamps(1)[0]) > 500.0
     assert ticks_to_us(qccd.round_timestamps(1)[0]) > 500.0
+    assert na.get_zone().erasure_rate == 0.0
 
-    # Multi-zone heterogeneous QPU + burst injection + erasure sideband overlay
+    # Synthetic uncoupled erasure_rate > 0 is explicitly rejected
+    with pytest.raises(NotImplementedError, match="erasure_rate"):
+        NeutralAtomQpu(erasure_rate=0.1, seed=4)
+
+    # Multi-zone heterogeneous QPU + burst injection + explicit erasure overlay helper
     mz = QPU(
         zones={
-            "compute": Zone(
-                name="compute", erasure_rate=0.25, burst_prob=1.0, base_error_rate=0.05
-            ),
+            "compute": Zone(name="compute", burst_prob=1.0, base_error_rate=0.05),
             "magic_factory": Zone(name="magic_factory", distance=7),
         },
         seed=1,
@@ -73,9 +77,9 @@ def test_qpu_modalities_erasures_bursts_and_stall_idling() -> None:
         zone_name="compute",
     )
     assert mz.burst_rounds_injected == 1
-    assert len(pkt.erasure_flags) > 0
-    overlay = mz.build_erasure_overlay(pkt.erasure_flags, num_edges=60)
-    assert overlay is not None and len(overlay.zero_weight_edges) > 0
+    assert pkt.erasure_flags == ()
+    overlay = mz.build_erasure_overlay((2, 7, 15), num_edges=60)
+    assert overlay is not None and overlay.zero_weight_edges == (2, 7, 15)
 
     # Stall-induced idling error probability scales monotonically with stall duration
     p_short = sc.stall_idling_error_prob(us_to_ticks(1.0))

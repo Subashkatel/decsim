@@ -323,7 +323,10 @@ def _cmd_trace_replay(args: argparse.Namespace) -> int:
     )
     rep = sys_obj.run(bundle.workload, shots=shots, precomputed_samples=bundle.samples)
     print(format_summary_table([(args.name, rep)]))
-    print(f"\nTrace replay coverage: hits={hw_dec.hits}, misses={hw_dec.misses}")
+    print(
+        f"\nTrace replay coverage: hits={hw_dec.hits}, misses={hw_dec.misses}, "
+        f"unused={hw_dec.unused_row_count}"
+    )
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)

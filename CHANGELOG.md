@@ -25,3 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed absorbing `DoubleWindow` escalation invariant (`escalations_out <= jobs_executed`) by routing all edge triggers through `DecodeHierarchy.evaluate_edge_trigger` and skipping escalation on dropped L1 jobs.
 - Fixed `MultiHopLink([CreditChannel(...)])` deadlock by forwarding `release_credit()` along the hop chain.
 - Fixed repeat-run state leaks across `PacketReplication`, `MultiHopLink`, `Mesh2DFabric`, `DeconetTreeGridFabric`, `PIE`, `TailDrop`, `CoDel`, `SyndromeBuffer`, `GpuKernelPipeline`, `Distillation15To1`, `MultiLevelDistillation`, `GapPricedCultivator`, `QPU`, `RoundRobin`, `FixedThreshold`, `DeadlinePolicy`, `PinballPredecoder`, `PromatchPredecoder`, `LazyPredecoder`, `DecoderChip`, `HardwareTraceDecoder`, and `RoundPacker`.
+
+### Phase 2 & Step 1 Audit Hardening
+- **Stateless `cluster_gap.c` boundary-collapse optimization**: `4.25x` end-to-end speedup at `d=7` and `4.79x` at `d=11` (`~17x` faster `cluster_gap_c`, bit-exact `0.0` max abs diff vs. Part J & brute-force oracle).
+- **C-ABI & numeric hardening**: Validated parity bounds (`<= 1`), open intervals (`0 <= lo <= hi <= length`), `growth_limit_ticks >= 0`, `ctypes` endpoint bounds, strided arrays, overflow-safe `ticks_to_close`, `syn & 1` masking, and NaN/Inf rejection in `WindowErrorModel`.
+- **Audit Step 1 closures**:
+  - Disabled synthetic detector-level `Zone.erasure_rate > 0` (raises `NotImplementedError`; `NeutralAtomQpu` defaults to `0.0`) while preserving `EdgeWeightOverlay` for real heralded-erasure circuits.
+  - Required explicit `TimingModel.estimate_batch(jobs, results)` whenever `max_batch_size > 1`, and implemented sublinear batch scaling in `GpuKernelPipeline.estimate_batch`.
+  - Wired QPU round pause, timestamp shifting, and `total_stall_us` accounting on `SyndromeBuffer(on_full="stall")`.
+  - Made `HardwareTraceDecoder` raise on duplicate `.csv`/`.jsonl`/dict keys and added `unused_row_count` / `unused_keys` reporting across `HardwareTraceDecoder`, `ReplayDecoder`, and `decsim trace replay`.
+  - Added fail-fast `RuntimeError` when `feedback_link` drops/never invokes its delivery callback for a committed window.
+  - Fixed multi-barrier stall idling to XOR mod-2 onto `obs_stall_mask` (physically bounded `<= 0.50`) and calibrated `stall_idling_error_prob` to within `0.51–1.13x` of Stim `SI1000` (`d=3,5,7`).
+  - Added `scipy>=1.11`, `stim>=1.13`, and `pymatching>=2.2` to `[project].dependencies` in `pyproject.toml` while preserving lazy top-level imports (`loaded == []`).
+- **Physics & Hypergraph Extensions**: Added activity + link cryo-thermal power (`thermal_model="activity"`), catalog-level DEM bursts, `mismatched_workload`, entangled cross-patch barriers (`sync_entangled_barriers=True`), `barrier_violation_policy`, `color_code_workload`, lazy `bivariate_bicycle_memory`, and hardened `PyMatchingDecoder(correlated=True)`, `BeliefMatchingDecoder`, `RelayBPDecoder`, and `TesseractDecoder`.

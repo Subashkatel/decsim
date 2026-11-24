@@ -454,11 +454,30 @@ def test_gpu_batch_timeout_preemptive_lone_job_and_effective_qlops_scaling() -> 
     assert pool_ok.timeouts == 0
     assert all(not r.result.timed_out for r in done)
 
-    # Linear batch exceeding timeout MUST time out!
+    # Batch timing model exceeding timeout MUST time out, while FixedLatency without
+    # estimate_batch MUST be rejected at pool construction!
+    with pytest.raises(ValueError, match="estimate_batch"):
+        DecoderPool(
+            name="gpu_bad",
+            decoder=PyMatchingDecoder(),
+            timing=FixedLatency(latency_us=2.0),
+            max_batch_size=4,
+            max_batch_wait_us=0.5,
+        )
+
+    class LinearBatchTiming:
+        def estimate(self, job, res):
+            del job, res
+            return StageCycles(compute=2_000, clock=ROOM_CLOCK_1GHZ)
+
+        def estimate_batch(self, jobs, results):
+            del results
+            return StageCycles(compute=2_000 * len(jobs), clock=ROOM_CLOCK_1GHZ)
+
     pool_to = DecoderPool(
         name="gpu_to",
         decoder=PyMatchingDecoder(),
-        timing=FixedLatency(latency_us=2.0),
+        timing=LinearBatchTiming(),
         timeout_ticks=us_to_ticks(5.0),
         max_batch_size=4,
         max_batch_wait_us=0.5,

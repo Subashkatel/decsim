@@ -549,3 +549,54 @@ def test_deterministic_cpu_gpu_links_and_micro_batching() -> None:
     rep_w = sys_wait.run(wl_stag, shots=3, seed=0)
     assert rep_w.breakdown.queue_us > 0.0
     assert abs(rep_w.latency_mean_us - rep_w.breakdown.total_us) < 1e-12
+
+
+def test_toml_full_latency_config_qpu_controller_frame_link_timeout(tmp_path: Path) -> None:
+    """Every closed-loop latency (QPU, controller, frame, link, timeout, gpu) works in TOML."""
+    wl = multi_patch_memory(num_patches=1, distance=3, rounds=6, p=2e-3)
+
+    def _run_toml(adc_ns: float, pulse_ns: float, up_ns: float, fb_ns: float) -> object:
+        p = tmp_path / f"cfg_{int(adc_ns)}_{int(up_ns)}.toml"
+        p.write_text(
+            'name = "full_lat_toml"\n'
+            'thermal_model = "activity"\n'
+            "[qpu]\n"
+            'type = "superconducting"\n'
+            "round_us = 1.5\n"
+            "[controller]\n"
+            f"adc_latency_ns = {adc_ns}\n"
+            "xor_latency_ns = 10.0\n"
+            "pack_latency_ns = 10.0\n"
+            f"pulse_latency_ns = {pulse_ns}\n"
+            "[pauli_frame]\n"
+            "write_ports = 2\n"
+            "clock_mhz = 250.0\n"
+            "write_cycles = 2\n"
+            "[window]\n"
+            'type = "sliding"\n'
+            "commit_rounds = 3\n"
+            "buffer_rounds = 3\n"
+            "[uplink]\n"
+            'type = "channel"\n'
+            f"latency_ns = {up_ns}\n"
+            "bandwidth_bps = 1e12\n"
+            "[feedback_link]\n"
+            'type = "channel"\n'
+            f"latency_ns = {fb_ns}\n"
+            "bandwidth_bps = 1e12\n"
+            "[[tiers]]\n"
+            'name = "GPU"\n'
+            'decoder = "pymatching"\n'
+            'timing = { type = "gpu", decode_us = 1.0, jitter_ns = 0.0 }\n'
+            "timeout_us = 10.0\n",
+            encoding="utf-8",
+        )
+        _, sys_obj = load_system_config(p)
+        return sys_obj.run(wl, shots=3, seed=0)
+
+    r_lo = _run_toml(adc_ns=50.0, pulse_ns=50.0, up_ns=100.0, fb_ns=100.0)
+    r_hi = _run_toml(adc_ns=550.0, pulse_ns=450.0, up_ns=600.0, fb_ns=500.0)
+    # Every stage latency shifts by the exact TOML delta (+0.5 us readout, +0.5 us link, +0.8 us fb)
+    assert r_hi.breakdown.readout_us - r_lo.breakdown.readout_us == pytest.approx(0.5, abs=1e-6)  # type: ignore[attr-defined]
+    assert r_hi.breakdown.link_us - r_lo.breakdown.link_us == pytest.approx(0.5, abs=1e-6)  # type: ignore[attr-defined]
+    assert r_hi.breakdown.feedback_us - r_lo.breakdown.feedback_us == pytest.approx(0.8, abs=1e-6)  # type: ignore[attr-defined]

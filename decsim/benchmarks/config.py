@@ -6,7 +6,7 @@ import importlib
 import json
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from decsim.buffers import PIE, CoDel, PortedSyndromeBuffer, RegionBuffer, SyndromeBuffer, TailDrop
 from decsim.confidence import (
@@ -16,6 +16,7 @@ from decsim.confidence import (
     ComplementaryGap,
     ExtraClusterGap,
 )
+from decsim.controller import Controller, Digitizer, EventFormer, PulseGenerator, RoundPacker
 from decsim.decoders import (
     BeliefMatchingDecoder,
     BPOSDDecoder,
@@ -27,7 +28,7 @@ from decsim.decoders import (
     UnionFindDecoder,
     UnweightedPyMatchingDecoder,
 )
-from decsim.engine import Clock
+from decsim.engine import Clock, ns_to_ticks, us_to_ticks
 from decsim.escalation import (
     AimdThreshold,
     DoubleWindow,
@@ -48,7 +49,8 @@ from decsim.links import (
     QubicGtyFiber,
     THQLink,
 )
-from decsim.qpu import QPU
+from decsim.pauli_frame import PauliFrame
+from decsim.qpu import QPU, HeliosQccdQpu, NeutralAtomQpu, SpinQubitQpu, SuperconductingQpu, Zone
 from decsim.schedulers import (
     FifoScheduler,
     MostCritical,
@@ -63,6 +65,7 @@ from decsim.timing import (
     CollisionClusteringModel,
     DetectionEventTime,
     FixedLatency,
+    GpuKernelPipeline,
     HeliosFpgaCycleModel,
     MeasuredHostTiming,
     PairCompareCount,
@@ -255,6 +258,10 @@ def _make_timing(spec: Any) -> Any:
         return DetectionEventTime(**params)
     if kind == "chm_spill":
         return ChmSramSpillModel(**params)
+    if kind == "gpu":
+        if "clock_mhz" in params:
+            params["clock"] = Clock(mhz=float(params.pop("clock_mhz")))
+        return GpuKernelPipeline(**params)
     if kind == "measured_host":
         return MeasuredHostTiming(**params)
     raise ValueError(f"Unknown timing type {kind!r}")
@@ -321,6 +328,13 @@ def _make_link(spec: Any) -> Any:
         raise ValueError(
             f"Unknown link type {kind!r}; expected one of {sorted(table)} or 'pkg.mod:ClassName'"
         )
+    if kind == "channel":
+        if "latency_ns" in params:
+            params["latency_ticks"] = ns_to_ticks(float(params.pop("latency_ns")))
+        elif "latency_us" in params:
+            params["latency_ticks"] = us_to_ticks(float(params.pop("latency_us")))
+        if "jitter_ns" in params:
+            params["jitter_std_ticks"] = ns_to_ticks(float(params.pop("jitter_ns")))
     return table[kind](**params)
 
 
@@ -396,6 +410,79 @@ def _make_window_manager(spec: Any) -> Any:
     raise ValueError(f"Unknown window manager type {kind!r}")
 
 
+def _make_qpu(spec: Any) -> QPU | None:
+    if spec is None:
+        return None
+    kind, params = _parse_spec(spec, default_type="superconducting")
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
+    presets: dict[str, Any] = {
+        "superconducting": SuperconductingQpu,
+        "spin": SpinQubitQpu,
+        "neutral_atom": NeutralAtomQpu,
+        "helios_qccd": HeliosQccdQpu,
+    }
+    if kind in presets:
+        return presets[kind](**params)
+    if kind == "custom_zone":
+        from decsim.qpu import PeriodicClock
+
+        round_us = float(params.pop("round_us", 1.0))
+        seed = int(params.pop("seed", 0))
+        zone = Zone(name="compute", round_clock=PeriodicClock(round_us=round_us), **params)
+        return QPU(zones={"compute": zone}, seed=seed)
+    raise ValueError(
+        f"Unknown QPU type {kind!r}; expected one of "
+        f"{sorted([*presets, 'custom_zone'])} or 'pkg.mod:ClassName'"
+    )
+
+
+def _make_controller(spec: Any) -> Controller | None:
+    if spec is None:
+        return None
+    if isinstance(spec, str) and ":" in spec:
+        return _load_dotted(spec)()
+    if not isinstance(spec, dict):
+        raise ValueError(f"controller config must be a table/dict, got {type(spec).__name__}")
+    allowed = frozenset(
+        {
+            "adc_latency_ns",
+            "xor_latency_ns",
+            "pack_latency_ns",
+            "pulse_latency_ns",
+            "event_former_in_controller",
+        }
+    )
+    _check_keys("controller", spec, allowed)
+    dig = Digitizer(adc_latency_ticks=ns_to_ticks(float(spec.get("adc_latency_ns", 80.0))))
+    ef = EventFormer(xor_latency_ticks=ns_to_ticks(float(spec.get("xor_latency_ns", 8.0))))
+    pk = RoundPacker(pack_latency_ticks=ns_to_ticks(float(spec.get("pack_latency_ns", 12.0))))
+    pg = PulseGenerator(pulse_latency_ticks=ns_to_ticks(float(spec.get("pulse_latency_ns", 120.0))))
+    return Controller(
+        digitizer=dig,
+        event_former=ef,
+        packer=pk,
+        pulse_gen=pg,
+        event_former_in_controller=bool(spec.get("event_former_in_controller", True)),
+    )
+
+
+def _make_pauli_frame(spec: Any) -> PauliFrame | None:
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ValueError(f"pauli_frame config must be a table/dict, got {type(spec).__name__}")
+    allowed = frozenset({"write_ports", "clock_mhz", "write_cycles", "rollback_penalty_us"})
+    _check_keys("pauli_frame", spec, allowed)
+    clk = Clock(mhz=float(spec["clock_mhz"])) if "clock_mhz" in spec else None
+    return PauliFrame(
+        write_ports=int(spec.get("write_ports", 2)),
+        clock=clk,
+        write_cycles=int(spec.get("write_cycles", 1)),
+        rollback_penalty_ticks=us_to_ticks(float(spec.get("rollback_penalty_us", 0.0))),
+    )
+
+
 _ALLOWED_PRESET_KEYS = frozenset(
     {"name", "preset", "deadline_us", "commit_rounds", "buffer_rounds"}
 )
@@ -405,12 +492,18 @@ _ALLOWED_CUSTOM_KEYS = frozenset(
         "tiers",
         "edges",
         "entry_tier",
+        "qpu",
+        "controller",
+        "pauli_frame",
         "window",
         "buffer",
         "uplink",
         "feedback_link",
         "deadline_us",
         "barrier_mode",
+        "barrier_violation_policy",
+        "sync_entangled_barriers",
+        "thermal_model",
     }
 )
 _ALLOWED_TIER_KEYS = frozenset(
@@ -422,6 +515,7 @@ _ALLOWED_TIER_KEYS = frozenset(
         "confidence",
         "scheduler",
         "buffer",
+        "timeout_us",
         "thermal_domain",
         "max_batch_size",
         "max_batch_wait_us",
@@ -494,6 +588,7 @@ def load_system_config(
         dec = _make_decoder(t_cfg["decoder"])
         td_cfg = t_cfg.get("thermal_domain")
         td = ThermalDomain(**td_cfg) if isinstance(td_cfg, dict) else ThermalDomain()
+        timeout_us_raw = t_cfg.get("timeout_us")
         tiers.append(
             Tier(
                 name=str(t_cfg["name"]),
@@ -503,6 +598,9 @@ def load_system_config(
                 confidence=_make_confidence(t_cfg.get("confidence"), dec),
                 scheduler=_make_scheduler(t_cfg.get("scheduler")),
                 buffer=_make_buffer(t_cfg.get("buffer")),
+                timeout_ticks=(
+                    us_to_ticks(float(timeout_us_raw)) if timeout_us_raw is not None else None
+                ),
                 thermal_domain=td,
                 max_batch_size=int(t_cfg.get("max_batch_size", 1)),
                 max_batch_wait_us=float(t_cfg.get("max_batch_wait_us", 0.0)),
@@ -528,14 +626,28 @@ def load_system_config(
         )
 
     hierarchy = DecodeHierarchy(tiers=tiers, edges=edges, entry_tier=cfg.get("entry_tier"))
+    eff_qpu = _make_qpu(cfg.get("qpu")) if "qpu" in cfg else qpu
+    bvp_raw = str(cfg.get("barrier_violation_policy", "logical_error"))
+    if bvp_raw not in ("logical_error", "rollback_stall", "record_only"):
+        raise ValueError(f"Unknown barrier_violation_policy {bvp_raw!r}")
+    bvp: Literal["logical_error", "rollback_stall", "record_only"] = bvp_raw  # type: ignore[assignment]
+    tm_raw = str(cfg.get("thermal_model", "static"))
+    if tm_raw not in ("static", "activity"):
+        raise ValueError(f"Unknown thermal_model {tm_raw!r}")
+    tm_mode: Literal["static", "activity"] = tm_raw  # type: ignore[assignment]
     sys = System(
         hierarchy=hierarchy,
-        qpu=qpu,
+        qpu=eff_qpu,
+        controller=_make_controller(cfg.get("controller")),
+        pauli_frame=_make_pauli_frame(cfg.get("pauli_frame")),
         window_manager=_make_window_manager(cfg.get("window")),
         syndrome_buffer=_make_buffer(cfg.get("buffer")),
         uplink=_make_link(cfg.get("uplink")),
         feedback_link=_make_link(cfg.get("feedback_link")),
         deadline_us=float(eff_dl) if eff_dl is not None else None,
         barrier_mode=str(cfg.get("barrier_mode", "stall")),
+        barrier_violation_policy=bvp,
+        sync_entangled_barriers=bool(cfg.get("sync_entangled_barriers", False)),
+        thermal_model=tm_mode,
     )
     return name, sys

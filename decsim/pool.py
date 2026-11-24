@@ -147,8 +147,21 @@ class DecoderPool:
         self.scheduler: Scheduler = scheduler if scheduler is not None else FifoScheduler()
         self.predecoder = predecoder
         self.timeout_ticks = timeout_ticks
-        self.footprint = footprint
-        self.thermal_domain = thermal_domain or ThermalDomain()
+        dec_fp = getattr(decoder, "footprint", None)
+        self.footprint = (
+            footprint
+            if footprint is not None
+            else (dec_fp if isinstance(dec_fp, HardwareFootprint) else None)
+        )
+        dec_td = getattr(decoder, "thermal_domain", None)
+        if thermal_domain is not None:
+            self.thermal_domain = thermal_domain
+        elif isinstance(dec_td, ThermalDomain):
+            self.thermal_domain = dec_td
+        elif self.footprint is not None:
+            self.thermal_domain = ThermalDomain(stage=self.footprint.thermal_stage)
+        else:
+            self.thermal_domain = ThermalDomain()
         self.max_batch_size: int = int(max_batch_size)
         self.max_batch_wait_us: float = float(max_batch_wait_us)
         self.max_batch_wait_ticks: int = us_to_ticks(self.max_batch_wait_us)
@@ -403,6 +416,7 @@ class DecoderPool:
             arrival_ticks=arrival_ticks,
             deadline_ticks=job.deadline_ticks,
             defect_weight=job.defect_weight,
+            state_bytes=int(job.metadata.get("state_bytes", 0)),
             is_critical=job.is_critical,
             is_multi_patch=job.is_multi_patch,
             speculation_depth=job.speculation_depth,
@@ -745,42 +759,8 @@ class DecoderPool:
                 _launch_slice(unit_idx, qjob, meta)
 
     # ------------------------------------------------------------------
-    # Synchronous Direct Helpers (for unit tests & standalone batch calls)
+    # Synchronous Direct Helpers (for unit tests & standalone calls)
     # ------------------------------------------------------------------
-
-    def submit_batch(
-        self,
-        jobs: Sequence[tuple[DecodeJob, int, int]],
-    ) -> list[TierExecutionRecord]:
-        """Schedule a batch of `(job, arrival_ticks, link_ticks)` using `self.scheduler`."""
-        queue: list[QueueJob] = []
-        by_id: dict[int, tuple[DecodeJob, int]] = {}
-        for job, arrival, link_t in jobs:
-            self._job_seq += 1
-            jid = self._job_seq
-            by_id[jid] = (job, link_t)
-            queue.append(
-                QueueJob(
-                    job_id=jid,
-                    stream_id=job.stream_id,
-                    arrival_ticks=arrival,
-                    deadline_ticks=job.deadline_ticks,
-                    defect_weight=job.defect_weight,
-                    is_critical=job.is_critical,
-                    is_multi_patch=job.is_multi_patch,
-                    speculation_depth=job.speculation_depth,
-                    payload=job,
-                )
-            )
-
-        records: list[TierExecutionRecord] = []
-        while queue:
-            earliest_now = min(j.arrival_ticks for j in queue)
-            qjob = self.scheduler.pop_next(queue, earliest_now)
-            job, link_t = by_id[qjob.job_id]
-            rec = self.execute_one(job, arrival_ticks=qjob.arrival_ticks, link_ticks=link_t)
-            records.append(rec)
-        return records
 
     def execute_one(
         self,

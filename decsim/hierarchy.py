@@ -321,12 +321,6 @@ class DecodeHierarchy:
         arrival_override_ticks: int | None = None,
     ) -> DecodeJob:
         """Apply the edge's `TierContract` and `scope` to build the downstream `DecodeJob`."""
-        if isinstance(edge.scope, ClusterHaloScope):
-            raise NotImplementedError(
-                "ClusterHaloScope sub-DEM halo slicing and stitching is not wired inside "
-                "DecodeHierarchy / System; use RedoWindow or DoubleWindow for full-circuit "
-                "DEM escalation, or invoke ClusterHaloScope.select_detectors() directly."
-            )
         next_job = upstream_job
 
         if (
@@ -434,6 +428,52 @@ class DecodeHierarchy:
     # ------------------------------------------------------------------
     # True Continuous-Time Discrete-Event Async DAG Traversal
     # ------------------------------------------------------------------
+
+    def _emit_tier_done_events(
+        self,
+        observers: Sequence[Observer],
+        *,
+        shot_idx: int,
+        tier_name: str,
+        job: DecodeJob,
+        rec: TierExecutionRecord,
+        flow_id: str,
+        flow_name: str,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit decode span, stage sub-spans, flow_end, and queue_depth counter."""
+        if not observers:
+            return
+        payload: dict[str, Any] = {
+            "shot": shot_idx,
+            "tier": tier_name,
+            "patch": job.stream_id,
+            "window_id": job.window_id,
+            "dur_ticks": rec.service_ticks,
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        st_map = self._stage_ticks_dict(rec.result)
+        if st_map is not None:
+            payload["stage_ticks"] = st_map
+        self._notify_observers(observers, f"decode:{tier_name}", rec.start_ticks, payload)
+        self._notify_observers(
+            observers,
+            "flow_end",
+            rec.start_ticks,
+            {
+                "shot": shot_idx,
+                "flow_id": flow_id,
+                "lane": tier_name,
+                "name": flow_name,
+            },
+        )
+        self._notify_observers(
+            observers,
+            "counter:queue_depth",
+            rec.start_ticks,
+            {"shot": shot_idx, tier_name: len(self.pools[tier_name]._ready_q)},
+        )
 
     def submit_window_async(
         self,
@@ -559,11 +599,6 @@ class DecodeHierarchy:
                     and edge.scope is not None
                     and window_bounds is not None
                 ):
-                    if isinstance(edge.scope, ClusterHaloScope):
-                        raise NotImplementedError(
-                            "ClusterHaloScope sub-DEM halo slicing and stitching is not wired "
-                            "inside DecodeHierarchy / System; use RedoWindow or DoubleWindow."
-                        )
                     w_s, w_e, c_s, c_e, total_r = window_bounds
                     esc_slice = edge.scope.build_slice(
                         start_round=w_s,
@@ -632,39 +667,16 @@ class DecodeHierarchy:
                             if _e.link is not None and hasattr(_e.link, "release_credit"):
                                 _e.link.release_credit(ds_rec.finish_ticks, 1)
                             records.append(ds_rec)
-                            if observers:
-                                payload: dict[str, Any] = {
-                                    "shot": shot_idx,
-                                    "tier": _e.dst,
-                                    "patch": _dj.stream_id,
-                                    "window_id": _dj.window_id,
-                                    "dur_ticks": ds_rec.service_ticks,
-                                    "contract": _e.contract.value,
-                                }
-                                st_map = self._stage_ticks_dict(ds_rec.result)
-                                if st_map is not None:
-                                    payload["stage_ticks"] = st_map
-                                self._notify_observers(
-                                    observers, f"decode:{_e.dst}", ds_rec.start_ticks, payload
-                                )
-                                fid = f"{_dj.stream_id}:{_dj.window_id}:{_e.src}->{_e.dst}"
-                                self._notify_observers(
-                                    observers,
-                                    "flow_end",
-                                    ds_rec.start_ticks,
-                                    {
-                                        "shot": shot_idx,
-                                        "flow_id": fid,
-                                        "lane": _e.dst,
-                                        "name": f"{_e.src}->{_e.dst}",
-                                    },
-                                )
-                                self._notify_observers(
-                                    observers,
-                                    "counter:queue_depth",
-                                    ds_rec.start_ticks,
-                                    {"shot": shot_idx, _e.dst: len(self.pools[_e.dst]._ready_q)},
-                                )
+                            self._emit_tier_done_events(
+                                observers,
+                                shot_idx=shot_idx,
+                                tier_name=_e.dst,
+                                job=_dj,
+                                rec=ds_rec,
+                                flow_id=f"{_dj.stream_id}:{_dj.window_id}:{_e.src}->{_e.dst}",
+                                flow_name=f"{_e.src}->{_e.dst}",
+                                extra_payload={"contract": _e.contract.value},
+                            )
                             race_state["remaining"] -= 1
                             if ds_rec.dropped:
                                 race_state["had_drop"] = True
@@ -746,38 +758,16 @@ class DecodeHierarchy:
             acc.provisional = entry_rec.result
             acc.queue += entry_rec.queue_wait_ticks
             acc.decode += entry_rec.service_ticks
-            if observers:
-                payload_e: dict[str, Any] = {
-                    "shot": shot_idx,
-                    "tier": self.entry_tier,
-                    "patch": job.stream_id,
-                    "window_id": job.window_id,
-                    "dur_ticks": entry_rec.service_ticks,
-                    "escalated": False,
-                }
-                st_map_e = self._stage_ticks_dict(entry_rec.result)
-                if st_map_e is not None:
-                    payload_e["stage_ticks"] = st_map_e
-                self._notify_observers(
-                    observers, f"decode:{self.entry_tier}", entry_rec.start_ticks, payload_e
-                )
-                self._notify_observers(
-                    observers,
-                    "flow_end",
-                    entry_rec.start_ticks,
-                    {
-                        "shot": shot_idx,
-                        "flow_id": f"{job.stream_id}:{job.window_id}:buf->{self.entry_tier}",
-                        "lane": self.entry_tier,
-                        "name": f"Buffer->{self.entry_tier}",
-                    },
-                )
-                self._notify_observers(
-                    observers,
-                    "counter:queue_depth",
-                    entry_rec.start_ticks,
-                    {"shot": shot_idx, self.entry_tier: len(self.pools[self.entry_tier]._ready_q)},
-                )
+            self._emit_tier_done_events(
+                observers,
+                shot_idx=shot_idx,
+                tier_name=self.entry_tier,
+                job=job,
+                rec=entry_rec,
+                flow_id=f"{job.stream_id}:{job.window_id}:buf->{self.entry_tier}",
+                flow_name=f"Buffer->{self.entry_tier}",
+                extra_payload={"escalated": False},
+            )
             _step_after(self.entry_tier, job, entry_rec, entry_rec.result, is_entry=True)
 
         self.pools[self.entry_tier].submit_async(

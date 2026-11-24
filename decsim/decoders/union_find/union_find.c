@@ -386,8 +386,9 @@ static void reset_clusters(struct workspace *workspace, int32_t detector_count,
     return;
   }
   for (int32_t node = 0; node < detector_count; ++node) {
-    workspace->parity[node] = defects[node];
-    workspace->holds_defect[node] = defects[node];
+    uint8_t bit = (uint8_t)(defects[node] & 1u);
+    workspace->parity[node] = bit;
+    workspace->holds_defect[node] = bit;
   }
 }
 
@@ -544,7 +545,7 @@ static int64_t ticks_to_close(const struct workspace *workspace,
     return -1;
   }
   int64_t remaining = interval_upper_tick[edge] - interval_lower_tick[edge];
-  return (remaining + rate - 1) / rate;
+  return remaining / rate + (remaining % rate != 0 ? 1 : 0);
 }
 
 /* How many edges can still close, and in how few ticks the first of
@@ -611,7 +612,7 @@ static int32_t advance_inside_cluster(int64_t elapsed_ticks, int32_t grows,
     return union_find_ok;
   }
   int64_t remaining = *upper - *lower;
-  if (2 * elapsed_ticks >= remaining) {
+  if (elapsed_ticks >= remaining - elapsed_ticks) {
     *is_closed = 1;
     return union_find_ok;
   }
@@ -1247,7 +1248,7 @@ static int32_t peel_tree(struct workspace *workspace,
     int32_t node = workspace->component_nodes[position];
     workspace->residual_defect[node] = 0;
     if (node != boundary_node) {
-      workspace->residual_defect[node] = residual_syndrome[node];
+      workspace->residual_defect[node] = (uint8_t)(residual_syndrome[node] & 1u);
     }
   }
   int32_t order_count = walk_tree(workspace, root);

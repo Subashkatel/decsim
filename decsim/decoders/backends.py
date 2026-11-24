@@ -117,6 +117,9 @@ class PyMatchingDecoder:
     def __init__(self, *, correlated: bool = False) -> None:
         self.correlated = correlated
         self._cache = _ModelLruCache()
+        self._corr_delegate: CorrelatedPyMatchingDecoder | None = (
+            CorrelatedPyMatchingDecoder() if correlated else None
+        )
 
     def _compile(
         self, model: WindowErrorModel, weights: np.ndarray
@@ -152,6 +155,8 @@ class PyMatchingDecoder:
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode one window (plain or pinned to `job.forced_logical_class`)."""
+        if self._corr_delegate is not None and job.forced_logical_class is None:
+            return self._corr_delegate.decode(job)
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("PyMatchingDecoder requires job.window_model")
@@ -412,6 +417,13 @@ class BeliefMatchingDecoder:
                 physical_edges=selected,
                 converged=True,
             )
+        if not model.is_graphlike:
+            # PyMatching fallback requires graphlike (<=2 detectors/fault) check matrices.
+            return DecodeResult(
+                logical_flips=_owned_flips(model, selected),
+                physical_edges=selected,
+                converged=False,
+            )
         llrs = np.asarray(getattr(bp, "log_prob_ratios", model.weights), dtype=np.float64)
         # Preserve negative LLRs (p > 0.5 posterior beliefs) supported natively by PyMatching
         steered_w = np.clip(llrs, -100.0, 100.0)
@@ -435,9 +447,18 @@ class RelayBPDecoder:
     def __init__(self, *, pre_iter: int = 80, num_sets: int = 60) -> None:
         self.pre_iter = pre_iter
         self.num_sets = num_sets
+        self._cache = _ModelLruCache()
+
+    def _build_decoder(self, rb: Any, model: WindowErrorModel, priors: np.ndarray) -> Any:
+        return rb.RelayDecoderF64(
+            model.check_matrix.tocsr(),
+            error_priors=np.clip(priors, 1e-12, 0.5),
+            pre_iter=self.pre_iter,
+            num_sets=self.num_sets,
+        )
 
     def decode(self, job: DecodeJob) -> DecodeResult:
-        """Decode using optional `relay_bp` package."""
+        """Decode using optional `relay_bp` package with LRU caching and convergence check."""
         try:
             rb = importlib.import_module("relay_bp")
         except ImportError as exc:
@@ -447,17 +468,28 @@ class RelayBPDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("RelayBPDecoder requires job.window_model")
-        dec = rb.RelayDecoderF64(
-            model.check_matrix.tocsr(),
-            error_priors=model.priors,
-            pre_iter=self.pre_iter,
-            num_sets=self.num_sets,
-        )
-        selected = np.asarray(dec.decode(np.asarray(job.syndrome, dtype=np.uint8)), dtype=np.uint8)
+        syn = np.asarray(job.syndrome, dtype=np.uint8) & np.uint8(1)
+        use_custom = job.weight_overlay is not None or job.prior_weights is not None
+        if use_custom:
+            w = (
+                np.asarray(job.prior_weights, dtype=np.float64)
+                if job.prior_weights is not None
+                else model.apply_overlay(job.weight_overlay)
+            )
+            priors = 1.0 / (1.0 + np.exp(np.clip(w, -30.0, 30.0)))
+            dec = self._build_decoder(rb, model, priors)
+        else:
+            dec = self._cache.get(model)
+            if dec is None:
+                dec = self._build_decoder(rb, model, model.priors)
+                self._cache.put(model, dec)
+        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
+        residual = (model.check_matrix @ selected) % 2
+        converged = bool(np.array_equal(residual, syn))
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
-            converged=True,
+            converged=converged,
         )
 
 
@@ -471,9 +503,10 @@ class TesseractDecoder:
         self.pqlimit = pqlimit
         self._cache = _ModelLruCache()
 
-    def _compile_dem(self, model: WindowErrorModel) -> Any:
+    def _compile_dem(self, model: WindowErrorModel, priors: np.ndarray | None = None) -> Any:
         import stim
 
+        p_arr = model.priors if priors is None else priors
         dem = stim.DetectorErrorModel()
         h = model.check_matrix.tocsc()
         for col in range(model.fault_count):
@@ -482,13 +515,14 @@ class TesseractDecoder:
             targets = [stim.target_relative_detector_id(int(d)) for d in dets]
             targets.extend(stim.target_logical_observable_id(int(o)) for o in obs)
             if targets:
-                dem.append("error", float(model.priors[col]), targets)
+                p_val = min(max(float(p_arr[col]), 1e-12), 0.499999)
+                dem.append("error", p_val, targets)
         return dem
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using optional `tesseract_decoder` package."""
         try:
-            td = importlib.import_module("tesseract_decoder")
+            td = importlib.import_module("tesseract_decoder.tesseract")
         except ImportError as exc:
             raise ImportError(
                 "TesseractDecoder requires optional `tesseract-decoder` "
@@ -497,18 +531,40 @@ class TesseractDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("TesseractDecoder requires job.window_model")
-        dec = self._cache.get(model)
-        if dec is None:
+        use_custom = job.weight_overlay is not None or job.prior_weights is not None
+        if use_custom:
+            w = (
+                np.asarray(job.prior_weights, dtype=np.float64)
+                if job.prior_weights is not None
+                else model.apply_overlay(job.weight_overlay)
+            )
+            priors = 1.0 / (1.0 + np.exp(np.clip(w, -30.0, 30.0)))
             cfg = td.TesseractConfig(
-                dem=self._compile_dem(model),
+                dem=self._compile_dem(model, priors),
                 det_beam=self.det_beam,
                 pqlimit=self.pqlimit,
             )
             dec = cfg.compile_decoder()
-            self._cache.put(model, dec)
+        else:
+            dec = self._cache.get(model)
+            if dec is None:
+                cfg = td.TesseractConfig(
+                    dem=self._compile_dem(model),
+                    det_beam=self.det_beam,
+                    pqlimit=self.pqlimit,
+                )
+                dec = cfg.compile_decoder()
+                self._cache.put(model, dec)
         syn = np.asarray(job.syndrome, dtype=bool)
-        pred_mask = int(dec.decode(syn))
-        flips = tuple((pred_mask >> i) & 1 for i in range(model.observable_count))
+        raw = dec.decode(syn)
+        if isinstance(raw, (int, np.integer)):
+            pred_mask = int(raw)
+            flips = tuple((pred_mask >> i) & 1 for i in range(model.observable_count))
+        else:
+            arr = np.asarray(raw, dtype=np.uint8).ravel()
+            flips = tuple(
+                int(arr[i]) & 1 if i < arr.size else 0 for i in range(model.observable_count)
+            )
         return DecodeResult(logical_flips=flips, converged=True)
 
 

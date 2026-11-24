@@ -233,6 +233,9 @@ static int64_t segment_weight(const struct gap_inputs *inputs,
   if (lower >= inputs->interval_upper_tick[edge_index]) {
     return 0;
   }
+  if (lower < 0 || upper < lower) {
+    return 0;
+  }
   return upper - lower;
 }
 
@@ -314,22 +317,23 @@ static void place_slot(struct workspace *workspace, int32_t node,
   workspace->adjacency_edge[slot] = edge;
 }
 
-/* One edge's chain: the logical parity rides the first segment, so a
- * walk that crosses the whole edge crosses the parity exactly once. */
+/* One edge's chain: the logical parity rides the boundary-incident segment
+ * when endpoint_b < 0 (so all boundary-incident odd edges share the single
+ * boundary source node `detector_count`), and segment 0 otherwise. */
 static void place_edge_segments(const struct gap_inputs *inputs,
                                 struct workspace *workspace, int32_t edge) {
   int32_t first = maximum_coordinates * edge;
   const int64_t *coordinates = &workspace->edge_coordinates[first];
   int32_t segment_count = workspace->edge_coordinate_count[edge] - 1;
+  int32_t parity_segment =
+      (inputs->endpoint_b[edge] < 0) ? (segment_count - 1) : 0;
+  uint8_t edge_parity = (uint8_t)(inputs->logical_parity[edge] & 1u);
   for (int32_t segment = 0; segment < segment_count; ++segment) {
     int32_t next = segment + 1;
     int64_t lower = coordinates[segment];
     int64_t upper = coordinates[next];
     int64_t weight = segment_weight(inputs, edge, lower, upper);
-    uint8_t parity = 0;
-    if (segment == 0) {
-      parity = inputs->logical_parity[edge];
-    }
+    uint8_t parity = (segment == parity_segment) ? edge_parity : 0;
     int32_t left = path_node(inputs, workspace, edge, segment, segment_count);
     int32_t right = path_node(inputs, workspace, edge, next, segment_count);
     place_slot(workspace, left, right, weight, parity, edge);
@@ -449,7 +453,7 @@ static void relax_neighbors(struct search *search,
   int32_t last = workspace->adjacency_start[node + 1];
   for (int32_t slot = first; slot < last; ++slot) {
     int32_t neighbor = workspace->adjacency_neighbor[slot];
-    int32_t crossed = parity ^ workspace->adjacency_parity[slot];
+    int32_t crossed = parity ^ (int32_t)(workspace->adjacency_parity[slot] & 1u);
     int32_t neighbor_state = 2 * neighbor + crossed;
     int64_t weight = workspace->adjacency_weight[slot];
     if (weight < 0 || weight >= unreachable_distance - distance) {
@@ -544,18 +548,36 @@ static void mark_found_walk(const struct search *search,
   }
 }
 
-/* The odd parity rides an edge's first segment (place_edge_segments),
- * which leaves from the edge's endpoint_a, so those endpoints of the
- * odd edges are the only sources the minimum needs. Each search is cut
- * off at the shortest walk so far, except when every source's walk is
- * marked: that search runs to its own walk. */
+/* Walk the boundary node first when any boundary-incident edge carries odd
+ * parity (collapsing all boundary-incident odd edges into a single Dijkstra),
+ * then walk endpoint_a of every interior odd edge (endpoint_b >= 0). */
 static int64_t walk_from_odd_segments(struct search *search,
                                       const struct gap_inputs *inputs,
                                       struct workspace *workspace,
                                       const struct walk_marks *marks) {
   int64_t shortest = unreachable_distance;
+  int32_t boundary_node = inputs->detector_count;
+  int32_t has_boundary_odd = 0;
   for (int32_t edge = 0; edge < inputs->edge_count; ++edge) {
-    if (!inputs->logical_parity[edge]) {
+    if ((inputs->logical_parity[edge] & 1u) && inputs->endpoint_b[edge] < 0) {
+      has_boundary_odd = 1;
+      break;
+    }
+  }
+  if (has_boundary_odd) {
+    workspace->source_walked[boundary_node] = 1;
+    int64_t bound =
+        marks->marks_every_walk ? unreachable_distance : shortest;
+    int64_t found =
+        shortest_odd_walk_from(search, workspace, boundary_node, bound);
+    mark_found_walk(search, workspace, marks, inputs->edge_count, boundary_node,
+                    found, shortest);
+    if (found < shortest) {
+      shortest = found;
+    }
+  }
+  for (int32_t edge = 0; edge < inputs->edge_count; ++edge) {
+    if (!(inputs->logical_parity[edge] & 1u) || inputs->endpoint_b[edge] < 0) {
       continue;
     }
     int32_t detector = inputs->endpoint_a[edge];

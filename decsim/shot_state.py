@@ -143,6 +143,11 @@ class PatchRunState:
         default_factory=list
     )
     last_barrier_resolved_at: int = 0
+    obs_burst_mask: np.ndarray = dataclasses.field(
+        default_factory=lambda: np.zeros(0, dtype=np.uint8)
+    )
+    barrier_landed_at: dict[int, int] = dataclasses.field(default_factory=dict)
+    barrier_synced: set[int] = dataclasses.field(default_factory=set)
     absorbing: AbsorbingPatchState | None = None
     speculative: SpeculativePatchState | None = None
 

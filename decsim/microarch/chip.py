@@ -547,7 +547,11 @@ class DecoderChip:
         self.core = core
         self.interconnect = interconnect if interconnect is not None else ConvergecastTree()
         self.clock = clock if clock is not None else FRIDGE_CLOCK_250MHZ
-        self.footprint = footprint or TechLibrary.estimate_footprint()
+        if footprint is not None:
+            self.footprint = footprint
+        else:
+            mem_kb = max(1.0, float(getattr(self.memory, "capacity_bits", 0)) / 8192.0)
+            self.footprint = TechLibrary.estimate_footprint(sram_kb=mem_kb)
         self.thermal_domain = thermal_domain or ThermalDomain(stage=self.footprint.thermal_stage)
         self.total_decodes: int = 0
         self.predecoder_hits: int = 0
@@ -662,9 +666,14 @@ class DecoderChip:
             spill_t = 0
             ev = EvidenceTag.SIMULATED_CYCLE_MODEL
 
-        # Stage 4: on-chip interconnect sync + writeback
+        # Stage 4: on-chip interconnect sync + writeback (respecting RegisterFile write_ports)
         sync_c = self.interconnect.sync_cycles(len(lit_addrs))
-        writeback_c = 1 + sync_c + extra_wb_c
+        rf_wb = (
+            math.ceil(max(1, len(lit_addrs)) / self.memory.write_ports) * self.memory.access_cycles
+            if isinstance(self.memory, RegisterFile)
+            else 1
+        )
+        writeback_c = rf_wb + sync_c + extra_wb_c
         comp_total = compute_c + mem_cost.access_cycles
         bank_c = mem_cost.bank_conflict_cycles
         raw_c = mem_cost.raw_hazard_cycles

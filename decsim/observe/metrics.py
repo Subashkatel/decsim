@@ -78,12 +78,29 @@ class ThermalSummary:
 
     stage_mw: dict[str, float]
     stage_budgets_mw: dict[str, float]
+    active_stage_mw: dict[str, float] = dataclasses.field(default_factory=dict)
+    link_stage_mw: dict[str, float] = dataclasses.field(default_factory=dict)
+    thermal_model: str = "static"
 
     @property
     def within_budget(self) -> bool:
-        """True iff every budgeted stage stays within its mW limit."""
+        """True iff every budgeted stage stays within its mW limit under `thermal_model`."""
+        powers = (
+            self.active_stage_mw
+            if (self.thermal_model == "activity" and self.active_stage_mw)
+            else self.stage_mw
+        )
         for stage, budget in self.stage_budgets_mw.items():
-            if self.stage_mw.get(stage, 0.0) > budget:
+            if powers.get(stage, 0.0) > budget:
+                return False
+        return True
+
+    @property
+    def within_active_budget(self) -> bool:
+        """True iff every budgeted stage stays within its mW limit under activity+link power."""
+        powers = self.active_stage_mw if self.active_stage_mw else self.stage_mw
+        for stage, budget in self.stage_budgets_mw.items():
+            if powers.get(stage, 0.0) > budget:
                 return False
         return True
 
@@ -174,6 +191,9 @@ class ShotReport:
             "thermal_summary": {
                 "stage_mw": dict(self.thermal_summary.stage_mw),
                 "stage_budgets_mw": dict(self.thermal_summary.stage_budgets_mw),
+                "active_stage_mw": dict(self.thermal_summary.active_stage_mw),
+                "link_stage_mw": dict(self.thermal_summary.link_stage_mw),
+                "thermal_model": self.thermal_summary.thermal_model,
             },
             "peak_qlops": self.peak_qlops,
             "effective_qlops": self.effective_qlops,
@@ -199,6 +219,9 @@ class ShotReport:
         th = ThermalSummary(
             stage_mw=dict(th_raw.get("stage_mw", {})),
             stage_budgets_mw=dict(th_raw.get("stage_budgets_mw", {})),
+            active_stage_mw=dict(th_raw.get("active_stage_mw", {})),
+            link_stage_mw=dict(th_raw.get("link_stage_mw", {})),
+            thermal_model=str(th_raw.get("thermal_model", "static")),
         )
         scope_raw = data.get("integration_scope", IntegrationScope.LOGICAL_FEED_FORWARD.value)
         scope = (

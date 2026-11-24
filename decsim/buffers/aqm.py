@@ -328,36 +328,7 @@ class CoDel:
             elif now >= self.first_above_time:
                 ok_to_drop = True
 
-        if self.dropping:
-            if not ok_to_drop:
-                self.dropping = False
-                return None
-            if now >= self.drop_next:
-                self.count += 1
-                self.drop_next = self._control_law(self.drop_next)
-                kind = "ecn_mark" if self.ecn_mode else "drop"
-                if kind == "ecn_mark":
-                    self.marks += 1
-                else:
-                    self.drops += 1
-                return CongestionSignal(
-                    tick=now,
-                    flow_id=flow_id,
-                    kind=kind,
-                    sojourn_ticks=sojourn,
-                    occupancy=occupancy,
-                )
-            return None
-
-        if ok_to_drop:
-            self.dropping = True
-            delta = self.count - self.last_count
-            if delta > 1 and (now - self.drop_next) < 16 * self.interval_ticks:
-                self.count = delta
-            else:
-                self.count = 1
-            self.last_count = self.count
-            self.drop_next = self._control_law(now)
+        def _emit_signal() -> CongestionSignal:
             kind = "ecn_mark" if self.ecn_mode else "drop"
             if kind == "ecn_mark":
                 self.marks += 1
@@ -370,4 +341,25 @@ class CoDel:
                 sojourn_ticks=sojourn,
                 occupancy=occupancy,
             )
+
+        if self.dropping:
+            if not ok_to_drop:
+                self.dropping = False
+                return None
+            if now >= self.drop_next:
+                self.count += 1
+                self.drop_next = self._control_law(self.drop_next)
+                return _emit_signal()
+            return None
+
+        if ok_to_drop:
+            self.dropping = True
+            delta = self.count - self.last_count
+            if delta > 1 and (now - self.drop_next) < 16 * self.interval_ticks:
+                self.count = delta
+            else:
+                self.count = 1
+            self.last_count = self.count
+            self.drop_next = self._control_law(now)
+            return _emit_signal()
         return None

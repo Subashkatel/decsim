@@ -22,6 +22,8 @@ from decsim.decoders import (
     CorrelatedPyMatchingDecoder,
     LazyDecoder,
     PyMatchingDecoder,
+    RelayBPDecoder,
+    TesseractDecoder,
     UnionFindDecoder,
     UnweightedPyMatchingDecoder,
 )
@@ -166,12 +168,16 @@ def _load_dotted(spec: str) -> Any:
     return obj
 
 
-def _make_decoder(spec: Any) -> Any:
+def _parse_spec(spec: Any, *, default_type: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Normalize a config spec (`'name'` or `{'type': 'name', ...}`) into `(kind, params)`."""
     if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+        return spec, {}
+    kind = str(spec["type"]) if default_type is None else str(spec.get("type", default_type))
+    return kind, {k: v for k, v in spec.items() if k != "type"}
+
+
+def _make_decoder(spec: Any) -> Any:
+    kind, params = _parse_spec(spec)
     if ":" in kind:
         return _load_dotted(kind)(**params)
     if kind == "subprocess":
@@ -212,6 +218,8 @@ def _make_decoder(spec: Any) -> Any:
         "lazy": LazyDecoder,
         "bp_osd": BPOSDDecoder,
         "belief_matching": BeliefMatchingDecoder,
+        "relay_bp": RelayBPDecoder,
+        "tesseract": TesseractDecoder,
     }
     if kind not in table:
         raise ValueError(
@@ -224,11 +232,7 @@ def _make_decoder(spec: Any) -> Any:
 def _make_timing(spec: Any) -> Any:
     if spec is None:
         return None
-    if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec)
     if ":" in kind:
         return _load_dotted(kind)(**params)
     if kind == "fixed":
@@ -259,11 +263,7 @@ def _make_timing(spec: Any) -> Any:
 def _make_confidence(spec: Any, decoder: Any) -> Any:
     if spec is None:
         return None
-    if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec)
     if ":" in kind:
         return _load_dotted(kind)(**params)
     if kind == "cluster_gap":
@@ -282,11 +282,7 @@ def _make_confidence(spec: Any, decoder: Any) -> Any:
 def _make_scheduler(spec: Any) -> Any:
     if spec is None:
         return None
-    if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec)
     if ":" in kind:
         return _load_dotted(kind)(**params)
     table: dict[str, Any] = {
@@ -308,11 +304,7 @@ def _make_scheduler(spec: Any) -> Any:
 def _make_link(spec: Any) -> Any:
     if spec is None:
         return None
-    if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec)
     if ":" in kind:
         return _load_dotted(kind)(**params)
     table: dict[str, Any] = {
@@ -335,18 +327,19 @@ def _make_link(spec: Any) -> Any:
 def _make_buffer(spec: Any) -> Any:
     if spec is None:
         return None
-    kind = str(spec.get("type", "syndrome_buffer"))
-    params = {k: v for k, v in spec.items() if k not in ("type", "aqm")}
-    aqm_spec = spec.get("aqm")
+    kind, params = _parse_spec(spec, default_type="syndrome_buffer")
+    aqm_spec = params.pop("aqm", None)
     if aqm_spec is not None:
-        aqm_kind = aqm_spec if isinstance(aqm_spec, str) else str(aqm_spec["type"])
-        aqm_params = (
-            {} if isinstance(aqm_spec, str) else {k: v for k, v in aqm_spec.items() if k != "type"}
-        )
-        aqm_map = {"tail_drop": TailDrop, "pie": PIE, "codel": CoDel}
-        if aqm_kind not in aqm_map:
-            raise ValueError(f"Unknown AQM type {aqm_kind!r}")
-        params["aqm"] = aqm_map[aqm_kind](**aqm_params)
+        aqm_kind, aqm_params = _parse_spec(aqm_spec)
+        if ":" in aqm_kind:
+            params["aqm"] = _load_dotted(aqm_kind)(**aqm_params)
+        else:
+            aqm_map = {"tail_drop": TailDrop, "pie": PIE, "codel": CoDel}
+            if aqm_kind not in aqm_map:
+                raise ValueError(f"Unknown AQM type {aqm_kind!r}")
+            params["aqm"] = aqm_map[aqm_kind](**aqm_params)
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "syndrome_buffer":
         return SyndromeBuffer(**params)
     if kind == "ported_sram":
@@ -361,8 +354,9 @@ def _make_buffer(spec: Any) -> Any:
 def _make_policy(spec: Any) -> Any:
     if spec is None:
         return None
-    kind = str(spec.get("type", "fixed_threshold"))
-    params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec, default_type="fixed_threshold")
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "fixed_threshold":
         return FixedThreshold(**params)
     if kind == "online_threshold":
@@ -375,11 +369,9 @@ def _make_policy(spec: Any) -> Any:
 def _make_scope(spec: Any) -> Any:
     if spec is None:
         return None
-    if isinstance(spec, str):
-        kind, params = spec, {}
-    else:
-        kind = str(spec["type"])
-        params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec)
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "redo":
         return RedoWindow(**params)
     if kind == "double_window":
@@ -390,8 +382,9 @@ def _make_scope(spec: Any) -> Any:
 def _make_window_manager(spec: Any) -> Any:
     if spec is None:
         return None
-    kind = str(spec.get("type", "sliding"))
-    params = {k: v for k, v in spec.items() if k != "type"}
+    kind, params = _parse_spec(spec, default_type="sliding")
+    if ":" in kind:
+        return _load_dotted(kind)(**params)
     if kind == "sliding":
         return SlidingWindow(**params)
     if kind == "parallel":
@@ -464,13 +457,13 @@ def load_system_config(
             cfg = json.loads(text)
         elif suffix in (".yaml", ".yml"):
             try:
-                import yaml  # type: ignore[import-untyped]
+                yaml_mod = importlib.import_module("yaml")
             except ImportError as exc:
                 raise ImportError(
                     "PyYAML is required for .yaml configs (`pip install decsim[yaml]`); "
                     "TOML and JSON work out of the box."
                 ) from exc
-            cfg = yaml.safe_load(text)
+            cfg = yaml_mod.safe_load(text)
         else:
             raise ValueError(f"Unsupported config extension {suffix!r}; use .toml, .json, or .yaml")
 

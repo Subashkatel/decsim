@@ -166,12 +166,13 @@ class WindowErrorModel:
             w_arr = np.asarray(weights_override, dtype=np.float64)
             if w_arr.shape != (self.fault_count,):
                 raise ValueError(f"weights_override shape {w_arr.shape} != ({self.fault_count},)")
+            if not bool(np.all(np.isfinite(w_arr))):
+                bad = int(np.flatnonzero(~np.isfinite(w_arr))[0])
+                raise ValueError(f"non-finite weight override at edge {bad}: {float(w_arr[bad])!r}")
             diff = np.abs(w_arr - self.weights) > 1e-12
             for c_idx in np.flatnonzero(diff):
                 c = int(c_idx)
                 wc = float(w_arr[c])
-                if not math.isfinite(wc):
-                    raise ValueError(f"non-finite weight override at edge {c}: {wc!r}")
                 wc_clamped = min(max(wc, -30.0), 30.0)
                 # PyMatching correlated DEM expects 0 < p <= 0.5 (w >= 0)
                 p_eff = min(max(1.0 / (1.0 + math.exp(wc_clamped)), 1e-12), 0.5)
@@ -249,7 +250,10 @@ class WindowErrorModel:
                 w[idx] = 0.0
         for idx, new_w in overlay.edge_weight_overrides:
             if 0 <= idx < self.fault_count:
-                w[idx] = float(new_w)
+                fw = float(new_w)
+                if not math.isfinite(fw):
+                    raise ValueError(f"non-finite edge weight override at edge {idx}: {new_w!r}")
+                w[idx] = fw
         return w
 
     def length_half_ticks(

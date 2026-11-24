@@ -13,7 +13,6 @@ import dataclasses
 import heapq
 import math
 from collections.abc import Callable
-from typing import Any
 
 TICKS_PER_NS: int = 1_000
 TICKS_PER_US: int = 1_000_000
@@ -91,31 +90,6 @@ class Clock:
 
 FRIDGE_CLOCK_250MHZ = Clock(mhz=250.0, name="fridge_250mhz")
 ROOM_CLOCK_1GHZ = Clock(mhz=1000.0, name="room_1ghz")
-
-
-class TraceSource:
-    """Zero-overhead pub/sub hook for lightweight observers and trace recorders."""
-
-    __slots__ = ("_listeners",)
-
-    def __init__(self) -> None:
-        self._listeners: list[Callable[..., Any]] = []
-
-    def connect(self, callback: Callable[..., Any]) -> None:
-        """Subscribe a callback to this event source."""
-        self._listeners.append(callback)
-
-    def disconnect(self, callback: Callable[..., Any]) -> None:
-        """Unsubscribe a previously connected callback."""
-        self._listeners = [cb for cb in self._listeners if cb is not callback]
-
-    def fire(self, *args: Any, **kwargs: Any) -> None:
-        """Notify all listeners; fast no-op when unconnected."""
-        for listener in self._listeners:
-            listener(*args, **kwargs)
-
-    def __bool__(self) -> bool:
-        return bool(self._listeners)
 
 
 @dataclasses.dataclass(order=False)

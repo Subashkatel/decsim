@@ -8,11 +8,12 @@ with patch roles, entanglement graphs, and non-Clifford T-gate barrier rounds.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 from collections.abc import Sequence
 
 import stim
 
-from decsim.dem.circuits import surface_code_memory
+from decsim.dem.circuits import color_code_memory, surface_code_memory
 from decsim.dem.model import FaultCatalog
 
 
@@ -66,9 +67,20 @@ def from_stim(
     p: float = 0.0,
     round_count: int | None = None,
     fold_final_layer: bool = False,
+    decompose_errors: bool = True,
 ) -> Workload:
-    """Wrap any user-supplied `stim.Circuit` as a single-patch `Workload`."""
-    cat = FaultCatalog(circuit, round_count=round_count, fold_final_layer=fold_final_layer)
+    """Wrap any user-supplied `stim.Circuit` as a single-patch `Workload`.
+
+    Pass `decompose_errors=False` for hypergraph codes (color codes, qLDPC /
+    Bivariate Bicycle codes) consumed by `BPOSDDecoder`, `RelayBPDecoder`, or
+    `TesseractDecoder`.
+    """
+    cat = FaultCatalog(
+        circuit,
+        decompose_errors=decompose_errors,
+        round_count=round_count,
+        fold_final_layer=fold_final_layer,
+    )
     patch = PatchStream(
         patch_id=patch_id,
         circuit=circuit,
@@ -79,6 +91,103 @@ def from_stim(
         t_barrier_rounds=tuple(int(r) for r in t_barrier_rounds),
     )
     return Workload(name=name, patches=(patch,), noise_model=noise_model, p=p)
+
+
+def mismatched_workload(
+    actual_circuit: stim.Circuit,
+    nominal_circuit: stim.Circuit,
+    *,
+    name: str = "mismatched_prior",
+    patch_id: str = "P0",
+    distance: int = 3,
+    t_barrier_rounds: Sequence[int] = (),
+    zone_name: str = "compute",
+    noise_model: str = "mismatched",
+    p: float = 0.0,
+    decompose_errors: bool = True,
+) -> Workload:
+    """Sample syndromes from `actual_circuit` while decoding with `nominal_circuit`'s DEM."""
+    if actual_circuit.num_detectors != nominal_circuit.num_detectors:
+        raise ValueError(
+            f"actual_circuit detectors ({actual_circuit.num_detectors}) != "
+            f"nominal_circuit detectors ({nominal_circuit.num_detectors})"
+        )
+    if actual_circuit.num_observables != nominal_circuit.num_observables:
+        raise ValueError(
+            f"actual_circuit observables ({actual_circuit.num_observables}) != "
+            f"nominal_circuit observables ({nominal_circuit.num_observables})"
+        )
+    cat = FaultCatalog(nominal_circuit, decompose_errors=decompose_errors)
+    patch = PatchStream(
+        patch_id=patch_id,
+        circuit=actual_circuit,
+        catalog=cat,
+        distance=distance,
+        total_rounds=cat.num_rounds,
+        zone_name=zone_name,
+        t_barrier_rounds=tuple(int(r) for r in t_barrier_rounds),
+    )
+    return Workload(name=name, patches=(patch,), noise_model=noise_model, p=p)
+
+
+def color_code_workload(
+    *,
+    distance: int = 5,
+    rounds: int = 5,
+    p: float = 3e-3,
+    t_barrier_rounds: Sequence[int] = (),
+) -> Workload:
+    """Build a hypergraph color-code memory `Workload` (`decompose_errors=False`)."""
+    circ = color_code_memory(distance=distance, rounds=rounds, physical_error_rate=p)
+    return from_stim(
+        circ,
+        name=f"color_code_d{distance}_r{rounds}",
+        distance=distance,
+        t_barrier_rounds=t_barrier_rounds,
+        noise_model="sd6",
+        p=p,
+        decompose_errors=False,
+    )
+
+
+def bivariate_bicycle_memory(
+    *,
+    orders: tuple[int, int] = (6, 6),
+    rounds: int = 3,
+    p: float = 3e-3,
+    distance: int = 6,
+    t_barrier_rounds: Sequence[int] = (),
+) -> Workload:
+    """Build a Bravyi et al. (2308.07915) Bivariate Bicycle qLDPC `Workload` via optional `qldpc`.
+
+    Defaults to the canonical `[[72, 12, 6]]` code (`orders=(6, 6)`,
+    `A = x^3 + y + y^2`, `B = y^3 + x + x^2`) with `decompose_errors=False`
+    for hypergraph decoders (`BPOSDDecoder`, `RelayBPDecoder`, `TesseractDecoder`).
+    """
+    try:
+        sympy = importlib.import_module("sympy")
+        q_codes = importlib.import_module("qldpc.codes")
+        q_circuits = importlib.import_module("qldpc.circuits")
+    except ImportError as exc:
+        raise ImportError(
+            "bivariate_bicycle_memory requires optional `qldpc` (`pip install '.[test]'`)"
+        ) from exc
+    x, y = sympy.symbols("x y")
+    bb = q_codes.BBCode(orders=orders, poly_a=x**3 + y + y**2, poly_b=y**3 + x + x**2)
+    circ = q_circuits.get_memory_experiment(
+        bb,
+        num_rounds=rounds,
+        noise_model=q_circuits.DepolarizingNoiseModel(p=float(p)),
+    )
+    return from_stim(
+        circ,
+        name=f"bb_{orders[0]}x{orders[1]}_r{rounds}",
+        distance=distance,
+        t_barrier_rounds=t_barrier_rounds,
+        noise_model="depolarizing",
+        p=p,
+        decompose_errors=False,
+    )
 
 
 def multi_patch_memory(
@@ -136,6 +245,7 @@ def from_lightstim(
     noise_model: str = "si1000",
     t_gate_rounds: Sequence[int] | None = None,
     couplings: Sequence[tuple[int, int]] | None = None,
+    shared_barriers: bool = False,
 ) -> Workload:
     """LightStim-style multi-patch Clifford+T workload with real DEMs & barriers.
 
@@ -176,7 +286,7 @@ def from_lightstim(
                 role="data" if i > 0 else "compute_critical",
                 is_critical=(i == 0),
                 is_multi_patch=bool(ent),
-                t_barrier_rounds=t_rounds if i % 2 == 0 else (),
+                t_barrier_rounds=t_rounds if (shared_barriers or i % 2 == 0) else (),
                 entangled_with=ent,
             )
         )
@@ -340,4 +450,5 @@ def lattice_surgery_program(
         noise_model=noise_model,
         t_gate_rounds=barriers,
         couplings=tuple((i, num_data_patches) for i in range(num_data_patches)),
+        shared_barriers=True,
     )

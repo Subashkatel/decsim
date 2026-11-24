@@ -155,6 +155,17 @@ class Channel:
         else:
             on_delivered(item, arrive, dropped)
 
+    def energy_pj_by_stage(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return `(stage_energy_pj, stage_budgets_mw)` accumulated on this channel."""
+        stage = self.thermal_domain.stage if self.thermal_domain is not None else "300K"
+        energy: dict[str, float] = {}
+        if self.stats.total_energy_pj > 0.0:
+            energy[stage] = self.stats.total_energy_pj
+        budgets: dict[str, float] = {}
+        if self.thermal_domain is not None and self.thermal_domain.budget_mw is not None:
+            budgets[stage] = self.thermal_domain.budget_mw
+        return energy, budgets
+
 
 class CreditChannel:
     """Credit-based backpressure channel wrapping an underlying Channel."""
@@ -218,6 +229,10 @@ class CreditChannel:
             elif self.available_credits < self.max_credits:
                 self.available_credits += 1
 
+    def energy_pj_by_stage(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Delegate thermal-stage energy accounting to the underlying channel."""
+        return self.channel.energy_pj_by_stage()
+
 
 class ReliableChannel:
     """Linux Soft-RoCE (`rxe_comp.c`/`rxe_resp.c`) go-back-N reliable channel.
@@ -243,6 +258,7 @@ class ReliableChannel:
         retry_count: int = 7,
         window_size: int = 32,
         energy_pj_per_bit: float = 0.0,
+        thermal_domain: ThermalDomain | None = None,
         evidence: EvidenceTag = EvidenceTag.ANALYTICAL,
         seed: int = 0,
         name: str = "soft_roce",
@@ -261,6 +277,7 @@ class ReliableChannel:
         )
         self.retry_count = retry_count
         self.window_size = window_size
+        self.thermal_domain = thermal_domain
         self.evidence = evidence
         self.name = name
 
@@ -270,6 +287,7 @@ class ReliableChannel:
             latency_ticks=self.latency_ticks,
             bit_error_rate=bit_error_rate,
             energy_pj_per_bit=energy_pj_per_bit,
+            thermal_domain=thermal_domain,
             seed=seed,
             name=f"{name}_phy",
         )
@@ -285,6 +303,7 @@ class ReliableChannel:
             tuple[int, TransferItem, int, Callable[[TransferItem, int, bool], None]]
         ] = collections.deque()
         self._rtx_epoch: int = 0
+        self._reset_gen: int = 0
         self._gbn_guard_until: int = -1
 
     def attach_engine(self, engine: Engine) -> None:
@@ -302,7 +321,19 @@ class ReliableChannel:
         self._in_flight.clear()
         self._send_queue.clear()
         self._rtx_epoch = 0
+        self._reset_gen += 1
         self._gbn_guard_until = -1
+
+    def energy_pj_by_stage(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return thermal-stage wire energy accumulated on this reliable channel."""
+        stage = self.thermal_domain.stage if self.thermal_domain is not None else "300K"
+        energy: dict[str, float] = {}
+        if self.stats.total_energy_pj > 0.0:
+            energy[stage] = self.stats.total_energy_pj
+        budgets: dict[str, float] = {}
+        if self.thermal_domain is not None and self.thermal_domain.budget_mw is not None:
+            budgets[stage] = self.thermal_domain.budget_mw
+        return energy, budgets
 
     def reset_stats(self) -> None:
         """Reset cumulative stats, RNG, and transport state for idempotent runs."""
@@ -404,12 +435,16 @@ class ReliableChannel:
         item: TransferItem = entry[0]
         origin_time: int = entry[1]
         on_delivered: Callable[[TransferItem, int, bool], None] = entry[3]
+        gen = self._reset_gen
 
         def _on_phy_rx(_it: TransferItem, arrive_tick: int, corrupted: bool) -> None:
+            if gen != self._reset_gen:
+                return
             self.stats.total_bits += item.total_bits
             self.stats.total_energy_pj += item.total_bits * self._phy.energy_pj_per_bit
-            if psn < self._expected_rx_psn or psn not in self._in_flight:
-                return  # Duplicate from prior epoch
+            cur = self._in_flight.get(psn)
+            if psn < self._expected_rx_psn or cur is None or cur[4] != epoch:
+                return  # Duplicate or superseded wire copy from prior epoch
             if self.retry_count == 0:
                 # Zero-retry mode: deliver/drop each PSN independently without Go-Back-N stalls
                 self._in_flight.pop(psn, None)
@@ -609,6 +644,18 @@ class PacketReplication:
         for lane in self.lanes:
             lane.send(item, now, _on_copy)
 
+    def energy_pj_by_stage(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Aggregate thermal-stage wire energy across all replicated lanes."""
+        energy: dict[str, float] = {}
+        budgets: dict[str, float] = {}
+        for lane in self.lanes:
+            le, lb = lane.energy_pj_by_stage()
+            for stg, val in le.items():
+                energy[stg] = energy.get(stg, 0.0) + val
+            for stg, bmw in lb.items():
+                budgets[stg] = min(budgets[stg], bmw) if stg in budgets else bmw
+        return energy, budgets
+
 
 class MultiHopLink:
     """Sequential chain of LinkModel hops."""
@@ -644,6 +691,19 @@ class MultiHopLink:
         for hop in self.hops:
             if hasattr(hop, "release_credit"):
                 hop.release_credit(now, count)
+
+    def energy_pj_by_stage(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Aggregate thermal-stage wire energy across all hops."""
+        energy: dict[str, float] = {}
+        budgets: dict[str, float] = {}
+        for hop in self.hops:
+            if hasattr(hop, "energy_pj_by_stage"):
+                he, hb = hop.energy_pj_by_stage()
+                for stg, val in he.items():
+                    energy[stg] = energy.get(stg, 0.0) + val
+                for stg, bmw in hb.items():
+                    budgets[stg] = min(budgets[stg], bmw) if stg in budgets else bmw
+        return energy, budgets
 
     def send(
         self,

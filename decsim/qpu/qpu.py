@@ -181,15 +181,18 @@ class QPU:
         *,
         zone_name: str | None = None,
         distance: int | None = None,
+        physical_error_rate: float | None = None,
+        noise_model: str | None = None,
     ) -> float:
         """Compute idling error probability during a barrier stall.
 
-        When `distance` is provided (>= 3), models the stalled logical patch
-        running `n_rounds = stall_us / round_us` idle QEC cycles, each with
-        code-suppressed logical error rate `p_L_round = min(0.5, 0.1 * (p_round / 0.01)^((d+1)/2))`
-        where `p_round = 1 - exp(-gamma * round_us)`. Larger code distances
-        therefore exponentially suppress stall idling decoherence.
-        When `distance is None`, returns raw single-qubit `1 - exp(-gamma * stall_us)`.
+        When `distance >= 3`, models the stalled logical patch running
+        `n_rounds = stall_us / round_us` idle QEC cycles with code-suppressed
+        logical error rate `p_L_round = min(0.5, 0.1 * (p_eff / p_th)^((d+1)/2))`.
+        When `physical_error_rate` is supplied (from `workload.p`), uses
+        calibrated threshold `p_th = 0.0068` (SI1000) or `0.009` (SD6/depolarizing)
+        so stall decoherence matches circuit-level Stim idle rounds within `<2x`;
+        otherwise falls back to `zone.idling_rate_per_us`.
         """
         if stall_ticks <= 0:
             return 0.0
@@ -197,13 +200,20 @@ class QPU:
         stall_us = ticks_to_us(stall_ticks)
         if distance is None or distance < 3:
             return -math.expm1(-zone.idling_rate_per_us * stall_us)
-        if zone.idling_rate_per_us <= 0.0:
-            return 0.0
         round_us = max(1e-6, ticks_to_us(zone.round_clock.round_duration_ticks(0)))
         n_rounds = stall_us / round_us
-        p_round = -math.expm1(-zone.idling_rate_per_us * round_us)
-        p_th = 0.01
-        p_l_round = min(0.5, 0.1 * ((p_round / p_th) ** (0.5 * (int(distance) + 1))))
+        if physical_error_rate is not None and physical_error_rate > 0.0:
+            nm = (noise_model or zone.noise_model or "si1000").lower()
+            p_th = 0.0068 if "si1000" in nm else 0.009
+            p_eff = float(physical_error_rate)
+            prefactor = 0.03 / float(int(distance))
+        else:
+            if zone.idling_rate_per_us <= 0.0:
+                return 0.0
+            p_th = 0.01
+            p_eff = -math.expm1(-zone.idling_rate_per_us * round_us)
+            prefactor = 0.1
+        p_l_round = min(0.5, prefactor * ((p_eff / p_th) ** (0.5 * (int(distance) + 1))))
         if p_l_round <= 0.0:
             return 0.0
         if p_l_round >= 0.5:
@@ -216,12 +226,20 @@ class QPU:
         *,
         zone_name: str | None = None,
         distance: int | None = None,
+        physical_error_rate: float | None = None,
+        noise_model: str | None = None,
     ) -> bool:
         """Record a QPU barrier stall; return True if idling noise triggers a flip."""
         if stall_ticks <= 0:
             return False
         self.total_stall_ticks += stall_ticks
-        p_idle = self.stall_idling_error_prob(stall_ticks, zone_name=zone_name, distance=distance)
+        p_idle = self.stall_idling_error_prob(
+            stall_ticks,
+            zone_name=zone_name,
+            distance=distance,
+            physical_error_rate=physical_error_rate,
+            noise_model=noise_model,
+        )
         if float(self._rng.random()) < p_idle:
             self.stall_induced_flips += 1
             return True
@@ -261,11 +279,12 @@ class QPU:
         detectors: np.ndarray,
         zone_name: str | None = None,
         is_final_round: bool = False,
+        skip_burst: bool = False,
     ) -> SyndromePacket:
         """Package one QPU round with optional cosmic-ray burst & erasure sideband."""
         zone = self.get_zone(zone_name)
         dets = np.asarray(detectors, dtype=np.uint8)
-        if zone.burst_prob > 0.0 and float(self._rng.random()) < zone.burst_prob:
+        if not skip_burst and zone.burst_prob > 0.0 and float(self._rng.random()) < zone.burst_prob:
             self.burst_rounds_injected += 1
             burst_p = min(0.45, zone.base_error_rate * zone.burst_error_multiplier)
             flips = (self._rng.random(dets.shape) < burst_p).astype(np.uint8)

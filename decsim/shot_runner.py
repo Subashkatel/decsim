@@ -133,6 +133,7 @@ class ShotRunner:
                 round_ts=round_ts,
                 plans=plans,
                 plans_by_id={sp.window_id: sp for sp in plans},
+                obs_burst_mask=np.zeros(max(1, patch.catalog.num_observables), dtype=np.uint8),
             )
             self.executor.init_patch_extras(st)
             self.patch_states[patch.patch_id] = st
@@ -250,6 +251,64 @@ class ShotRunner:
         if st.next_round_idx < st.patch.total_rounds and st.next_round_idx >= start_j:
             st.qpu_round_gen += 1
             self._schedule_next_qpu_round(st)
+
+    def handle_barrier_violation(self, st: PatchRunState, barrier_round: int) -> None:
+        """Apply `System.barrier_violation_policy` when a late flip violates a crossed barrier."""
+        policy = self.system.barrier_violation_policy
+        pid = st.patch.patch_id
+        if policy == "logical_error":
+            self.metrics.failed = True
+            self.metrics.patch_failed.add(pid)
+        elif policy == "rollback_stall":
+            rb_ticks = max(self.shot_frame.rollback_penalty_ticks, us_to_ticks(1.0))
+            self.metrics.stall_ticks += rb_ticks
+            self.metrics.patch_stall_ticks[pid] += rb_ticks
+            if self.system.qpu.apply_stall(
+                rb_ticks,
+                zone_name=st.patch.zone_name,
+                distance=st.patch.distance,
+                physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
+                noise_model=self.workload.noise_model,
+            ):
+                self.metrics.failed = True
+                self.metrics.patch_failed.add(pid)
+            self._apply_patch_stall(st, barrier_round, rb_ticks)
+
+    def _sync_entangled_barrier(self, st: PatchRunState, b_round: int) -> None:
+        """Synchronize entangled peer patches at shared barrier `b_round` via max-arrival stall."""
+        if not self.system.sync_entangled_barriers or not st.patch.entangled_with:
+            return
+        pid = st.patch.patch_id
+        group = [pid]
+        for peer_id in st.patch.entangled_with:
+            peer_st = self.patch_states.get(peer_id)
+            if peer_st is not None and b_round in peer_st.patch.t_barrier_rounds:
+                group.append(peer_id)
+        if len(group) <= 1:
+            return
+        if not all(b_round in self.patch_states[q].barrier_landed_at for q in group):
+            return
+        t_sync = max(self.patch_states[q].barrier_landed_at[b_round] for q in group)
+        for q in group:
+            st_q = self.patch_states[q]
+            if b_round in st_q.barrier_synced:
+                continue
+            st_q.barrier_synced.add(b_round)
+            sync_wait = max(0, t_sync - st_q.barrier_landed_at[b_round])
+            if sync_wait > 0:
+                self.metrics.stall_ticks += sync_wait
+                self.metrics.patch_stall_ticks[q] += sync_wait
+                st_q.last_barrier_resolved_at = max(st_q.last_barrier_resolved_at, t_sync)
+                if self.system.qpu.apply_stall(
+                    sync_wait,
+                    zone_name=st_q.patch.zone_name,
+                    distance=st_q.patch.distance,
+                    physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
+                    noise_model=self.workload.noise_model,
+                ):
+                    self.metrics.failed = True
+                    self.metrics.patch_failed.add(q)
+                self._apply_patch_stall(st_q, b_round, sync_wait)
 
     def prepare_window_timing(
         self, st: PatchRunState, spec: WindowSpec, *, is_rollback: bool
@@ -459,6 +518,8 @@ class ShotRunner:
                         decoder_stall_ticks,
                         zone_name=patch.zone_name,
                         distance=patch.distance,
+                        physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
+                        noise_model=self.workload.noise_model,
                     ):
                         self.metrics.failed = True
                         self.metrics.patch_failed.add(pid)
@@ -471,6 +532,8 @@ class ShotRunner:
                         magic_wait_ticks,
                         zone_name=patch.zone_name,
                         distance=patch.distance,
+                        physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
+                        noise_model=self.workload.noise_model,
                     ):
                         self.metrics.failed = True
                         self.metrics.patch_failed.add(pid)
@@ -479,8 +542,10 @@ class ShotRunner:
                     st.last_barrier_resolved_at,
                     t_landed + magic_wait_ticks,
                 )
+                st.barrier_landed_at[b_max] = t_landed + magic_wait_ticks
                 if total_win_stall > 0:
                     self._apply_patch_stall(st, b_max, total_win_stall)
+                self._sync_entangled_barrier(st, b_max)
                 self.shot_frame.cross_non_clifford_barrier(
                     pid,
                     spec.window_id,
@@ -561,6 +626,31 @@ class ShotRunner:
 
             self._schedule_next_qpu_round(st)
 
+            # Physically consistent catalog-level 1-round DEM burst injection
+            # (flips BOTH detectors and ground-truth observables so stabilizer parity holds).
+            zone = sys_inst.qpu.get_zone(patch.zone_name)
+            if zone.burst_prob > 0.0 and float(sys_inst.qpu._rng.random()) < zone.burst_prob:
+                sys_inst.qpu.burst_rounds_injected += 1
+                r_faults = (
+                    patch.catalog._faults_by_rmin[r]
+                    if 0 <= r < len(patch.catalog._faults_by_rmin)
+                    else ()
+                )
+                if r_faults:
+                    mult = max(0.0, float(zone.burst_error_multiplier))
+                    probs = np.array(
+                        [min(0.45, f.probability * mult) for f in r_faults], dtype=np.float64
+                    )
+                    fired = np.flatnonzero(sys_inst.qpu._rng.random(len(r_faults)) < probs)
+                    for fi in fired:
+                        fm = r_faults[int(fi)]
+                        for d_idx in fm.detectors:
+                            st.raw_dets[d_idx] ^= 1
+                            st.residual_dets[d_idx] ^= 1
+                        for o_idx in fm.observables:
+                            if 0 <= o_idx < st.obs_burst_mask.size:
+                                st.obs_burst_mask[o_idx] ^= 1
+
             r_det_indices = patch.catalog.round_detector_indices(r)
             if r_det_indices:
                 r_dets = st.raw_dets[list(r_det_indices)]
@@ -575,6 +665,7 @@ class ShotRunner:
                 detectors=r_dets,
                 zone_name=patch.zone_name,
                 is_final_round=(r == patch.total_rounds - 1),
+                skip_burst=True,
             )
             pkt, item, t_ctrl = sys_inst.controller.ingest_round(pkt, t_actual)
 
@@ -713,14 +804,22 @@ class ShotRunner:
             self.executor.finalize_patch(st)
 
         for patch in self.workload.patches:
+            st = self.patch_states[patch.patch_id]
             obs_true = self.patch_samples[patch.patch_id][1][self.shot_idx]
             pred = self.shot_frame.get_frame(patch.patch_id)
             for obs_i in range(obs_true.size):
                 p_bit = pred[obs_i] if obs_i < len(pred) else 0
-                if (p_bit ^ int(obs_true[obs_i])) & 1:
+                b_bit = int(st.obs_burst_mask[obs_i]) if obs_i < st.obs_burst_mask.size else 0
+                if (p_bit ^ int(obs_true[obs_i]) ^ b_bit) & 1:
                     self.metrics.failed = True
                     self.metrics.patch_failed.add(patch.patch_id)
                     break
+            if (
+                self.system.barrier_violation_policy == "logical_error"
+                and patch.patch_id in self.shot_frame._violated_patches
+            ):
+                self.metrics.failed = True
+                self.metrics.patch_failed.add(patch.patch_id)
 
         self.metrics.barrier_violations = self.shot_frame.stats.barrier_violations
         self.metrics.pauli_frame_stats = self.shot_frame.stats

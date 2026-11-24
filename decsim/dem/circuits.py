@@ -1,4 +1,4 @@
-"""QEC circuit builders: SD6, SI1000, repetition, bursts, drift, and erasures.
+"""QEC Stim circuit builders: surface code (SD6/SI1000), repetition code, and color code.
 
 Follows Tang et al. (arXiv:2611.16271 Sec. VI): provides both the uniform
 circuit-level depolarizing baseline (SD6) and the superconducting-inspired
@@ -81,6 +81,30 @@ def repetition_code_memory(
     p = float(physical_error_rate)
     return stim.Circuit.generated(
         "repetition_code:memory",
+        distance=distance,
+        rounds=rounds,
+        after_clifford_depolarization=p,
+        after_reset_flip_probability=p,
+        before_measure_flip_probability=p,
+        before_round_data_depolarization=p,
+    )
+
+
+def color_code_memory(
+    distance: int,
+    rounds: int,
+    physical_error_rate: float = 0.003,
+) -> stim.Circuit:
+    """Build a triangular XYZ color-code memory circuit with native hyperedges."""
+    if distance < 3 or distance % 2 == 0:
+        raise ValueError(f"color code distance must be odd >= 3, got {distance}")
+    if rounds < 1:
+        raise ValueError(f"rounds must be >= 1, got {rounds}")
+    if not (0.0 <= physical_error_rate < 0.5):
+        raise ValueError(f"physical_error_rate must be in [0, 0.5), got {physical_error_rate}")
+    p = float(physical_error_rate)
+    return stim.Circuit.generated(
+        "color_code:memory_xyz",
         distance=distance,
         rounds=rounds,
         after_clifford_depolarization=p,

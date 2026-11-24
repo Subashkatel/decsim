@@ -98,11 +98,23 @@ class System:
         pauli_frame: PauliFrame | None = None,
         deadline_us: float | None = None,
         barrier_mode: str = "stall",
+        barrier_violation_policy: Literal[
+            "logical_error", "rollback_stall", "record_only"
+        ] = "logical_error",
+        sync_entangled_barriers: bool = True,
+        thermal_model: Literal["static", "activity"] = "static",
         observers: Sequence[Observer] = (),
         integration_scope: IntegrationScope = IntegrationScope.LOGICAL_FEED_FORWARD,
     ) -> None:
         if barrier_mode not in ("stall", "speculative"):
             raise ValueError(f"barrier_mode must be 'stall' or 'speculative', got {barrier_mode!r}")
+        if barrier_violation_policy not in ("logical_error", "rollback_stall", "record_only"):
+            raise ValueError(
+                "barrier_violation_policy must be 'logical_error', 'rollback_stall', or "
+                f"'record_only', got {barrier_violation_policy!r}"
+            )
+        if thermal_model not in ("static", "activity"):
+            raise ValueError(f"thermal_model must be 'static' or 'activity', got {thermal_model!r}")
         self.hierarchy = hierarchy
         self.qpu = qpu if qpu is not None else SuperconductingQpu()
         self.controller = controller if controller is not None else Controller()
@@ -124,6 +136,26 @@ class System:
                         "Absorbing DoubleWindow(absorbing=True) is only supported on edges "
                         f"leaving entry_tier {self.hierarchy.entry_tier!r}, got {_edge.src!r}."
                     )
+                if _edge.contract not in (
+                    TierContract.ALL_OR_FALLBACK,
+                    TierContract.TIMEOUT_FALLBACK,
+                ):
+                    raise ValueError(
+                        "Absorbing DoubleWindow(absorbing=True) requires ALL_OR_FALLBACK or "
+                        f"TIMEOUT_FALLBACK contract, got {_edge.contract.value!r}. "
+                        "Use DoubleWindow(absorbing=False) or RedoWindow for other contracts."
+                    )
+                if _edge.race_group is not None:
+                    raise ValueError(
+                        "Absorbing DoubleWindow(absorbing=True) does not support parallel "
+                        f"race_group={_edge.race_group!r}; use DoubleWindow(absorbing=False)."
+                    )
+                if self.hierarchy._adj.get(_edge.dst):
+                    raise ValueError(
+                        "Absorbing DoubleWindow(absorbing=True) does not support downstream "
+                        f"edges leaving {_edge.dst!r} (3+ tiers); "
+                        "use DoubleWindow(absorbing=False)."
+                    )
         self.syndrome_buffer: SyndromeBufferProtocol = (
             syndrome_buffer
             if syndrome_buffer is not None
@@ -139,6 +171,9 @@ class System:
         self.pauli_frame = pauli_frame if pauli_frame is not None else PauliFrame()
         self.deadline_ticks = us_to_ticks(deadline_us) if deadline_us is not None else None
         self.barrier_mode = barrier_mode
+        self.barrier_violation_policy = barrier_violation_policy
+        self.sync_entangled_barriers = bool(sync_entangled_barriers)
+        self.thermal_model = thermal_model
         self.observers: list[Observer] = list(observers)
         self.integration_scope = integration_scope
 
@@ -202,17 +237,56 @@ class System:
         self._window_model_cache[key] = wm
         return wm
 
-    def _build_thermal_summary(self) -> ThermalSummary:
+    def _build_thermal_summary(
+        self,
+        tier_reports: dict[str, Any],
+        total_horizon_ticks: int,
+    ) -> ThermalSummary:
         stage_mw: dict[str, float] = {}
+        active_stage_mw: dict[str, float] = {}
+        link_stage_mw: dict[str, float] = {}
         stage_budgets: dict[str, float] = {}
-        for tier in self.hierarchy.tiers.values():
-            td = tier.thermal_domain
+        for tname, pool in self.hierarchy.pools.items():
+            td = pool.thermal_domain
             if td is not None and td.budget_mw is not None:
-                stage_budgets[td.stage] = td.budget_mw
-            if tier.footprint is not None:
-                st = tier.footprint.thermal_stage
-                stage_mw[st] = stage_mw.get(st, 0.0) + tier.footprint.total_mw * tier.num_units
-        return ThermalSummary(stage_mw=stage_mw, stage_budgets_mw=stage_budgets)
+                stage_budgets[td.stage] = (
+                    min(stage_budgets[td.stage], td.budget_mw)
+                    if td.stage in stage_budgets
+                    else td.budget_mw
+                )
+            fp = pool.footprint
+            if fp is not None:
+                st = fp.thermal_stage
+                stage_mw[st] = stage_mw.get(st, 0.0) + fp.total_mw * pool.num_units
+                util = tier_reports[tname].utilization if tname in tier_reports else 0.0
+                active_mw = (fp.static_mw + util * fp.dynamic_mw) * pool.num_units
+                active_stage_mw[st] = active_stage_mw.get(st, 0.0) + active_mw
+
+        horizon_s = max(1e-12, ticks_to_us(max(1, total_horizon_ticks)) * 1e-6)
+        seen_links: set[int] = set()
+        links: list[Any] = [self.uplink, self.feedback_link]
+        links.extend(e.link for e in self.hierarchy.edges)
+        for lnk in links:
+            if lnk is None or id(lnk) in seen_links:
+                continue
+            seen_links.add(id(lnk))
+            if hasattr(lnk, "energy_pj_by_stage"):
+                e_map, b_map = lnk.energy_pj_by_stage()
+                for st, e_pj in e_map.items():
+                    # 1 pJ / 1 s = 1e-12 W = 1e-9 mW
+                    mw = float(e_pj) * 1e-9 / horizon_s
+                    link_stage_mw[st] = link_stage_mw.get(st, 0.0) + mw
+                    active_stage_mw[st] = active_stage_mw.get(st, 0.0) + mw
+                for st, bmw in b_map.items():
+                    stage_budgets[st] = min(stage_budgets[st], bmw) if st in stage_budgets else bmw
+
+        return ThermalSummary(
+            stage_mw=stage_mw,
+            stage_budgets_mw=stage_budgets,
+            active_stage_mw=active_stage_mw,
+            link_stage_mw=link_stage_mw,
+            thermal_model=self.thermal_model,
+        )
 
     @staticmethod
     def _bind_link(link: LinkModel | None, engine: Engine) -> None:
@@ -419,7 +493,7 @@ class System:
         effective_qlops = eff_logical_cycles / shot_wall_s
 
         tier_reports = self.hierarchy.build_tier_reports(total_horizon_ticks)
-        thermal_summary = self._build_thermal_summary()
+        thermal_summary = self._build_thermal_summary(tier_reports, total_horizon_ticks)
         drop_rate = min(
             1.0,
             (round_drops / max(1, total_rounds_emitted)) + (window_drops / max(1, total_windows)),
@@ -731,6 +805,22 @@ def _validate_process_backend(
     return ctx
 
 
+def warmup_stim_for_threads(tasks: Sequence[Task]) -> None:
+    """Pre-import Stim/PyMatching and warm one sampler before launching worker threads."""
+    import stim
+
+    try:
+        import pymatching  # noqa: F401
+    except ImportError:
+        pass
+    for t in tasks:
+        for p in t.workload.patches:
+            p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
+            break
+        break
+    del stim
+
+
 def collect(
     tasks: Sequence[Task],
     *,
@@ -757,17 +847,6 @@ def collect(
     if num_workers <= 1 or len(tasks) <= 1:
         return [_run_task(t) for t in tasks]
 
-    import stim
-
-    try:
-        import pymatching  # noqa: F401
-    except ImportError:
-        pass
-    for t in tasks:
-        for p in t.workload.patches:
-            p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
-            break
-        break
-    del stim
+    warmup_stim_for_threads(tasks)
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
         return list(pool.map(_run_task, tasks))

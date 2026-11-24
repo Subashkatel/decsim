@@ -47,7 +47,9 @@ class PerfettoTraceObserver:
             )
         return False
 
-    def record_counter(self, name: str, tick: int, values: dict[str, int | float]) -> None:
+    def record_counter(
+        self, name: str, tick: int, values: dict[str, int | float], *, pid: int = 1
+    ) -> None:
         """Emit a Perfetto counter track sample (`ph='C'`)."""
         if not self._can_append():
             return
@@ -57,13 +59,13 @@ class PerfettoTraceObserver:
                 "cat": "counter",
                 "ph": "C",
                 "ts": ticks_to_us(tick),
-                "pid": 1,
+                "pid": pid,
                 "args": dict(values),
             }
         )
 
     def record_flow_start(
-        self, flow_id: int | str, tick: int, lane: str, name: str = "flow"
+        self, flow_id: int | str, tick: int, lane: str, name: str = "flow", *, pid: int = 1
     ) -> None:
         """Emit a causal flow arrow start (`ph='s'`)."""
         if not self._can_append():
@@ -75,12 +77,14 @@ class PerfettoTraceObserver:
                 "ph": "s",
                 "id": str(flow_id),
                 "ts": ticks_to_us(tick),
-                "pid": 1,
+                "pid": pid,
                 "tid": self._tid_for(lane),
             }
         )
 
-    def record_flow_end(self, flow_id: int | str, tick: int, lane: str, name: str = "flow") -> None:
+    def record_flow_end(
+        self, flow_id: int | str, tick: int, lane: str, name: str = "flow", *, pid: int = 1
+    ) -> None:
         """Emit a causal flow arrow end (`ph='f'`, enclosing slice binding)."""
         if not self._can_append():
             return
@@ -92,7 +96,7 @@ class PerfettoTraceObserver:
                 "bp": "e",
                 "id": str(flow_id),
                 "ts": ticks_to_us(tick),
-                "pid": 1,
+                "pid": pid,
                 "tid": self._tid_for(lane),
             }
         )
@@ -121,52 +125,31 @@ class PerfettoTraceObserver:
 
     def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
         """Handle one timestamped simulation event (spans, counters, flows, chip stages)."""
-        if not self._can_append():
-            return
         pid = int(data.get("shot", 0)) + 1
-        # Counter events: `counter:buffer_occupancy`, `counter:queue_depth`
         if kind.startswith("counter:"):
             c_name = kind.split(":", 1)[1]
             vals = {k: v for k, v in data.items() if isinstance(v, (int, float)) and k != "shot"}
-            self._events.append(
-                {
-                    "name": c_name,
-                    "cat": "counter",
-                    "ph": "C",
-                    "ts": ticks_to_us(tick),
-                    "pid": pid,
-                    "args": vals,
-                }
-            )
+            self.record_counter(c_name, tick, vals, pid=pid)
             return
-
-        # Causal flow arrows: `flow_start` / `flow_end`
         if kind == "flow_start":
-            self._events.append(
-                {
-                    "name": str(data.get("name", "qec_flow")),
-                    "cat": "flow",
-                    "ph": "s",
-                    "id": str(data.get("flow_id", 0)),
-                    "ts": ticks_to_us(tick),
-                    "pid": pid,
-                    "tid": self._tid_for(str(data.get("lane", "system"))),
-                }
+            self.record_flow_start(
+                data.get("flow_id", 0),
+                tick,
+                str(data.get("lane", "system")),
+                str(data.get("name", "qec_flow")),
+                pid=pid,
             )
             return
         if kind == "flow_end":
-            self._events.append(
-                {
-                    "name": str(data.get("name", "qec_flow")),
-                    "cat": "flow",
-                    "ph": "f",
-                    "bp": "e",
-                    "id": str(data.get("flow_id", 0)),
-                    "ts": ticks_to_us(tick),
-                    "pid": pid,
-                    "tid": self._tid_for(str(data.get("lane", "system"))),
-                }
+            self.record_flow_end(
+                data.get("flow_id", 0),
+                tick,
+                str(data.get("lane", "system")),
+                str(data.get("name", "qec_flow")),
+                pid=pid,
             )
+            return
+        if not self._can_append():
             return
 
         lane = str(data.get("tier", data.get("lane", "system")))

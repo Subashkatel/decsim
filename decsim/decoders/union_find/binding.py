@@ -124,6 +124,41 @@ def _library() -> ctypes.CDLL:
         raise
 
 
+def _validate_graph_arrays(
+    n_det: int,
+    ep_a: np.ndarray,
+    ep_b: np.ndarray,
+    lengths: np.ndarray,
+    parity: np.ndarray | None = None,
+    closed: np.ndarray | None = None,
+    lo: np.ndarray | None = None,
+    hi: np.ndarray | None = None,
+) -> None:
+    """Validate C-ABI bounds on `ctypes` fallback paths (mirrors `_uf_cext.c`)."""
+    if ep_a.size == 0:
+        return
+    if int(ep_a.min()) < 0 or int(ep_a.max()) >= n_det:
+        raise ValueError(
+            f"endpoint_a out of range [0, {n_det}): min={int(ep_a.min())}, max={int(ep_a.max())}"
+        )
+    if int(ep_b.min()) < -1 or int(ep_b.max()) >= n_det:
+        raise ValueError(
+            f"endpoint_b out of range [-1, {n_det}): min={int(ep_b.min())}, max={int(ep_b.max())}"
+        )
+    if int(lengths.min()) < 0:
+        raise ValueError(f"lengths must be >= 0, got min={int(lengths.min())}")
+    if parity is not None and int(parity.max()) > 1:
+        raise ValueError(f"logical_parity must be 0 or 1, got max={int(parity.max())}")
+    if closed is not None and lo is not None and hi is not None:
+        open_mask = closed == 0
+        if bool(open_mask.any()):
+            lo_o = lo[open_mask]
+            hi_o = hi[open_mask]
+            len_o = lengths[open_mask]
+            if bool((lo_o < 0).any() or (hi_o < lo_o).any() or (hi_o > len_o).any()):
+                raise ValueError("open interval [lo, hi] out of [0, length]")
+
+
 def decode_union_find_checked(
     model: WindowErrorModel,
     syndrome: np.ndarray,
@@ -134,9 +169,11 @@ def decode_union_find_checked(
     check_residual: bool = False,
 ) -> tuple[np.ndarray, ClusterGrowthEvidence, bool | None]:
     """Run C weighted/unweighted Union-Find & optional O(V+E) C residual check."""
+    if not math.isfinite(weight_step) or weight_step <= 0:
+        raise ValueError(f"weight_step must be finite and > 0, got {weight_step!r}")
     n_det = int(model.detector_count)
     n_edge = int(model.fault_count)
-    syn = np.ascontiguousarray(syndrome, dtype=np.uint8)
+    syn = np.ascontiguousarray(syndrome, dtype=np.uint8) & np.uint8(1)
     if syn.shape != (n_det,):
         raise ValueError(f"syndrome shape {syn.shape} != ({n_det},)")
 
@@ -201,16 +238,7 @@ def decode_union_find_checked(
             bool(check_residual),
         )
     else:
-        if int(ep_a.min()) < 0 or int(ep_a.max()) >= n_det:
-            raise ValueError(
-                f"endpoint_a out of range [0, {n_det}): "
-                f"min={int(ep_a.min())}, max={int(ep_a.max())}"
-            )
-        if int(ep_b.min()) < -1 or int(ep_b.max()) >= n_det:
-            raise ValueError(
-                f"endpoint_b out of range [-1, {n_det}): "
-                f"min={int(ep_b.min())}, max={int(ep_b.max())}"
-            )
+        _validate_graph_arrays(n_det, ep_a, ep_b, lengths)
         contact_edges = np.zeros(n_edge, dtype=np.int32)
         contact_count = np.zeros(1, dtype=np.int32)
         forest_edges = np.zeros(n_edge, dtype=np.int32)
@@ -314,6 +342,14 @@ def cluster_gap_c(
     if evidence.edge_count == 0:
         return math.inf
 
+    ep_a_c = np.ascontiguousarray(evidence.endpoint_a, dtype=np.int32)
+    ep_b_c = np.ascontiguousarray(evidence.endpoint_b, dtype=np.int32)
+    len_c = np.ascontiguousarray(evidence.length_half_ticks, dtype=np.int64)
+    par_c = np.ascontiguousarray(evidence.logical_parity, dtype=np.uint8)
+    cls_c = np.ascontiguousarray(evidence.interval_is_closed, dtype=np.uint8)
+    lo_c = np.ascontiguousarray(evidence.interval_lower_tick, dtype=np.int64)
+    hi_c = np.ascontiguousarray(evidence.interval_upper_tick, dtype=np.int64)
+
     if _use_cext():
         assert _CEXT is not None
         bb = (
@@ -325,13 +361,13 @@ def cluster_gap_c(
             _CEXT.cluster_gap(
                 evidence.detector_count,
                 evidence.edge_count,
-                evidence.endpoint_a,
-                evidence.endpoint_b,
-                evidence.length_half_ticks,
-                evidence.logical_parity,
-                evidence.interval_is_closed,
-                evidence.interval_lower_tick,
-                evidence.interval_upper_tick,
+                ep_a_c,
+                ep_b_c,
+                len_c,
+                par_c,
+                cls_c,
+                lo_c,
+                hi_c,
                 bb,
             )
         )
@@ -339,7 +375,8 @@ def cluster_gap_c(
             return math.inf
         return raw * 0.5 * evidence.weight_step
 
-    if not evidence.logical_parity.any():
+    _validate_graph_arrays(evidence.detector_count, ep_a_c, ep_b_c, len_c, par_c, cls_c, lo_c, hi_c)
+    if not par_c.any():
         return math.inf
 
     if (
@@ -348,21 +385,21 @@ def cluster_gap_c(
         and evidence.buffer_boundary_edges.any()
     ):
         keep = evidence.buffer_boundary_edges == 0
-        ep_a = np.ascontiguousarray(evidence.endpoint_a[keep], dtype=np.int32)
-        ep_b = np.ascontiguousarray(evidence.endpoint_b[keep], dtype=np.int32)
-        lengths = np.ascontiguousarray(evidence.length_half_ticks[keep], dtype=np.int64)
-        parity = np.ascontiguousarray(evidence.logical_parity[keep], dtype=np.uint8)
-        closed = np.ascontiguousarray(evidence.interval_is_closed[keep], dtype=np.uint8)
-        lo = np.ascontiguousarray(evidence.interval_lower_tick[keep], dtype=np.int64)
-        hi = np.ascontiguousarray(evidence.interval_upper_tick[keep], dtype=np.int64)
+        ep_a = np.ascontiguousarray(ep_a_c[keep], dtype=np.int32)
+        ep_b = np.ascontiguousarray(ep_b_c[keep], dtype=np.int32)
+        lengths = np.ascontiguousarray(len_c[keep], dtype=np.int64)
+        parity = np.ascontiguousarray(par_c[keep], dtype=np.uint8)
+        closed = np.ascontiguousarray(cls_c[keep], dtype=np.uint8)
+        lo = np.ascontiguousarray(lo_c[keep], dtype=np.int64)
+        hi = np.ascontiguousarray(hi_c[keep], dtype=np.int64)
     else:
-        ep_a = evidence.endpoint_a
-        ep_b = evidence.endpoint_b
-        lengths = evidence.length_half_ticks
-        parity = evidence.logical_parity
-        closed = evidence.interval_is_closed
-        lo = evidence.interval_lower_tick
-        hi = evidence.interval_upper_tick
+        ep_a = ep_a_c
+        ep_b = ep_b_c
+        lengths = len_c
+        parity = par_c
+        closed = cls_c
+        lo = lo_c
+        hi = hi_c
 
     n_edge = int(ep_a.size)
     if n_edge == 0 or not parity.any():
@@ -401,35 +438,47 @@ def extra_cluster_growth_c(
     growth limit is reached before the boundaries join (confident case), or
     `joined_ticks * weight_step` otherwise (satisfying Kishi Theorems 1 & 2).
     """
+    if int(growth_limit_ticks) < 0:
+        raise ValueError(f"growth_limit_ticks must be >= 0, got {growth_limit_ticks!r}")
     if evidence.edge_count == 0:
         return math.inf, ()
+
+    ep_a_c = np.ascontiguousarray(evidence.endpoint_a, dtype=np.int32)
+    ep_b_c = np.ascontiguousarray(evidence.endpoint_b, dtype=np.int32)
+    len_c = np.ascontiguousarray(evidence.length_half_ticks, dtype=np.int64)
+    par_c = np.ascontiguousarray(evidence.logical_parity, dtype=np.uint8)
+    syn_c = np.ascontiguousarray(evidence.residual_syndrome, dtype=np.uint8) & np.uint8(1)
+    cls_c = np.ascontiguousarray(evidence.interval_is_closed, dtype=np.uint8)
+    lo_c = np.ascontiguousarray(evidence.interval_lower_tick, dtype=np.int64)
+    hi_c = np.ascontiguousarray(evidence.interval_upper_tick, dtype=np.int64)
 
     if _use_cext():
         assert _CEXT is not None
         raw, steps = _CEXT.extra_growth(
             evidence.detector_count,
             evidence.edge_count,
-            evidence.endpoint_a,
-            evidence.endpoint_b,
-            evidence.length_half_ticks,
-            evidence.logical_parity,
-            evidence.residual_syndrome,
+            ep_a_c,
+            ep_b_c,
+            len_c,
+            par_c,
+            syn_c,
             int(growth_limit_ticks),
-            evidence.interval_is_closed,
-            evidence.interval_lower_tick,
-            evidence.interval_upper_tick,
+            cls_c,
+            lo_c,
+            hi_c,
             GrowthStep,
         )
         if int(raw) < 0:
             return math.inf, steps
         return int(raw) * evidence.weight_step, steps
 
-    if not evidence.logical_parity.any():
+    _validate_graph_arrays(evidence.detector_count, ep_a_c, ep_b_c, len_c, par_c, cls_c, lo_c, hi_c)
+    if not par_c.any():
         return math.inf, ()
     n_edge = evidence.edge_count
-    closed = evidence.interval_is_closed.copy()
-    lo = evidence.interval_lower_tick.copy()
-    hi = evidence.interval_upper_tick.copy()
+    closed = cls_c.copy()
+    lo = lo_c.copy()
+    hi = hi_c.copy()
     cap = n_edge + 1
     step_edges = np.zeros(cap, dtype=np.int32)
     step_hops = np.zeros(cap, dtype=np.int32)
@@ -441,11 +490,11 @@ def extra_cluster_growth_c(
     status = _library().union_find_extra_growth(
         evidence.detector_count,
         n_edge,
-        evidence.endpoint_a,
-        evidence.endpoint_b,
-        evidence.length_half_ticks,
-        evidence.logical_parity,
-        evidence.residual_syndrome,
+        ep_a_c,
+        ep_b_c,
+        len_c,
+        par_c,
+        syn_c,
         int(growth_limit_ticks),
         closed,
         lo,

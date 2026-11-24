@@ -23,7 +23,7 @@ from decsim.observe.metrics import (
     quantiles_from_histogram,
     wilson_ci,
 )
-from decsim.system import System, Task, _validate_process_backend
+from decsim.system import System, Task, _validate_process_backend, warmup_stim_for_threads
 from decsim.workloads import Workload
 
 
@@ -343,6 +343,19 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         thermal_summary=ThermalSummary(
             stage_mw=dict(first.thermal_summary.stage_mw),
             stage_budgets_mw=dict(first.thermal_summary.stage_budgets_mw),
+            active_stage_mw={
+                st: sum(
+                    r.thermal_summary.active_stage_mw.get(st, 0.0) * r.num_shots for r in reports
+                )
+                / max(1, total_shots)
+                for st in {k for r in reports for k in r.thermal_summary.active_stage_mw}
+            },
+            link_stage_mw={
+                st: sum(r.thermal_summary.link_stage_mw.get(st, 0.0) * r.num_shots for r in reports)
+                / max(1, total_shots)
+                for st in {k for r in reports for k in r.thermal_summary.link_stage_mw}
+            },
+            thermal_model=first.thermal_summary.thermal_model,
         ),
         peak_qlops=first.peak_qlops,
         effective_qlops=sum(r.effective_qlops * r.num_shots for r in reports) / max(1, total_shots),
@@ -444,18 +457,7 @@ def collect_streaming(
                 max_workers=num_workers, mp_context=mp_ctx
             )
         else:
-            import stim
-
-            try:
-                import pymatching  # noqa: F401
-            except ImportError:
-                pass
-            for t in tasks:
-                for p in t.workload.patches:
-                    p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
-                    break
-                break
-            del stim
+            warmup_stim_for_threads(tasks)
             pool_cm = concurrent.futures.ThreadPoolExecutor(max_workers=num_workers)
     else:
         pool_cm = contextlib.nullcontext(None)

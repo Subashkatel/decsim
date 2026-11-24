@@ -108,6 +108,32 @@ static int validate_edges_and_lengths(int32_t n_det, int32_t n_edge,
   return 0;
 }
 
+static int validate_intervals_and_parity(int32_t n_edge,
+                                         const int64_t *lengths,
+                                         const uint8_t *parity,
+                                         const uint8_t *closed,
+                                         const int64_t *lo,
+                                         const int64_t *hi) {
+  for (int32_t i = 0; i < n_edge; ++i) {
+    if (parity[i] > 1u) {
+      PyErr_Format(PyExc_ValueError,
+                   "logical_parity[%d]=%u must be 0 or 1", (int)i,
+                   (unsigned)parity[i]);
+      return -1;
+    }
+    if (!closed[i]) {
+      if (lo[i] < 0 || hi[i] < lo[i] || hi[i] > lengths[i]) {
+        PyErr_Format(PyExc_ValueError,
+                     "interval[%d]=[%lld, %lld] out of [0, %lld]", (int)i,
+                     (long long)lo[i], (long long)hi[i],
+                     (long long)lengths[i]);
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
 static PyObject *build_steps_tuple(int32_t step_count,
                                    const int32_t *step_edges,
                                    const int32_t *step_hops,
@@ -353,7 +379,9 @@ static PyObject *py_cluster_gap(PyObject *self, PyObject *const *args,
   const int64_t *hi = (const int64_t *)b_hi.buf;
   const uint8_t *bb = has_bb ? (const uint8_t *)b_bb.buf : NULL;
 
-  if (validate_edges_and_lengths(n_det, n_edge, ep_a, ep_b, lengths) < 0) {
+  if (validate_edges_and_lengths(n_det, n_edge, ep_a, ep_b, lengths) < 0 ||
+      validate_intervals_and_parity(n_edge, lengths, parity, closed, lo, hi) <
+          0) {
     if (has_bb) PyBuffer_Release(&b_bb);
     goto fail7;
   }
@@ -482,6 +510,11 @@ static PyObject *py_extra_growth(PyObject *self, PyObject *const *args,
   if (parse_i32_nonneg(args[0], &n_det, "n_det") < 0) return NULL;
   if (parse_i32_nonneg(args[1], &n_edge, "n_edge") < 0) return NULL;
   if (parse_i64(args[7], &limit_ticks, "growth_limit_ticks") < 0) return NULL;
+  if (limit_ticks < 0) {
+    PyErr_Format(PyExc_ValueError, "growth_limit_ticks=%lld must be >= 0",
+                 (long long)limit_ticks);
+    return NULL;
+  }
   PyObject *growth_step_cls = args[11];
 
   if (n_edge == 0) {
@@ -525,7 +558,11 @@ static PyObject *py_extra_growth(PyObject *self, PyObject *const *args,
 
   if (validate_edges_and_lengths(n_det, n_edge, (const int32_t *)b_epa.buf,
                                  (const int32_t *)b_epb.buf,
-                                 (const int64_t *)b_len.buf) < 0) {
+                                 (const int64_t *)b_len.buf) < 0 ||
+      validate_intervals_and_parity(
+          n_edge, (const int64_t *)b_len.buf, (const uint8_t *)b_par.buf,
+          (const uint8_t *)b_cls.buf, (const int64_t *)b_lo.buf,
+          (const int64_t *)b_hi.buf) < 0) {
     PyBuffer_Release(&b_hi);
     goto fail7;
   }

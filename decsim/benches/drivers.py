@@ -36,6 +36,28 @@ class ArrivalEvent:
     speculation_depth: int = 0
 
 
+def _build_event(
+    seq_id: int,
+    *,
+    num_streams: int,
+    arrival_ticks: int,
+    size_bits: int,
+    deadline_offset_ticks: int | None = None,
+    defect_weight: int = 0,
+    is_critical: bool = False,
+) -> ArrivalEvent:
+    dl = arrival_ticks + deadline_offset_ticks if deadline_offset_ticks is not None else None
+    return ArrivalEvent(
+        seq_id=seq_id,
+        stream_id=f"S{seq_id % num_streams}",
+        arrival_ticks=arrival_ticks,
+        size_bits=size_bits,
+        deadline_ticks=dl,
+        defect_weight=defect_weight,
+        is_critical=is_critical,
+    )
+
+
 class PeriodicDriver:
     """Deterministic periodic traffic generator (e.g. superconducting 1 us rounds)."""
 
@@ -57,21 +79,17 @@ class PeriodicDriver:
 
     def generate(self) -> list[ArrivalEvent]:
         """Generate `count` periodic arrival events."""
-        events: list[ArrivalEvent] = []
-        for i in range(self.count):
-            t = i * self.period_ticks
-            dl = t + self.deadline_offset_ticks if self.deadline_offset_ticks is not None else None
-            events.append(
-                ArrivalEvent(
-                    seq_id=i,
-                    stream_id=f"S{i % self.num_streams}",
-                    arrival_ticks=t,
-                    size_bits=self.size_bits,
-                    deadline_ticks=dl,
-                    is_critical=(i % 4 == 0),
-                )
+        return [
+            _build_event(
+                i,
+                num_streams=self.num_streams,
+                arrival_ticks=i * self.period_ticks,
+                size_bits=self.size_bits,
+                deadline_offset_ticks=self.deadline_offset_ticks,
+                is_critical=(i % 4 == 0),
             )
-        return events
+            for i in range(self.count)
+        ]
 
 
 class PoissonDriver:
@@ -99,20 +117,18 @@ class PoissonDriver:
     def generate(self) -> list[ArrivalEvent]:
         """Generate `count` Poisson arrival events."""
         rng = np.random.default_rng(self.seed)
-        mean_inter_us = 1.0 / self.rate_per_us
-        inters = rng.exponential(scale=mean_inter_us, size=self.count)
+        inters = rng.exponential(scale=1.0 / self.rate_per_us, size=self.count)
         t = 0
         events: list[ArrivalEvent] = []
         for i, dt_us in enumerate(inters):
             t += us_to_ticks(float(dt_us))
-            dl = t + self.deadline_offset_ticks if self.deadline_offset_ticks is not None else None
             events.append(
-                ArrivalEvent(
-                    seq_id=i,
-                    stream_id=f"S{i % self.num_streams}",
+                _build_event(
+                    i,
+                    num_streams=self.num_streams,
                     arrival_ticks=t,
                     size_bits=self.size_bits,
-                    deadline_ticks=dl,
+                    deadline_offset_ticks=self.deadline_offset_ticks,
                     is_critical=(i % 5 == 0),
                 )
             )
@@ -152,9 +168,9 @@ class OnOffBurstDriver:
             else:
                 t += us_to_ticks(self.on_period_us)
             events.append(
-                ArrivalEvent(
-                    seq_id=i,
-                    stream_id=f"S{i % self.num_streams}",
+                _build_event(
+                    i,
+                    num_streams=self.num_streams,
                     arrival_ticks=t,
                     size_bits=self.size_bits,
                     defect_weight=int(rng.integers(1, 12)),

@@ -142,7 +142,6 @@ class BufferUnit:
     size_bits: int
     arrival_ticks: int
     deadline_ticks: int | None = None
-    hold_count: int = 1
     payload: Any = None
 
 

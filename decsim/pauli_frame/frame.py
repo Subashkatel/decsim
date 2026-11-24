@@ -62,6 +62,7 @@ class PauliFrame:
         self._finalized: set[tuple[object, Hashable]] = set()
         # patch_id -> set of window_ids crossed by a non-Clifford T-barrier
         self._crossed_barrier_windows: dict[object, set[Hashable]] = {}
+        self._violated_patches: set[object] = set()
         self.stats = PauliFrameStats()
 
     def _is_barrier_crossed(self, patch_id: object, window_id: Hashable) -> bool:
@@ -111,6 +112,7 @@ class PauliFrame:
                 vec[i] ^= bit
             self._window_flips[key] = f_tuple
             if any(f_tuple) and self._is_barrier_crossed(patch_id, window_id):
+                self._violated_patches.add(patch_id)
                 self.stats.barrier_violations += 1
                 self.stats.total_rollback_ticks += self.rollback_penalty_ticks
                 ready += self.rollback_penalty_ticks
@@ -123,6 +125,7 @@ class PauliFrame:
             if any(delta):
                 self.stats.repair_deltas += 1
                 if self._is_barrier_crossed(patch_id, window_id):
+                    self._violated_patches.add(patch_id)
                     self.stats.barrier_violations += 1
                     self.stats.total_rollback_ticks += self.rollback_penalty_ticks
                     ready += self.rollback_penalty_ticks
@@ -160,6 +163,7 @@ class PauliFrame:
             self.stats.repair_deltas += 1
             if self._is_barrier_crossed(patch_id, window_id):
                 violated = True
+                self._violated_patches.add(patch_id)
                 self.stats.barrier_violations += 1
                 self.stats.total_rollback_ticks += self.rollback_penalty_ticks
                 ready += self.rollback_penalty_ticks

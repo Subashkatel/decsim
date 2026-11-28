@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from decsim.benches import DecoderBench
-from decsim.controller import EventFormer
+from decsim.benchmarks import DecoderBench
+from decsim.core.engine import FRIDGE_CLOCK_250MHZ
 from decsim.decoders import UnionFindDecoder
-from decsim.engine import FRIDGE_CLOCK_250MHZ
-from decsim.microarch import (
+from decsim.decoders.timing import HeliosFpgaCycleModel
+from decsim.hardware.controller import EventFormer
+from decsim.hardware.microarch import (
     ComputeCore,
     ConvergecastTree,
     DecoderChip,
@@ -16,7 +17,6 @@ from decsim.microarch import (
     PortedSRAM,
     TechLibrary,
 )
-from decsim.timing import HeliosFpgaCycleModel
 from decsim.workloads import multi_patch_memory
 
 

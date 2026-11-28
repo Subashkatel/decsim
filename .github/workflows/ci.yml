@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, decsim-v3]
   pull_request:
     branches: [main]
 
@@ -21,10 +21,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "numpy>=1.24" ruff mypy
-      - name: Ruff format, lint & dependency-graph check
-        run: bash tools/check.sh
+      - name: Ruff format & lint
+        run: |
+          ruff format --check src tests examples
+          ruff check src tests examples
       - name: Strict static type check (mypy)
-        run: mypy decsim
+        run: mypy src/decsim
 
   test-matrix:
     strategy:
@@ -49,29 +51,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install editable package with CPython extension
+      - name: Install editable package with C11 extension
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[run,test,viz,yaml,dev]"
+          python -m pip install -e ".[test,viz,yaml,dev]"
       - name: Verify lazy imports
         run: |
           python -c "
-          import sys, decsim, decsim.viz, decsim.timing, decsim.cli
+          import sys, decsim, decsim.observe, decsim.decoders, decsim.cli
           eager = [m for m in ('matplotlib','pymatching','ldpc','scipy','stim','sinter') if m in sys.modules]
           assert not eager, f'Unexpected eager imports: {eager}'
           "
       - name: Run self-validation
         run: decsim validate
-      - name: Run pytest suite
+      - name: Run pytest suite (includes architecture & DAG gates)
         run: pytest tests -q
       - name: Run ASan/UBSan C kernel check (Linux)
         if: ${{ matrix.sanitize }}
         run: |
-          bash tools/build_union_find.sh --sanitize
-          DECSIM_UNION_FIND_LIBRARY="$PWD/decsim/decoders/union_find/union_find_sanitized.so" \
+          gcc -std=c11 -O1 -g -shared -fPIC -Wall -Wextra -Wvla \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Icsrc/union_find \
+            csrc/union_find/union_find.c csrc/union_find/cluster_gap.c \
+            -o /tmp/union_find_sanitized.so
+          DECSIM_UNION_FIND_LIBRARY="/tmp/union_find_sanitized.so" \
             LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
             ASAN_OPTIONS=detect_leaks=0 \
-            pytest tests/test_union_find_and_gaps.py tests/test_combinatorial_matrix.py -k "union_find or gap or uf_cext or parity" -q
+            pytest tests/test_decoders.py tests/test_combinatorial_matrix.py -k "union_find or gap or uf_cext or parity" -q
 
   pkg-smoke:
     runs-on: ubuntu-latest
@@ -80,27 +86,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build platform wheel (PEP 517 isolated)
+      - name: Build platform wheel & sdist (PEP 517 isolated)
         run: |
           python -m pip install --upgrade pip
           python -m pip install build
-          python -m build --wheel --outdir dist/
-      - name: Verify platform wheel tag, py.typed, and native extension
+          python -m build --outdir dist/
+      - name: Verify wheel hygiene (0 .c/.h leaks, py.typed, _uf_cext) & sdist sources
         run: |
           python -c "
-          import glob, zipfile
+          import glob, tarfile, zipfile
           wheels = glob.glob('dist/*.whl')
-          assert len(wheels) == 1, wheels
+          sdists = glob.glob('dist/*.tar.gz')
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
           whl = wheels[0]
           assert not whl.endswith('py3-none-any.whl'), f'Wheel must be platform-tagged: {whl}'
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()
           assert any(n.endswith('decsim/py.typed') for n in names), 'Missing py.typed'
           assert any('_uf_cext' in n and n.endswith('.so') for n in names), 'Missing _uf_cext binary'
-          print('Verified wheel:', whl)
+          c_leaks = [n for n in names if n.endswith(('.c', '.h'))]
+          assert not c_leaks, f'C source leaked into wheel: {c_leaks}'
+          with tarfile.open(sdists[0]) as tf:
+              snames = tf.getnames()
+          assert any(n.endswith('csrc/union_find/union_find.c') for n in snames), 'Missing C sources in sdist'
+          print('Verified wheel & sdist:', whl, sdists[0])
           "
       - name: Smoke-test installed wheel in clean environment
         run: |
           python -m venv /tmp/wheel-smoke
-          /tmp/wheel-smoke/bin/pip install dist/*.whl "stim>=1.13" "pymatching>=2.2" "scipy>=1.11" "sinter>=1.13"
+          /tmp/wheel-smoke/bin/pip install dist/*.whl
           /tmp/wheel-smoke/bin/decsim validate

@@ -33,21 +33,21 @@ from typing import Any
 import stim
 
 import decsim as ds
-from decsim.controller.controller import (
+from decsim.core.engine import Clock, ns_to_ticks, us_to_ticks
+from decsim.core.interfaces import SyndromePacket, TransferItem
+from decsim.decoders.backends import PyMatchingDecoder, UnionFindDecoder
+from decsim.decoders.timing import CollisionClusteringModel
+from decsim.hardware.controller import (
     Controller,
     Digitizer,
     EventFormer,
     PulseGenerator,
     RoundPacker,
 )
-from decsim.decoders.backends import PyMatchingDecoder, UnionFindDecoder
-from decsim.engine import Clock, ns_to_ticks, us_to_ticks
-from decsim.interfaces import SyndromePacket, TransferItem
-from decsim.links.channels import Channel
-from decsim.pauli_frame.frame import PauliFrame
-from decsim.qpu.qpu import SuperconductingQpu
-from decsim.timing.models import CollisionClusteringModel
-from decsim.windows.schemes import SlidingWindow
+from decsim.hardware.pauli_frame import PauliFrame
+from decsim.hardware.qpu import SuperconductingQpu
+from decsim.hierarchy.windows import SlidingWindow
+from decsim.transport.channels import Channel
 from decsim.workloads.workloads import from_stim
 
 

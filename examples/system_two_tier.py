@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import decsim
-from decsim.benches import BufferBench, RecordedTraceDriver, TraceRecorder
-from decsim.buffers import SyndromeBuffer
+from decsim.benchmarks import BufferBench, RecordedTraceDriver, TraceRecorder
+from decsim.transport import SyndromeBuffer
 from decsim.workloads import multi_patch_memory
 
 

@@ -20,7 +20,6 @@ dependencies = [
 decsim = "decsim.cli:main"
 
 [project.optional-dependencies]
-run = ["stim>=1.13", "pymatching>=2.2", "scipy>=1.11"]
 ldpc = ["ldpc>=2.0", "beliefmatching>=0.0.2"]
 bb-decoders = ["relay-bp", "tesseract-decoder"]
 test = ["pytest>=8.0", "sinter>=1.13", "qldpc", "ciw"]
@@ -29,11 +28,11 @@ yaml = ["pyyaml>=6.0"]
 dev = ["ruff>=0.6", "mypy>=1.10"]
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["decsim*"]
 
 [tool.setuptools.package-data]
 "decsim" = ["py.typed"]
-"decsim.decoders.union_find" = ["*.c", "*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -52,13 +51,13 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["D"]
-"tools/*" = ["D"]
 "examples/*" = ["D"]
-"decsim/links/presets.py" = ["N802"]
-"decsim/qpu/qpu.py" = ["N802"]
+"src/decsim/transport/presets.py" = ["N802"]
+"src/decsim/hardware/qpu.py" = ["N802"]
 
 [tool.mypy]
 python_version = "3.11"
+mypy_path = "src"
 warn_unused_ignores = true
 warn_redundant_casts = true
 warn_unreachable = true
@@ -71,5 +70,5 @@ ignore_missing_imports = true
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"
-include = ["decsim"]
+include = ["src/decsim"]
 reportUnnecessaryTypeIgnoreComment = "error"

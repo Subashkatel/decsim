@@ -31,16 +31,16 @@ import numpy as np
 import pymatching
 
 import decsim as ds
-from decsim.confidence.signals import ClusterQNorm, ComplementaryGap
+from decsim.core.engine import ROOM_CLOCK_1GHZ
+from decsim.core.interfaces import DecodeJob, DecodeResult, SoftConfidence, StageCycles
 from decsim.decoders.backends import BPLSDDecoder, PyMatchingDecoder
-from decsim.dem.circuits import surface_code_memory
-from decsim.engine import ROOM_CLOCK_1GHZ
-from decsim.escalation.policies import FixedThreshold
-from decsim.escalation.scopes import EscalationSlice
-from decsim.interfaces import DecodeJob, DecodeResult, SoftConfidence, StageCycles
-from decsim.qpu.qpu import SuperconductingQpu
-from decsim.timing.models import FixedLatency
-from decsim.windows.schemes import SlidingWindow
+from decsim.decoders.confidence import ClusterQNorm, ComplementaryGap
+from decsim.decoders.timing import FixedLatency
+from decsim.hardware.qpu import SuperconductingQpu
+from decsim.hierarchy.escalation import FixedThreshold
+from decsim.hierarchy.scopes import EscalationSlice
+from decsim.hierarchy.windows import SlidingWindow
+from decsim.workloads.circuits import surface_code_memory
 from decsim.workloads.workloads import from_stim
 
 

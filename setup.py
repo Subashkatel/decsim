@@ -1,4 +1,4 @@
-"""Setuptools build configuration for decsim's zero-dependency CPython C extension."""
+"""Setuptools build configuration for decsim's zero-dependency CPython C11 extension."""
 
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ class _PortableBuildExt(build_ext):
 
 
 _UF_EXTENSION = Extension(
-    name="decsim.decoders.union_find._uf_cext",
+    name="decsim.decoders._uf_cext",
     sources=[
-        "decsim/decoders/union_find/_uf_cext.c",
-        "decsim/decoders/union_find/union_find.c",
-        "decsim/decoders/union_find/cluster_gap.c",
+        "csrc/union_find/_uf_cext.c",
+        "csrc/union_find/union_find.c",
+        "csrc/union_find/cluster_gap.c",
     ],
-    include_dirs=["decsim/decoders/union_find"],
+    include_dirs=["csrc/union_find"],
 )
 
 setup(

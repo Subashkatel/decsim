@@ -37,22 +37,22 @@ from typing import Any
 import numpy as np
 
 import decsim as ds
-from decsim.controller.controller import (
+from decsim.core.engine import ROOM_CLOCK_1GHZ, us_to_ticks
+from decsim.core.interfaces import DecodeJob, DecodeResult, QueueJob, StageCycles
+from decsim.decoders.backends import PyMatchingDecoder
+from decsim.decoders.timing import FixedLatency
+from decsim.hardware.controller import (
     Controller,
     Digitizer,
     EventFormer,
     PulseGenerator,
     RoundPacker,
 )
-from decsim.decoders.backends import PyMatchingDecoder
-from decsim.dem.circuits import surface_code_memory
-from decsim.engine import ROOM_CLOCK_1GHZ, us_to_ticks
-from decsim.interfaces import DecodeJob, DecodeResult, QueueJob, StageCycles
-from decsim.pauli_frame.frame import PauliFrame
-from decsim.qpu.factories import MagicStateOutcome
-from decsim.qpu.qpu import QPU, SuperconductingQpu, Zone
-from decsim.timing.models import FixedLatency
-from decsim.windows.schemes import ParallelWindow, SlidingWindow
+from decsim.hardware.factories import MagicStateOutcome
+from decsim.hardware.pauli_frame import PauliFrame
+from decsim.hardware.qpu import QPU, SuperconductingQpu, Zone
+from decsim.hierarchy.windows import ParallelWindow, SlidingWindow
+from decsim.workloads.circuits import surface_code_memory
 from decsim.workloads.workloads import PatchStream, Workload, from_stim
 
 # ===========================================================================

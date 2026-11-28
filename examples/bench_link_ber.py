@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from decsim.benches import LinkBench, PeriodicDriver
-from decsim.engine import ticks_to_us
-from decsim.links import (
+from decsim.benchmarks import LinkBench, PeriodicDriver
+from decsim.core.engine import ticks_to_us
+from decsim.transport import (
     BacklineRoCE,
     Channel,
     CryoSerDes,

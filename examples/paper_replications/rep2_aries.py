@@ -28,21 +28,21 @@ import math
 from typing import Any
 
 import decsim as ds
-from decsim.controller.controller import (
+from decsim.core.interfaces import SyndromePacket, ThermalDomain, TransferItem
+from decsim.decoders.backends import UnionFindDecoder
+from decsim.decoders.timing import FixedLatency
+from decsim.hardware.controller import (
     Controller,
     Digitizer,
     EventFormer,
     PulseGenerator,
     RoundPacker,
 )
-from decsim.decoders.backends import UnionFindDecoder
-from decsim.dem.circuits import surface_code_memory
-from decsim.interfaces import SyndromePacket, ThermalDomain, TransferItem
-from decsim.links.channels import Channel
-from decsim.pauli_frame.frame import PauliFrame
-from decsim.qpu.qpu import SuperconductingQpu
-from decsim.timing.models import FixedLatency
-from decsim.windows.schemes import SlidingWindow
+from decsim.hardware.pauli_frame import PauliFrame
+from decsim.hardware.qpu import SuperconductingQpu
+from decsim.hierarchy.windows import SlidingWindow
+from decsim.transport.channels import Channel
+from decsim.workloads.circuits import surface_code_memory
 from decsim.workloads.workloads import from_stim
 
 # Published ARIES Fig. 6 & Fig. 8 vector values for 3 representative benchmarks

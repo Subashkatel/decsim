@@ -25,22 +25,22 @@ import numpy as np
 import stim
 
 import decsim as ds
-from decsim.controller.controller import (
+from decsim.core.engine import Clock, ns_to_ticks
+from decsim.core.interfaces import SyndromePacket, TransferItem
+from decsim.decoders.backends import UnionFindDecoder
+from decsim.decoders.timing import FixedLatency, HeliosFpgaCycleModel
+from decsim.hardware.controller import (
     Controller,
     Digitizer,
     EventFormer,
     PulseGenerator,
     RoundPacker,
 )
-from decsim.decoders.backends import UnionFindDecoder
-from decsim.dem.circuits import surface_code_memory
-from decsim.engine import Clock, ns_to_ticks
-from decsim.interfaces import SyndromePacket, TransferItem
-from decsim.links.channels import Channel
-from decsim.pauli_frame.frame import PauliFrame
-from decsim.qpu.qpu import SuperconductingQpu
-from decsim.timing.models import FixedLatency, HeliosFpgaCycleModel
-from decsim.windows.schemes import SlidingWindow
+from decsim.hardware.pauli_frame import PauliFrame
+from decsim.hardware.qpu import SuperconductingQpu
+from decsim.hierarchy.windows import SlidingWindow
+from decsim.transport.channels import Channel
+from decsim.workloads.circuits import surface_code_memory
 from decsim.workloads.workloads import from_stim
 
 # Digitized Fig. 9 targets (VCU129 root + VMK180 router, Helios [19] at p=0.001)

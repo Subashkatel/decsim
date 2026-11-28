@@ -43,9 +43,9 @@ Wrap any compiled C++, Rust, CUDA, or Verilator binary that reads one JSON reque
 
 ```python
 from decsim import DecodeHierarchy, System, Tier
-from decsim.interfaces import EvidenceTag
-from decsim.interop import SubprocessDecoder
-from decsim.windows import SlidingWindow
+from decsim.core.interfaces import EvidenceTag
+from decsim.hierarchy import SlidingWindow
+from decsim.workloads import SubprocessDecoder
 
 with SubprocessDecoder(
     ["./my_cpp_decoder", "--dem", "model.dem"], evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP
@@ -67,8 +67,8 @@ Because `sinter.Decoder` returns logical observables only (no physical edge sele
 ```python
 import sinter
 from decsim import DecodeHierarchy, System, Tier
-from decsim.interop import SinterDecoderAdapter
-from decsim.windows import SlidingWindow
+from decsim.hierarchy import SlidingWindow
+from decsim.workloads import SinterDecoderAdapter
 
 adapter = SinterDecoderAdapter(sinter.BUILT_IN_DECODERS["pymatching"])
 sys = System(
@@ -81,11 +81,11 @@ sys = System(
 
 ## 4. Native Python `Protocol` Plug-Ins
 
-Every major subsystem is defined by a `@runtime_checkable` `Protocol` in `decsim.interfaces` (`Decoder`, `TimingModel`, `PreDecoder`, `SyndromeBufferProtocol`, `AQMPolicy`, `WindowManagerProtocol`, `ConfidenceSignal`, `EscalationPolicy`, `Scheduler`, `LinkModel`, `Observer`) — no base-class inheritance required:
+Every major subsystem is defined by a `@runtime_checkable` `Protocol` in `decsim.core.interfaces` (`Decoder`, `TimingModel`, `PreDecoder`, `SyndromeBufferProtocol`, `AQMPolicy`, `WindowManagerProtocol`, `ConfidenceSignal`, `EscalationPolicy`, `Scheduler`, `LinkModel`, `Observer`) — no base-class inheritance required:
 
 ```python
-from decsim.interfaces import DecodeJob, DecodeResult, EvidenceTag, StageCycles
-from decsim.engine import FRIDGE_CLOCK_250MHZ
+from decsim.core.engine import FRIDGE_CLOCK_250MHZ
+from decsim.core.interfaces import DecodeJob, DecodeResult, EvidenceTag, StageCycles
 
 
 class MyCycleModel:

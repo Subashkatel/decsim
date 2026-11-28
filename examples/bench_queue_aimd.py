@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from decsim.analytics import whitt_mean_wait
-from decsim.benches import HeavyTailConsumer, PoissonDriver, QueueBench
-from decsim.escalation import AimdController, jain_fairness_index
-from decsim.schedulers import (
+from decsim.benchmarks import HeavyTailConsumer, PoissonDriver, QueueBench
+from decsim.hierarchy import AimdController, jain_fairness_index
+from decsim.hierarchy.schedulers import (
     FifoScheduler,
     MostCritical,
     NonPreemptiveEDF,
@@ -13,6 +12,7 @@ from decsim.schedulers import (
     TriageDualMode,
     WorkStealingScheduler,
 )
+from decsim.observe.analytics import whitt_mean_wait
 
 
 def main() -> None:

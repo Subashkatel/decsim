@@ -10,20 +10,34 @@ QPU Stabilizer Rounds ──▶ Readout / Controller ──▶ Uplink ──▶ 
 QPU T-Gate Feedback ◀── Pauli Frame & Barriers ◀── Windowing & Multi-Tier Decoder Pools (L1 -> L2 -> ...)
 ```
 
-## What `decsim` Does
+## Where Is What? (Repository Map)
 
-- **Exact integer-picosecond discrete-event simulation** of single-patch and multi-patch QEC workloads.
-- **Built-in & pluggable decoders**: C Union-Find, PyMatching (plain and Fowler correlated), BP+OSD, BP+LSD, BeliefMatching, Relay-BP, Tesseract, Ensemble, Pipeline, and custom wrappers.
-- **Windowing strategies**: Sliding, Non-Blocking Sliding (`causal_ripple` / `strong_ripple`), Parallel (Layer A/B), Adaptive, Speculative, and Absorbing Double Window.
-- **System-level hardware modeling**: finite syndrome buffers with retention pinning or `shadow_stream` offload, AQM backpressure, cryo/room-temperature links (`RoCE`, `NVQLink`, custom), schedulers (`FIFO`, `EDF`, preemptive, work-stealing), and decoupled hardware timing models (RTL cycle models, empirical trace distributions, GPU kernel pipelines).
-- **Outputs**: logical error rate with Wilson confidence intervals, latency breakdowns, tail CCDFs, LaTeX tables, Graphviz/Mermaid topologies, and Chrome/Perfetto traces (`ui.perfetto.dev`).
+```text
+decsim/
+├── src/decsim/          # Installable package (9 acyclic domain layers)
+│   ├── core/            # Discrete-event Engine, Clock, plug-in Protocols, lifecycle
+│   ├── hardware/        # QPU, magic-state factories, controller, Pauli frame, decoder chip
+│   ├── transport/       # Syndrome buffers, AQM backpressure, cryo/room-temp links & fabrics
+│   ├── workloads/       # Stim circuits, DEM models, multi-patch workloads, Sinter & trace adapters
+│   ├── decoders/        # C11 Union-Find, PyMatching, BP+OSD/LSD, Relay-BP, confidence, timing
+│   ├── hierarchy/       # Window schemes, retention, schedulers, escalation, DecoderPool, DecodeHierarchy
+│   ├── execution/       # Shot runner, window executors (sliding/parallel/nonblocking), System
+│   ├── observe/         # ShotReport metrics, Perfetto traces, DOT/Mermaid topology, plots, analytics
+│   ├── benchmarks/      # Benchmark suites, TOML/JSON config loader, runner, component micro-benches
+│   └── cli.py           # `decsim` CLI (validate, bench, iso-ler, compare, plot, trace)
+├── csrc/union_find/     # Portable C11 decoder kernels (compiled into decsim.decoders._uf_cext)
+├── tests/               # Domain-mirrored test suite (unit/, integration/, test_architecture.py)
+├── examples/            # Runnable tutorials & external paper replications (examples/paper_replications/)
+├── docs/                # Quickstart, custom decoders, fidelity matrix, glossary
+└── ARCHITECTURE.md      # Concise guide to layers, invariants, and extension contracts
+```
 
 ## Installation
 
-Requires Python 3.11+. Installing builds the native C Union-Find extension automatically.
+Requires Python 3.11+. Installing compiles the native C11 Union-Find extension automatically.
 
 ```bash
-pip install -e .                  # core simulator (Stim, PyMatching, NumPy, SciPy + C Union-Find)
+pip install -e .                  # core simulator (Stim, PyMatching, NumPy, SciPy + C11 Union-Find)
 pip install -e ".[ldpc]"          # + BP+OSD, BP+LSD, and BeliefMatching decoders
 pip install -e ".[bb-decoders]"   # + Relay-BP and Tesseract decoders
 pip install -e ".[viz]"           # + matplotlib figure export
@@ -51,16 +65,16 @@ print(decsim.compare_to_baseline(two_tier, single, candidate_name="2-tier", base
 
 ### 2. Build a 2-Tier Non-Blocking Sliding Window System
 
-Decouple a fast entry tier (`L1`) from an asynchronous strong tier (`L2`) with causal seam repair (`repair_mode="causal_ripple"` matches synchronous `SlidingWindow` bit-for-bit):
-
 ```python
 import decsim
-from decsim.confidence import ClusterGap
-from decsim.decoders import CorrelatedPyMatchingDecoder, UnionFindDecoder
-from decsim.escalation import FixedThreshold
-from decsim.interfaces import TierContract
-from decsim.timing import FixedLatency
-from decsim.windows import NonBlockingSlidingWindow
+from decsim.core.interfaces import TierContract
+from decsim.decoders import (
+    ClusterGap,
+    CorrelatedPyMatchingDecoder,
+    FixedLatency,
+    UnionFindDecoder,
+)
+from decsim.hierarchy import FixedThreshold, NonBlockingSlidingWindow
 from decsim.workloads import multi_patch_memory
 
 hierarchy = decsim.DecodeHierarchy(
@@ -101,13 +115,13 @@ report = system.run(workload, shots=200, seed=0)
 print(decsim.format_summary_table([("Non-Blocking L1->L2", report)]))
 ```
 
-### 3. Plug In Your Own Hardware Timing Model
+### 3. Plug In Your Own Hardware Timing Model or Decoder
 
-Any class with an `estimate(job, result) -> StageCycles` method works as a `TimingModel` — no base class required. You can also sample measured hardware traces with `EmpiricalDistributionTiming`:
+Any class implementing a `Protocol` in [`src/decsim/core/interfaces.py`](src/decsim/core/interfaces.py) plugs straight into `System` or `Tier` — no base class required:
 
 ```python
-from decsim.engine import Clock
-from decsim.interfaces import DecodeJob, DecodeResult, EvidenceTag, StageCycles
+from decsim.core.engine import Clock
+from decsim.core.interfaces import DecodeJob, DecodeResult, EvidenceTag, StageCycles
 
 
 class MyFpgaCycleModel:
@@ -127,90 +141,9 @@ class MyFpgaCycleModel:
         )
 ```
 
-Pass `timing=MyFpgaCycleModel()` into any `decsim.Tier(...)`. To replay measured latency histograms instead of a cycle formula, pass `decsim.timing.EmpiricalDistributionTiming(distributions_us)` (see [models.py](decsim/timing/models.py)).
+For `sinter.Decoder` (`SinterDecoderAdapter`), C++/CUDA/Rust executables (`SubprocessDecoder`), or offline FPGA/ASIC/GPU trace replay (`decsim trace export` / `replay`), see [`docs/custom_decoders_and_traces.md`](docs/custom_decoders_and_traces.md).
 
-### 4. Use an External Decoder or Tool (CUDA-Q QEC, Sinter, C++/CUDA, FPGA)
-
-You do not need to rewrite your decoder inside `decsim`. Pick whichever integration matches your stack:
-
-#### A. Wrap a Python / GPU / CUDA-Q QEC decoder (`Decoder` protocol)
-
-Any Python object with a `decode(job: DecodeJob) -> DecodeResult` method plugs straight into `Tier(decoder=...)`. For example, wrapping a GPU decoder from `cudaq_qec` (or PyTorch / JAX / custom Cython):
-
-```python
-import numpy as np
-from decsim.interfaces import DecodeJob, DecodeResult
-
-
-class CudaQDecoderWrapper:
-    """Thin adapter for an external Python/GPU decoder (e.g. cudaq_qec)."""
-
-    name = "cudaq_qec"
-
-    def __init__(self, decoder_name: str = "single_qubit_bitflip", **kwargs) -> None:
-        import cudaq_qec  # imported lazily when you use this wrapper
-
-        self._cudaq_qec = cudaq_qec
-        self._decoder_name = decoder_name
-        self._kwargs = kwargs
-        self._cache: dict[str, object] = {}
-
-    def decode(self, job: DecodeJob) -> DecodeResult:
-        model = job.window_model
-        assert model is not None
-        key = model.content_digest()
-        if key not in self._cache:
-            check = model.check_matrix.toarray().astype(np.uint8)
-            self._cache[key] = self._cudaq_qec.get_decoder(
-                self._decoder_name, check, **self._kwargs
-            )
-        decoder = self._cache[key]
-        out = decoder.decode(np.asarray(job.syndrome, dtype=np.uint8).tolist())
-        # Map returned physical error bits to owned logical observables
-        edges = np.asarray(out.result, dtype=np.uint8)
-        flips = tuple(int(bit) for bit in (model.owned_observable_matrix @ edges) % 2)
-        return DecodeResult(logical_flips=flips, physical_edges=edges, converged=bool(out.converged))
-```
-
-Pair `CudaQDecoderWrapper` with `decsim.timing.MeasuredHostTiming(clock_mode="thread_cputime")` or `decsim.timing.GpuKernelPipeline(...)` inside a `Tier`.
-
-#### B. Wrap any `sinter.Decoder`
-
-```python
-import sinter
-from decsim.interop import SinterDecoderAdapter
-
-adapter = SinterDecoderAdapter(sinter.BUILT_IN_DECODERS["pymatching"])
-```
-
-#### C. Drive a compiled C++, Rust, CUDA, or Verilator binary (`SubprocessDecoder`)
-
-```python
-from decsim import DecodeHierarchy, System, Tier
-from decsim.interfaces import EvidenceTag
-from decsim.interop import SubprocessDecoder
-
-with SubprocessDecoder(
-    ["./my_cuda_or_cpp_decoder", "--dem", "model.dem"],
-    evidence=EvidenceTag.MEASURED_CLASSICAL_LOOP,
-) as decoder:
-    system = System(hierarchy=DecodeHierarchy(tiers=[Tier(name="L1", decoder=decoder)]))
-    report = system.run(workload, shots=1000, seed=0)
-```
-
-#### D. Replay offline FPGA / ASIC / GPU traces (`.stim` / `.dem` / `.b8`)
-
-```bash
-# 1. Export standard Stim/Sinter syndrome bundles
-decsim trace export --suite sc-si1000 --shots 10000 --out trace_dir/
-
-# 2. Run your FPGA, ASIC, CUDA-Q, or C++ decoder offline to produce hw_latencies.csv
-
-# 3. Replay predictions & latencies through decsim's buffer, link, Pauli frame, and T-gate engine
-decsim trace replay --trace trace_dir/ --latencies hw_latencies.csv --out replay.jsonl
-```
-
-### 5. Run CLI Benchmarks & Inspect Perfetto Traces
+### 4. CLI Benchmarks & Perfetto Traces
 
 ```bash
 decsim list-suites
@@ -222,9 +155,7 @@ decsim plot results.jsonl --out figs/ --format pdf
 
 Open `trace.json` in [ui.perfetto.dev](https://ui.perfetto.dev) to inspect per-round flows, queue depth, buffer occupancy, and decode spans.
 
-## Ready-to-Run Cookbook Scripts
-
-Explore the self-contained scripts in [`examples/`](examples/):
+## Ready-to-Run Examples
 
 | Script | What it demonstrates |
 |---|---|
@@ -236,18 +167,19 @@ Explore the self-contained scripts in [`examples/`](examples/):
 | [`examples/bench_buffer_aqm.py`](examples/bench_buffer_aqm.py) | Standalone syndrome buffer & AQM backpressure bench |
 | [`examples/bench_link_ber.py`](examples/bench_link_ber.py) | Standalone cryo/room-temperature interconnect BER & latency bench |
 | [`examples/bench_queue_aimd.py`](examples/bench_queue_aimd.py) | Standalone multi-unit decoder queue & AIMD escalation bench |
+| [`examples/paper_replications/`](examples/paper_replications/README.md) | 6 standalone replication scripts validating `decsim` against 8 published QEC papers |
 
-## Documentation & Style
+## Documentation
 
+- **[Architecture Guide](ARCHITECTURE.md)** — Package layers, DAG invariants, C11 boundary, and extension protocols.
 - **[Quickstart & Declarative Configs](docs/quickstart.md)** — CLI options, TOML/JSON system configs, checkpointing/resume, visualization.
-- **[Custom Decoders & Trace Replay](docs/custom_decoders_and_traces.md)** — Full JSON-lines protocol for `SubprocessDecoder`, CSV schema for `trace replay`, `SinterDecoderAdapter`, and all 11 plug-in `Protocol` contracts.
-- **[Fidelity & Evidence Matrix](docs/fidelity_matrix.md)** — Separation of exact simulation vs. empirical timing vs. analytical models, plus `EvidenceTag` audits.
+- **[Custom Decoders & Trace Replay](docs/custom_decoders_and_traces.md)** — `SubprocessDecoder`, CSV trace replay, `SinterDecoderAdapter`, and Python plug-ins.
+- **[Fidelity & Evidence Matrix](docs/fidelity_matrix.md)** — Exact simulation vs. empirical timing vs. analytical models.
 - **[Glossary](docs/glossary.md)** — Canonical `decsim` terminology mapped to QEC literature.
-- **[Style Guide](STYLE.md)** — Naming, typing, and comment conventions enforced by `tools/check_naming.py`.
 
 ## Development & Verification
 
 ```bash
-bash tools/check.sh          # ruff format/lint, package-DAG cycle check, naming check, strict mypy
-pytest tests -q              # full test suite
+bash tools/check.sh          # ruff format/lint, mypy, and architecture/DAG gates
+pytest tests -q              # full unit, integration, and replication test suite
 ```

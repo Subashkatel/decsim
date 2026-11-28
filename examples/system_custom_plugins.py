@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import decsim
-from decsim.confidence import ClusterGap
+from decsim.core.engine import FRIDGE_CLOCK_250MHZ
+from decsim.core.interfaces import DecodeJob, DecodeResult, EvidenceTag, QueueJob, StageCycles
 from decsim.decoders import PyMatchingDecoder, UnionFindDecoder
-from decsim.engine import FRIDGE_CLOCK_250MHZ
-from decsim.interfaces import DecodeJob, DecodeResult, EvidenceTag, QueueJob, StageCycles
-from decsim.links import BacklineRoCE
-from decsim.microarch import ComputeCore, DecoderChip, HashedBankMemory, PinballPredecoder
+from decsim.decoders.confidence import ClusterGap
+from decsim.hardware.microarch import ComputeCore, DecoderChip, HashedBankMemory, PinballPredecoder
+from decsim.transport import BacklineRoCE
 from decsim.workloads import multi_patch_memory
 
 

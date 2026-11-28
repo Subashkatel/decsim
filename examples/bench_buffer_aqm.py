@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from decsim.analytics import dartq_sram_fit_boundary
-from decsim.benches import BufferBench, HeavyTailConsumer, PoissonDriver
-from decsim.buffers import PIE, CoDel, PortedSyndromeBuffer, RegionBuffer, SyndromeBuffer
-from decsim.engine import Clock
+from decsim.benchmarks import BufferBench, HeavyTailConsumer, PoissonDriver
+from decsim.core.engine import Clock
+from decsim.observe.analytics import dartq_sram_fit_boundary
+from decsim.transport import PIE, CoDel, PortedSyndromeBuffer, RegionBuffer, SyndromeBuffer
 
 
 def main() -> None:

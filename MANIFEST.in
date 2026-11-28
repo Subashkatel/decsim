@@ -1,0 +1,3 @@
+include LICENSE README.md ARCHITECTURE.md CHANGELOG.md
+include csrc/union_find/*.c csrc/union_find/*.h
+prune examples/paper_replications/out_*.json

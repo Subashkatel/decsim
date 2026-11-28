@@ -244,19 +244,17 @@ class _AsyncWindowTraversal:
             else:
                 self.hierarchy.notify_congestion(None)
 
-        raw_triggered_pairs = (
+        triggered_pairs = (
             []
             if current_record.dropped
             else self.hierarchy._triggered_edges_with_probe(
-                current_tier, current_job, current_result, current_record.finish_ticks
+                current_tier,
+                current_job,
+                current_result,
+                current_record.finish_ticks,
+                edge_retry_counts=self.edge_retry_counts,
             )
         )
-        triggered_pairs = [
-            (edge_item, was_probed_item)
-            for edge_item, was_probed_item in raw_triggered_pairs
-            if edge_item.src != edge_item.dst
-            or self.edge_retry_counts.get(id(edge_item), 0) < edge_item.max_retries
-        ]
         will_escalate = bool(triggered_pairs)
         if is_entry and self.on_provisional is not None:
             self.on_provisional(current_record, will_escalate)
@@ -895,13 +893,25 @@ class DecodeHierarchy:
         return False, False
 
     def _triggered_edges_with_probe(
-        self, tier_name: str, job: DecodeJob, result: DecodeResult, now: int
+        self,
+        tier_name: str,
+        job: DecodeJob,
+        result: DecodeResult,
+        now: int,
+        *,
+        edge_retry_counts: dict[int, int] | None = None,
     ) -> list[tuple[TierEdge, bool]]:
         outgoing_edges = self._outgoing_edges_by_tier.get(tier_name, [])
         if not outgoing_edges:
             return []
         triggered: list[tuple[TierEdge, bool]] = []
         for edge in outgoing_edges:
+            if (
+                edge.src == edge.dst
+                and edge_retry_counts is not None
+                and edge_retry_counts.get(id(edge), 0) >= edge.max_retries
+            ):
+                continue
             should_escalate, was_probed = self.evaluate_edge_trigger(
                 edge, job, result, now, dropped=False
             )
@@ -910,9 +920,24 @@ class DecodeHierarchy:
         return triggered
 
     def _triggered_edges(
-        self, tier_name: str, job: DecodeJob, result: DecodeResult, now: int
+        self,
+        tier_name: str,
+        job: DecodeJob,
+        result: DecodeResult,
+        now: int,
+        *,
+        edge_retry_counts: dict[int, int] | None = None,
     ) -> list[TierEdge]:
-        return [edge for edge, _ in self._triggered_edges_with_probe(tier_name, job, result, now)]
+        return [
+            edge
+            for edge, _ in self._triggered_edges_with_probe(
+                tier_name,
+                job,
+                result,
+                now,
+                edge_retry_counts=edge_retry_counts,
+            )
+        ]
 
     @staticmethod
     def _transfer_over_link(
@@ -1217,15 +1242,13 @@ class DecodeHierarchy:
 
         edge_retry_counts: dict[int, int] = {}
         while True:
-            raw_triggered = self._triggered_edges(
-                current_tier, current_job, current_result, finish_ticks
+            triggered = self._triggered_edges(
+                current_tier,
+                current_job,
+                current_result,
+                finish_ticks,
+                edge_retry_counts=edge_retry_counts,
             )
-            triggered = [
-                edge_item
-                for edge_item in raw_triggered
-                if edge_item.src != edge_item.dst
-                or edge_retry_counts.get(id(edge_item), 0) < edge_item.max_retries
-            ]
             if not triggered:
                 break
 

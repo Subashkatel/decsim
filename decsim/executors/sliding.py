@@ -289,6 +289,26 @@ class SlidingExecutor(WindowExecutor):
             generation=generation,
         )
 
+    def _await_escalation_slice(
+        self,
+        patch_state: PatchRunState,
+        window_spec: WindowSpec,
+        escalation_slice: EscalationSlice | None,
+        escalated_ticks: int,
+        resume_callback: Callable[[int], None],
+    ) -> None:
+        """Resume immediately if escalation slice rounds have arrived, else hold until ready."""
+        start_round, end_round, _, _ = self._resolve_slice_bounds(
+            patch_state.patch, window_spec, escalation_slice, count_redecode=False
+        )
+        if self.runner.rounds_ready(patch_state, start_round, end_round):
+            ready_ticks = patch_state.round_ready_ticks_by_round.get(end_round - 1, 0)
+            resume_callback(max(escalated_ticks, ready_ticks))
+        else:
+            patch_state.held_escalations.append(
+                (start_round, end_round, escalated_ticks, resume_callback, window_spec.window_id)
+            )
+
     def launch_window(
         self, patch_state: PatchRunState, window_spec: WindowSpec, *, is_rollback: bool
     ) -> None:
@@ -320,28 +340,6 @@ class SlidingExecutor(WindowExecutor):
         self._after_job_built(patch_state, window_spec, job)
         offloaded_tier: str | None = None
 
-        def _await_slice(
-            escalation_slice: EscalationSlice | None,
-            escalated_ticks: int,
-            resume_callback: Callable[[int], None],
-        ) -> None:
-            start_round, end_round, _, _ = self._resolve_slice_bounds(
-                patch, window_spec, escalation_slice, count_redecode=False
-            )
-            if runner.rounds_ready(patch_state, start_round, end_round):
-                ready_ticks = patch_state.round_ready_ticks_by_round.get(end_round - 1, 0)
-                resume_callback(max(escalated_ticks, ready_ticks))
-            else:
-                patch_state.held_escalations.append(
-                    (
-                        start_round,
-                        end_round,
-                        escalated_ticks,
-                        resume_callback,
-                        window_spec.window_id,
-                    )
-                )
-
         def _on_provisional(entry_record: TierExecutionRecord, will_escalate: bool) -> None:
             nonlocal offloaded_tier
             offloaded_tier = self._handle_provisional_outcome(
@@ -363,7 +361,11 @@ class SlidingExecutor(WindowExecutor):
             arrival_ticks=timing_context.arrival_ticks,
             shot_idx=runner.shot_index,
             slice_builder=self._make_slice_builder(patch_state, window_spec, timing_context),
-            await_slice=_await_slice,
+            await_slice=lambda escalation_slice, escalated_ticks, resume_callback: (
+                self._await_escalation_slice(
+                    patch_state, window_spec, escalation_slice, escalated_ticks, resume_callback
+                )
+            ),
             window_bounds=(
                 window_spec.start_round,
                 window_spec.end_round,

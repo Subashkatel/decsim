@@ -607,6 +607,30 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         )
         return True
 
+    def _finalize_entry_without_escalation(
+        self, patch_state: PatchRunState, window_spec: WindowSpec
+    ) -> None:
+        nonblocking_state = patch_state.non_blocking
+        assert nonblocking_state is not None
+        window_id = window_spec.window_id
+        entry_record = nonblocking_state.entry_record_by_window[window_id]
+        reconcile_ticks = max(self.runner.engine.now, entry_record.finish_ticks)
+        head_of_line_wait_ticks = max(0, reconcile_ticks - entry_record.finish_ticks)
+        self._finish_and_step(
+            patch_state,
+            window_spec,
+            flips=nonblocking_state.provisional_flips_by_window[window_id],
+            final_seam=nonblocking_state.provisional_right_seam_by_window[window_id],
+            finish_ticks=reconcile_ticks,
+            link_ticks=entry_record.link_ticks,
+            queue_ticks=entry_record.queue_wait_ticks + head_of_line_wait_ticks,
+            decode_ticks=entry_record.service_ticks,
+            final_tier=self.runner.system.hierarchy.entry_tier,
+            dropped=nonblocking_state.was_dropped_by_window[window_id],
+            needs_commit_final=(window_id in nonblocking_state.provisional_windows),
+            check_seam_delta=False,
+        )
+
     def _advance_reconciliation(self, patch_state: PatchRunState) -> None:
         nonblocking_state = patch_state.non_blocking
         assert nonblocking_state is not None
@@ -671,23 +695,7 @@ class NonBlockingSlidingExecutor(WindowExecutor):
                 )
                 break
 
-            entry_record = nonblocking_state.entry_record_by_window[window_id]
-            reconcile_ticks = max(self.runner.engine.now, entry_record.finish_ticks)
-            head_of_line_wait_ticks = max(0, reconcile_ticks - entry_record.finish_ticks)
-            self._finish_and_step(
-                patch_state,
-                window_spec,
-                flips=nonblocking_state.provisional_flips_by_window[window_id],
-                final_seam=nonblocking_state.provisional_right_seam_by_window[window_id],
-                finish_ticks=reconcile_ticks,
-                link_ticks=entry_record.link_ticks,
-                queue_ticks=entry_record.queue_wait_ticks + head_of_line_wait_ticks,
-                decode_ticks=entry_record.service_ticks,
-                final_tier=self.runner.system.hierarchy.entry_tier,
-                dropped=nonblocking_state.was_dropped_by_window[window_id],
-                needs_commit_final=(window_id in nonblocking_state.provisional_windows),
-                check_seam_delta=False,
-            )
+            self._finalize_entry_without_escalation(patch_state, window_spec)
 
     def _maybe_launch_speculative_escalation(
         self,
@@ -714,61 +722,23 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             ):
                 self._dispatch_escalation(patch_state, window_spec, input_seam, speculative=True)
 
-    def _record_entry_completion(
+    def _commit_provisional_entry(
         self,
         patch_state: PatchRunState,
-        window_spec: WindowSpec,
-        window_model: WindowErrorModel,
+        window_id: int,
         entry_record: TierExecutionRecord,
-        input_seam: frozenset[int],
+        provisional_flips: tuple[int, ...],
+        *,
         will_escalate: bool,
-        was_probed: bool,
     ) -> None:
-        """Record entry-tier provisional outcome, offload primary pins if enabled, and advance."""
+        """Write provisional entry flips to PauliFrame and offload primary pins if enabled."""
         runner = self.runner
         system = runner.system
         nonblocking_state = patch_state.non_blocking
         assert nonblocking_state is not None
         window_manager = system.window_manager
         assert isinstance(window_manager, NonBlockingSlidingWindow)
-        window_id = window_spec.window_id
         entry_tier = system.hierarchy.entry_tier
-
-        is_entry_seam_valid = (
-            not entry_record.dropped
-            and not entry_record.result.timed_out
-            and entry_record.result.converged
-        )
-        provisional_right_seam = _extract_right_seam(
-            entry_tier,
-            window_spec,
-            patch_state.patch.total_rounds,
-            window_model,
-            entry_record.result,
-            dropped=entry_record.dropped,
-        )
-        provisional_flips = (
-            entry_record.result.logical_flips
-            if is_entry_seam_valid
-            else tuple(0 for _ in entry_record.result.logical_flips)
-        )
-
-        nonblocking_state.provisional_right_seam_by_window[window_id] = provisional_right_seam
-        nonblocking_state.provisional_flips_by_window[window_id] = provisional_flips
-        nonblocking_state.was_escalated_by_window[window_id] = will_escalate
-        nonblocking_state.was_probed_by_window[window_id] = was_probed
-        nonblocking_state.was_dropped_by_window[window_id] = bool(entry_record.dropped)
-        nonblocking_state.entry_record_by_window[window_id] = entry_record
-        nonblocking_state.entry_completed_windows.add(window_id)
-        nonblocking_state.speculative_window_cursor = max(
-            nonblocking_state.speculative_window_cursor, window_id + 1
-        )
-        unreconciled_gap = (
-            nonblocking_state.speculative_window_cursor - nonblocking_state.finalized_window_cursor
-        )
-        nonblocking_state.max_unreconciled_gap = max(
-            nonblocking_state.max_unreconciled_gap, unreconciled_gap
-        )
 
         has_input_mismatch = (
             window_id > 0
@@ -811,6 +781,67 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             if offloaded_tier is not None:
                 nonblocking_state.offloaded_holder_tier_by_window[window_id] = offloaded_tier
 
+    def _record_entry_completion(
+        self,
+        patch_state: PatchRunState,
+        window_spec: WindowSpec,
+        window_model: WindowErrorModel,
+        entry_record: TierExecutionRecord,
+        input_seam: frozenset[int],
+        will_escalate: bool,
+        was_probed: bool,
+    ) -> None:
+        """Record entry-tier provisional outcome, unblock next window if valid, and reconcile."""
+        runner = self.runner
+        nonblocking_state = patch_state.non_blocking
+        assert nonblocking_state is not None
+        window_id = window_spec.window_id
+        entry_tier = runner.system.hierarchy.entry_tier
+
+        is_entry_seam_valid = (
+            not entry_record.dropped
+            and not entry_record.result.timed_out
+            and entry_record.result.converged
+        )
+        provisional_right_seam = _extract_right_seam(
+            entry_tier,
+            window_spec,
+            patch_state.patch.total_rounds,
+            window_model,
+            entry_record.result,
+            dropped=entry_record.dropped,
+        )
+        provisional_flips = (
+            entry_record.result.logical_flips
+            if is_entry_seam_valid
+            else tuple(0 for _ in entry_record.result.logical_flips)
+        )
+
+        nonblocking_state.provisional_right_seam_by_window[window_id] = provisional_right_seam
+        nonblocking_state.provisional_flips_by_window[window_id] = provisional_flips
+        nonblocking_state.was_escalated_by_window[window_id] = will_escalate
+        nonblocking_state.was_probed_by_window[window_id] = was_probed
+        nonblocking_state.was_dropped_by_window[window_id] = bool(entry_record.dropped)
+        nonblocking_state.entry_record_by_window[window_id] = entry_record
+        nonblocking_state.entry_completed_windows.add(window_id)
+        nonblocking_state.speculative_window_cursor = max(
+            nonblocking_state.speculative_window_cursor, window_id + 1
+        )
+        unreconciled_gap = (
+            nonblocking_state.speculative_window_cursor - nonblocking_state.finalized_window_cursor
+        )
+        nonblocking_state.max_unreconciled_gap = max(
+            nonblocking_state.max_unreconciled_gap, unreconciled_gap
+        )
+
+        self._commit_provisional_entry(
+            patch_state,
+            window_id,
+            entry_record,
+            provisional_flips,
+            will_escalate=will_escalate,
+        )
+
         # Unblock window + 1 immediately only when the entry decode produced a converged seam.
         if is_entry_seam_valid or self.edge is None:
             nonblocking_state.entry_speculatable_windows.add(window_id)
@@ -821,6 +852,48 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             patch_state, window_spec, input_seam, will_escalate=will_escalate
         )
         self._advance_reconciliation(patch_state)
+
+    def _handle_entry_tier_done(
+        self,
+        patch_state: PatchRunState,
+        window_spec: WindowSpec,
+        window_model: WindowErrorModel,
+        job: DecodeJob,
+        input_seam: frozenset[int],
+        entry_record: TierExecutionRecord,
+    ) -> None:
+        """Emit entry telemetry, evaluate escalation trigger, and record provisional outcome."""
+        runner = self.runner
+        entry_tier = runner.system.hierarchy.entry_tier
+        patch_id = patch_state.patch.patch_id
+        window_id = window_spec.window_id
+        self.emit_tier_done(
+            entry_tier,
+            job,
+            entry_record,
+            flow_id=f"{patch_id}:{window_id}:buf->{entry_tier}",
+            flow_name=f"Buffer->{entry_tier}",
+            extra_payload={"escalated": False},
+        )
+        will_escalate = False
+        was_probed = False
+        if entry_record.dropped:
+            runner.metrics.window_drop_count += 1
+        elif self.edge is not None:
+            will_escalate, was_probed = DecodeHierarchy.evaluate_edge_trigger(
+                self.edge, job, entry_record.result, entry_record.finish_ticks, dropped=False
+            )
+            if not entry_record.result.converged or entry_record.result.timed_out:
+                will_escalate = True
+        self._record_entry_completion(
+            patch_state,
+            window_spec,
+            window_model,
+            entry_record,
+            input_seam,
+            will_escalate,
+            was_probed,
+        )
 
     def launch_window(
         self, patch_state: PatchRunState, window_spec: WindowSpec, *, is_rollback: bool
@@ -843,9 +916,8 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             timing_context.deadline_ticks,
         )
 
-        input_seam: frozenset[int]
         if window_id == 0:
-            input_seam = frozenset()
+            input_seam: frozenset[int] = frozenset()
         elif (window_id - 1) < nonblocking_state.finalized_window_cursor:
             input_seam = nonblocking_state.final_right_seam_by_window.get(
                 window_id - 1, frozenset()
@@ -867,41 +939,12 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             speculation_depth=max(0, window_id - nonblocking_state.finalized_window_cursor),
         )
         runner.emit_window_flow_start(patch_id, window_id, timing_context.arrival_ticks)
-        entry_tier = system.hierarchy.entry_tier
-        entry_pool = system.hierarchy.pools[entry_tier]
-
-        def _on_entry_done(entry_record: TierExecutionRecord) -> None:
-            self.emit_tier_done(
-                entry_tier,
-                job,
-                entry_record,
-                flow_id=f"{patch_id}:{window_id}:buf->{entry_tier}",
-                flow_name=f"Buffer->{entry_tier}",
-                extra_payload={"escalated": False},
-            )
-            will_escalate = False
-            was_probed = False
-            if entry_record.dropped:
-                runner.metrics.window_drop_count += 1
-            elif self.edge is not None:
-                will_escalate, was_probed = DecodeHierarchy.evaluate_edge_trigger(
-                    self.edge, job, entry_record.result, entry_record.finish_ticks, dropped=False
-                )
-                if not entry_record.result.converged or entry_record.result.timed_out:
-                    will_escalate = True
-            self._record_entry_completion(
-                patch_state,
-                window_spec,
-                window_model,
-                entry_record,
-                input_seam,
-                will_escalate,
-                was_probed,
-            )
-
+        entry_pool = system.hierarchy.pools[system.hierarchy.entry_tier]
         entry_pool.submit_async(
             runner.engine,
             job,
             arrival_ticks=timing_context.arrival_ticks,
-            on_complete=_on_entry_done,
+            on_complete=lambda entry_record: self._handle_entry_tier_done(
+                patch_state, window_spec, window_model, job, input_seam, entry_record
+            ),
         )

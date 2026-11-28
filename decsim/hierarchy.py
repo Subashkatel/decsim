@@ -69,13 +69,476 @@ class TierEdge:
 
 
 @dataclasses.dataclass(slots=True)
-class _AsyncAccumulators:
-    """Typed mutable accumulator for `DecodeHierarchy.submit_window_async`."""
+class _RaceState:
+    """Per-hop race coordination state for parallel `race_group` edges."""
 
-    link_ticks: int = 0
-    queue_ticks: int = 0
-    decode_ticks: int = 0
-    provisional_result: DecodeResult | None = None
+    remaining: int
+    resolved: bool = False
+    had_drop: bool = False
+    submitted: list[tuple[TierEdge, int]] = dataclasses.field(default_factory=list)
+
+
+class _AsyncWindowTraversal:
+    """Flattened state machine driving one window asynchronously through `DecodeHierarchy`."""
+
+    __slots__ = (
+        "arrival_ticks",
+        "await_slice",
+        "decode_ticks",
+        "engine",
+        "escalated_tiers",
+        "hierarchy",
+        "job",
+        "link_ticks",
+        "observers",
+        "on_final",
+        "on_provisional",
+        "provisional_result",
+        "queue_ticks",
+        "records",
+        "shot_index",
+        "slice_builder",
+        "window_bounds",
+    )
+
+    def __init__(
+        self,
+        hierarchy: DecodeHierarchy,
+        engine: Engine,
+        job: DecodeJob,
+        *,
+        arrival_ticks: int,
+        shot_index: int,
+        slice_builder: Callable[[EscalationSlice], DecodeJob] | None,
+        await_slice: Callable[[EscalationSlice | None, int, Callable[[int], None]], None] | None,
+        window_bounds: tuple[int, int, int, int, int] | None,
+        observers: Sequence[Observer],
+        on_provisional: Callable[[TierExecutionRecord, bool], None] | None,
+        on_final: Callable[[HierarchyOutcome], None],
+    ) -> None:
+        self.hierarchy = hierarchy
+        self.engine = engine
+        self.job = job
+        self.arrival_ticks = arrival_ticks
+        self.shot_index = shot_index
+        self.slice_builder = slice_builder
+        self.await_slice = await_slice
+        self.window_bounds = window_bounds
+        self.observers = observers
+        self.on_provisional = on_provisional
+        self.on_final = on_final
+        self.records: list[TierExecutionRecord] = []
+        self.escalated_tiers: list[str] = []
+        self.link_ticks = 0
+        self.queue_ticks = 0
+        self.decode_ticks = 0
+        self.provisional_result: DecodeResult | None = None
+
+    def start(self) -> None:
+        """Submit the entry-tier decode job to begin asynchronous DAG traversal."""
+        self.hierarchy.pools[self.hierarchy.entry_tier].submit_async(
+            self.engine,
+            self.job,
+            arrival_ticks=self.arrival_ticks,
+            link_ticks=0,
+            on_complete=self._handle_entry_done,
+        )
+
+    def _finish(
+        self,
+        final_tier: str,
+        final_job: DecodeJob,
+        final_result: DecodeResult,
+        finish_ticks: int,
+        *,
+        dropped: bool = False,
+    ) -> None:
+        provisional_result = (
+            self.provisional_result if self.provisional_result is not None else final_result
+        )
+        self.on_final(
+            HierarchyOutcome(
+                final_result=final_result,
+                provisional_result=provisional_result,
+                records=self.records,
+                final_tier=final_tier,
+                final_job=final_job,
+                total_link_ticks=self.link_ticks,
+                total_queue_ticks=self.queue_ticks,
+                total_decode_ticks=self.decode_ticks,
+                finish_ticks=finish_ticks,
+                escalated_tiers=tuple(self.escalated_tiers),
+                dropped=dropped,
+            )
+        )
+
+    def _handle_entry_done(self, entry_record: TierExecutionRecord) -> None:
+        self.records.append(entry_record)
+        self.provisional_result = entry_record.result
+        self.queue_ticks += entry_record.queue_wait_ticks
+        self.decode_ticks += entry_record.service_ticks
+        entry_tier = self.hierarchy.entry_tier
+        self.hierarchy._emit_tier_done_events(
+            self.observers,
+            shot_index=self.shot_index,
+            tier_name=entry_tier,
+            job=self.job,
+            execution_record=entry_record,
+            flow_id=f"{self.job.stream_id}:{self.job.window_id}:buf->{entry_tier}",
+            flow_name=f"Buffer->{entry_tier}",
+            extra_payload={"escalated": False},
+        )
+        self._evaluate_and_escalate(
+            entry_tier, self.job, entry_record, entry_record.result, is_entry=True
+        )
+
+    def _evaluate_and_escalate(
+        self,
+        current_tier: str,
+        current_job: DecodeJob,
+        current_record: TierExecutionRecord,
+        current_result: DecodeResult,
+        *,
+        is_entry: bool,
+    ) -> None:
+        tier_buffer = self.hierarchy.pools[current_tier].buffer
+        if tier_buffer is not None and hasattr(tier_buffer, "consume_signals"):
+            new_signals = tier_buffer.consume_signals()
+            if new_signals:
+                for signal in new_signals:
+                    self.hierarchy.notify_congestion(signal)
+            else:
+                self.hierarchy.notify_congestion(None)
+
+        triggered_pairs = (
+            []
+            if current_record.dropped
+            else self.hierarchy._triggered_edges_with_probe(
+                current_tier, current_job, current_result, current_record.finish_ticks
+            )
+        )
+        will_escalate = bool(triggered_pairs)
+        if is_entry and self.on_provisional is not None:
+            self.on_provisional(current_record, will_escalate)
+
+        if current_record.dropped or not triggered_pairs:
+            self._finish(
+                current_tier,
+                current_job,
+                current_result,
+                current_record.finish_ticks,
+                dropped=current_record.dropped,
+            )
+            return
+
+        self.hierarchy.pools[current_tier].escalations_out += 1
+        current_record.escalated = True
+
+        first_group = triggered_pairs[0][0].race_group
+        racers = (
+            [
+                (edge_item, was_probed_item)
+                for edge_item, was_probed_item in triggered_pairs
+                if edge_item.race_group == first_group
+            ]
+            if first_group is not None
+            else [triggered_pairs[0]]
+        )
+        race_state = _RaceState(remaining=len(racers))
+
+        for edge, was_probed in racers:
+            escalation_slice: EscalationSlice | None = None
+            if (
+                edge.contract != TierContract.RESIDUAL_SYNDROME
+                and edge.scope is not None
+                and self.window_bounds is not None
+            ):
+                window_start, window_end, commit_start, commit_end, total_rounds = (
+                    self.window_bounds
+                )
+                escalation_slice = edge.scope.build_slice(
+                    start_round=window_start,
+                    end_round=window_end,
+                    commit_start=commit_start,
+                    commit_end=commit_end,
+                    total_rounds=total_rounds,
+                )
+
+            escalation_ticks = current_record.finish_ticks
+            if (
+                self.await_slice is not None
+                and edge.contract != TierContract.RESIDUAL_SYNDROME
+                and (escalation_slice is not None or self.slice_builder is not None)
+            ):
+
+                def _resume_racer(
+                    send_start_ticks: int,
+                    bound_edge: TierEdge = edge,
+                    bound_probed: bool = was_probed,
+                    bound_slice: EscalationSlice | None = escalation_slice,
+                    bound_escalation_ticks: int = escalation_ticks,
+                ) -> None:
+                    self._dispatch_racer_edge(
+                        current_tier=current_tier,
+                        current_job=current_job,
+                        current_result=current_result,
+                        edge=bound_edge,
+                        was_probed=bound_probed,
+                        escalation_slice=bound_slice,
+                        escalation_ticks=bound_escalation_ticks,
+                        send_start_ticks=send_start_ticks,
+                        race_state=race_state,
+                    )
+
+                self.await_slice(escalation_slice, escalation_ticks, _resume_racer)
+            else:
+                self._dispatch_racer_edge(
+                    current_tier=current_tier,
+                    current_job=current_job,
+                    current_result=current_result,
+                    edge=edge,
+                    was_probed=was_probed,
+                    escalation_slice=escalation_slice,
+                    escalation_ticks=escalation_ticks,
+                    send_start_ticks=escalation_ticks,
+                    race_state=race_state,
+                )
+
+    def _dispatch_racer_edge(
+        self,
+        *,
+        current_tier: str,
+        current_job: DecodeJob,
+        current_result: DecodeResult,
+        edge: TierEdge,
+        was_probed: bool,
+        escalation_slice: EscalationSlice | None,
+        escalation_ticks: int,
+        send_start_ticks: int,
+        race_state: _RaceState,
+    ) -> None:
+        if race_state.resolved:
+            race_state.remaining -= 1
+            return
+        hold_wait_ticks = max(0, send_start_ticks - escalation_ticks)
+        downstream_job = self.hierarchy._prepare_downstream_job(
+            edge,
+            current_job,
+            current_result,
+            slice_builder=self.slice_builder,
+            window_bounds=self.window_bounds,
+            precomputed_slice=escalation_slice,
+            arrival_override_ticks=send_start_ticks,
+        )
+        if self.observers:
+            flow_id = (
+                f"{downstream_job.stream_id}:{downstream_job.window_id}:{edge.src}->{edge.dst}"
+            )
+            self.hierarchy._notify_observers(
+                self.observers,
+                "flow_start",
+                send_start_ticks,
+                {
+                    "shot": self.shot_index,
+                    "flow_id": flow_id,
+                    "lane": edge.src,
+                    "name": f"{edge.src}->{edge.dst}",
+                },
+            )
+        downstream_size_bits = (
+            int(downstream_job.syndrome.size)
+            if downstream_job.syndrome.size > 0
+            else max(1, int(downstream_job.metadata.get("size_bits", 1)))
+        )
+
+        def _after_link(_item: TransferItem, receive_ticks: int, link_dropped: bool) -> None:
+            self._handle_link_delivered(
+                current_tier=current_tier,
+                current_job=current_job,
+                current_result=current_result,
+                edge=edge,
+                was_probed=was_probed,
+                downstream_job=downstream_job,
+                send_start_ticks=send_start_ticks,
+                hold_wait_ticks=hold_wait_ticks,
+                receive_ticks=receive_ticks,
+                link_dropped=link_dropped,
+                race_state=race_state,
+            )
+
+        if edge.link is None:
+            _after_link(
+                TransferItem(0, downstream_job.stream_id, send_start_ticks, downstream_size_bits),
+                send_start_ticks,
+                False,
+            )
+        else:
+            edge.link.send(
+                TransferItem(
+                    item_id=downstream_job.window_id,
+                    flow_id=downstream_job.stream_id,
+                    arrival_ticks=send_start_ticks,
+                    size_bits=downstream_size_bits,
+                    header_bits=64,
+                ),
+                send_start_ticks,
+                _after_link,
+            )
+
+    def _handle_link_delivered(
+        self,
+        *,
+        current_tier: str,
+        current_job: DecodeJob,
+        current_result: DecodeResult,
+        edge: TierEdge,
+        was_probed: bool,
+        downstream_job: DecodeJob,
+        send_start_ticks: int,
+        hold_wait_ticks: int,
+        receive_ticks: int,
+        link_dropped: bool,
+        race_state: _RaceState,
+    ) -> None:
+        link_latency_ticks = max(0, receive_ticks - send_start_ticks)
+        if race_state.resolved:
+            if edge.link is not None and hasattr(edge.link, "release_credit"):
+                edge.link.release_credit(receive_ticks, 1)
+            race_state.remaining -= 1
+            return
+        if link_dropped:
+            if edge.link is not None and hasattr(edge.link, "release_credit"):
+                edge.link.release_credit(receive_ticks, 1)
+            race_state.had_drop = True
+            race_state.remaining -= 1
+            if race_state.remaining == 0 and not race_state.resolved:
+                self.link_ticks += link_latency_ticks
+                self.queue_ticks += hold_wait_ticks
+                self._finish(
+                    current_tier,
+                    current_job,
+                    current_result,
+                    receive_ticks,
+                    dropped=True,
+                )
+            return
+
+        downstream_job_id = self.hierarchy.pools[edge.dst].submit_async(
+            self.engine,
+            downstream_job,
+            arrival_ticks=receive_ticks,
+            link_ticks=link_latency_ticks,
+            on_complete=lambda downstream_record: self._handle_downstream_done(
+                current_tier=current_tier,
+                current_job=current_job,
+                current_result=current_result,
+                edge=edge,
+                was_probed=was_probed,
+                downstream_job=downstream_job,
+                downstream_record=downstream_record,
+                link_latency_ticks=link_latency_ticks,
+                hold_wait_ticks=hold_wait_ticks,
+                race_state=race_state,
+            ),
+        )
+        race_state.submitted.append((edge, downstream_job_id))
+
+    def _handle_downstream_done(
+        self,
+        *,
+        current_tier: str,
+        current_job: DecodeJob,
+        current_result: DecodeResult,
+        edge: TierEdge,
+        was_probed: bool,
+        downstream_job: DecodeJob,
+        downstream_record: TierExecutionRecord,
+        link_latency_ticks: int,
+        hold_wait_ticks: int,
+        race_state: _RaceState,
+    ) -> None:
+        if edge.link is not None and hasattr(edge.link, "release_credit"):
+            edge.link.release_credit(downstream_record.finish_ticks, 1)
+        race_state.remaining -= 1
+        if downstream_record.dropped:
+            race_state.had_drop = True
+        if race_state.resolved:
+            return
+        self.records.append(downstream_record)
+        self.hierarchy._emit_tier_done_events(
+            self.observers,
+            shot_index=self.shot_index,
+            tier_name=edge.dst,
+            job=downstream_job,
+            execution_record=downstream_record,
+            flow_id=f"{downstream_job.stream_id}:{downstream_job.window_id}:{edge.src}->{edge.dst}",
+            flow_name=f"{edge.src}->{edge.dst}",
+            extra_payload={"contract": edge.contract.value},
+        )
+        if (
+            not downstream_record.dropped
+            and downstream_record.result.converged
+            and not downstream_record.result.timed_out
+        ):
+            self._accept_winning_racer(
+                current_result=current_result,
+                edge=edge,
+                downstream_record=downstream_record,
+                link_latency_ticks=link_latency_ticks,
+                hold_wait_ticks=hold_wait_ticks,
+                downstream_job=downstream_job,
+                was_probed=was_probed,
+                race_state=race_state,
+            )
+        elif race_state.remaining == 0:
+            self.link_ticks += link_latency_ticks
+            self.queue_ticks += downstream_record.queue_wait_ticks + hold_wait_ticks
+            self.decode_ticks += downstream_record.service_ticks
+            self._finish(
+                current_tier,
+                current_job,
+                current_result,
+                downstream_record.finish_ticks,
+                dropped=race_state.had_drop,
+            )
+
+    def _accept_winning_racer(
+        self,
+        *,
+        current_result: DecodeResult,
+        edge: TierEdge,
+        downstream_record: TierExecutionRecord,
+        link_latency_ticks: int,
+        hold_wait_ticks: int,
+        downstream_job: DecodeJob,
+        was_probed: bool,
+        race_state: _RaceState,
+    ) -> None:
+        race_state.resolved = True
+        for racer_edge, racer_job_id in race_state.submitted:
+            if (racer_edge.dst, racer_job_id) != (edge.dst, downstream_record.job_id):
+                cancelled = self.hierarchy.pools[racer_edge.dst].cancel_async(
+                    racer_job_id, downstream_record.finish_ticks, preempt_running=False
+                )
+                if (
+                    cancelled
+                    and racer_edge.link is not None
+                    and hasattr(racer_edge.link, "release_credit")
+                ):
+                    racer_edge.link.release_credit(downstream_record.finish_ticks, 1)
+        combined_result = self.hierarchy._combine_results(
+            edge.contract, current_result, downstream_record.result
+        )
+        if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
+            disagreed = combined_result.logical_flips != current_result.logical_flips
+            edge.policy.observe_outcome(escalated=True, probed=was_probed, disagreed=disagreed)
+        self.escalated_tiers.append(edge.dst)
+        self.link_ticks += link_latency_ticks
+        self.queue_ticks += downstream_record.queue_wait_ticks + hold_wait_ticks
+        self.decode_ticks += downstream_record.service_ticks
+        self._evaluate_and_escalate(
+            edge.dst, downstream_job, downstream_record, combined_result, is_entry=False
+        )
 
 
 @dataclasses.dataclass(slots=True)
@@ -524,355 +987,20 @@ class DecodeHierarchy:
         on_final: Callable[[HierarchyOutcome], None],
     ) -> None:
         """Asynchronously route `job` through the multi-tier DAG on `engine`."""
-        records: list[TierExecutionRecord] = []
-        escalated_tiers: list[str] = []
-        accumulators = _AsyncAccumulators()
-
-        def _finish(
-            final_tier: str,
-            final_job: DecodeJob,
-            final_result: DecodeResult,
-            finish_ticks: int,
-            dropped: bool = False,
-        ) -> None:
-            provisional_result = (
-                accumulators.provisional_result
-                if accumulators.provisional_result is not None
-                else final_result
-            )
-            on_final(
-                HierarchyOutcome(
-                    final_result=final_result,
-                    provisional_result=provisional_result,
-                    records=records,
-                    final_tier=final_tier,
-                    final_job=final_job,
-                    total_link_ticks=accumulators.link_ticks,
-                    total_queue_ticks=accumulators.queue_ticks,
-                    total_decode_ticks=accumulators.decode_ticks,
-                    finish_ticks=finish_ticks,
-                    escalated_tiers=tuple(escalated_tiers),
-                    dropped=dropped,
-                )
-            )
-
-        def _step_after(
-            current_tier: str,
-            current_job: DecodeJob,
-            current_record: TierExecutionRecord,
-            current_result: DecodeResult,
-            is_entry: bool,
-        ) -> None:
-            # Consume any NEW tier-buffer congestion signals once; AI when uncongested
-            tier_buffer = self.pools[current_tier].buffer
-            if tier_buffer is not None and hasattr(tier_buffer, "consume_signals"):
-                new_signals = tier_buffer.consume_signals()
-                if new_signals:
-                    for signal in new_signals:
-                        self.notify_congestion(signal)
-                else:
-                    self.notify_congestion(None)
-
-            triggered_pairs = (
-                []
-                if current_record.dropped
-                else self._triggered_edges_with_probe(
-                    current_tier, current_job, current_result, current_record.finish_ticks
-                )
-            )
-            will_escalate = bool(triggered_pairs)
-            if is_entry and on_provisional is not None:
-                on_provisional(current_record, will_escalate)
-
-            if current_record.dropped or not triggered_pairs:
-                _finish(
-                    current_tier,
-                    current_job,
-                    current_result,
-                    current_record.finish_ticks,
-                    dropped=current_record.dropped,
-                )
-                return
-
-            self.pools[current_tier].escalations_out += 1
-            current_record.escalated = True
-
-            first_group = triggered_pairs[0][0].race_group
-            racers = (
-                [
-                    (edge_item, was_probed_item)
-                    for edge_item, was_probed_item in triggered_pairs
-                    if edge_item.race_group == first_group
-                ]
-                if first_group is not None
-                else [triggered_pairs[0]]
-            )
-
-            race_state: dict[str, Any] = {
-                "resolved": False,
-                "remaining": len(racers),
-                "had_drop": False,
-                "submitted": [],
-            }
-
-            def _accept_racer(
-                edge: TierEdge,
-                downstream_record: TierExecutionRecord,
-                link_latency_ticks: int,
-                hold_wait_ticks: int,
-                downstream_job: DecodeJob,
-                was_probed: bool,
-            ) -> None:
-                race_state["resolved"] = True
-                for racer_edge, racer_job_id in race_state["submitted"]:
-                    if (racer_edge.dst, racer_job_id) != (edge.dst, downstream_record.job_id):
-                        cancelled = self.pools[racer_edge.dst].cancel_async(
-                            racer_job_id, downstream_record.finish_ticks, preempt_running=False
-                        )
-                        if (
-                            cancelled
-                            and racer_edge.link is not None
-                            and hasattr(racer_edge.link, "release_credit")
-                        ):
-                            racer_edge.link.release_credit(downstream_record.finish_ticks, 1)
-                combined_result = self._combine_results(
-                    edge.contract, current_result, downstream_record.result
-                )
-                # Update IPW online-threshold estimator (Toshio Eq. 4) with captured propensity!
-                if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
-                    disagreed = combined_result.logical_flips != current_result.logical_flips
-                    edge.policy.observe_outcome(
-                        escalated=True, probed=was_probed, disagreed=disagreed
-                    )
-                escalated_tiers.append(edge.dst)
-                accumulators.link_ticks += link_latency_ticks
-                accumulators.queue_ticks += downstream_record.queue_wait_ticks + hold_wait_ticks
-                accumulators.decode_ticks += downstream_record.service_ticks
-                _step_after(
-                    edge.dst, downstream_job, downstream_record, combined_result, is_entry=False
-                )
-
-            for edge, was_probed in racers:
-                escalation_slice: EscalationSlice | None = None
-                if (
-                    edge.contract != TierContract.RESIDUAL_SYNDROME
-                    and edge.scope is not None
-                    and window_bounds is not None
-                ):
-                    window_start, window_end, commit_start, commit_end, total_rounds = window_bounds
-                    escalation_slice = edge.scope.build_slice(
-                        start_round=window_start,
-                        end_round=window_end,
-                        commit_start=commit_start,
-                        commit_end=commit_end,
-                        total_rounds=total_rounds,
-                    )
-
-                escalation_ticks = current_record.finish_ticks
-
-                def _dispatch_edge(
-                    send_start_ticks: int,
-                    bound_edge: TierEdge = edge,
-                    bound_was_probed: bool = was_probed,
-                    bound_escalation_slice: EscalationSlice | None = escalation_slice,
-                    bound_escalation_ticks: int = escalation_ticks,
-                ) -> None:
-                    if race_state["resolved"]:
-                        race_state["remaining"] -= 1
-                        return
-                    hold_wait_ticks = max(0, send_start_ticks - bound_escalation_ticks)
-                    downstream_job = self._prepare_downstream_job(
-                        bound_edge,
-                        current_job,
-                        current_result,
-                        slice_builder=slice_builder,
-                        window_bounds=window_bounds,
-                        precomputed_slice=bound_escalation_slice,
-                        arrival_override_ticks=send_start_ticks,
-                    )
-
-                    def _after_link(
-                        _item: TransferItem,
-                        receive_ticks: int,
-                        link_dropped: bool,
-                        link_edge: TierEdge = bound_edge,
-                        link_was_probed: bool = bound_was_probed,
-                        link_downstream_job: DecodeJob = downstream_job,
-                        link_send_start_ticks: int = send_start_ticks,
-                        link_hold_wait_ticks: int = hold_wait_ticks,
-                    ) -> None:
-                        link_latency_ticks = max(0, receive_ticks - link_send_start_ticks)
-                        if race_state["resolved"]:
-                            if link_edge.link is not None and hasattr(
-                                link_edge.link, "release_credit"
-                            ):
-                                link_edge.link.release_credit(receive_ticks, 1)
-                            race_state["remaining"] -= 1
-                            return
-                        if link_dropped:
-                            if link_edge.link is not None and hasattr(
-                                link_edge.link, "release_credit"
-                            ):
-                                link_edge.link.release_credit(receive_ticks, 1)
-                            race_state["had_drop"] = True
-                            race_state["remaining"] -= 1
-                            if race_state["remaining"] == 0 and not race_state["resolved"]:
-                                accumulators.link_ticks += link_latency_ticks
-                                accumulators.queue_ticks += link_hold_wait_ticks
-                                _finish(
-                                    current_tier,
-                                    current_job,
-                                    current_result,
-                                    receive_ticks,
-                                    dropped=True,
-                                )
-                            return
-
-                        def _on_downstream_done(
-                            downstream_record: TierExecutionRecord,
-                            done_edge: TierEdge = link_edge,
-                            done_was_probed: bool = link_was_probed,
-                            done_link_latency_ticks: int = link_latency_ticks,
-                            done_hold_wait_ticks: int = link_hold_wait_ticks,
-                            done_downstream_job: DecodeJob = link_downstream_job,
-                        ) -> None:
-                            if done_edge.link is not None and hasattr(
-                                done_edge.link, "release_credit"
-                            ):
-                                done_edge.link.release_credit(downstream_record.finish_ticks, 1)
-                            race_state["remaining"] -= 1
-                            if downstream_record.dropped:
-                                race_state["had_drop"] = True
-                            if race_state["resolved"]:
-                                return
-                            records.append(downstream_record)
-                            self._emit_tier_done_events(
-                                observers,
-                                shot_index=shot_idx,
-                                tier_name=done_edge.dst,
-                                job=done_downstream_job,
-                                execution_record=downstream_record,
-                                flow_id=(
-                                    f"{done_downstream_job.stream_id}:"
-                                    f"{done_downstream_job.window_id}:"
-                                    f"{done_edge.src}->{done_edge.dst}"
-                                ),
-                                flow_name=f"{done_edge.src}->{done_edge.dst}",
-                                extra_payload={"contract": done_edge.contract.value},
-                            )
-                            if (
-                                not downstream_record.dropped
-                                and downstream_record.result.converged
-                                and not downstream_record.result.timed_out
-                            ):
-                                _accept_racer(
-                                    done_edge,
-                                    downstream_record,
-                                    done_link_latency_ticks,
-                                    done_hold_wait_ticks,
-                                    done_downstream_job,
-                                    done_was_probed,
-                                )
-                            elif race_state["remaining"] == 0:
-                                # Downstream timed out, dropped, or failed to converge:
-                                # fall back to upstream result while preserving real latency.
-                                accumulators.link_ticks += done_link_latency_ticks
-                                accumulators.queue_ticks += (
-                                    downstream_record.queue_wait_ticks + done_hold_wait_ticks
-                                )
-                                accumulators.decode_ticks += downstream_record.service_ticks
-                                _finish(
-                                    current_tier,
-                                    current_job,
-                                    current_result,
-                                    downstream_record.finish_ticks,
-                                    dropped=bool(race_state["had_drop"]),
-                                )
-
-                        downstream_job_id = self.pools[link_edge.dst].submit_async(
-                            engine,
-                            link_downstream_job,
-                            arrival_ticks=receive_ticks,
-                            link_ticks=link_latency_ticks,
-                            on_complete=_on_downstream_done,
-                        )
-                        race_state["submitted"].append((link_edge, downstream_job_id))
-
-                    if observers:
-                        flow_id = (
-                            f"{downstream_job.stream_id}:{downstream_job.window_id}:"
-                            f"{bound_edge.src}->{bound_edge.dst}"
-                        )
-                        self._notify_observers(
-                            observers,
-                            "flow_start",
-                            send_start_ticks,
-                            {
-                                "shot": shot_idx,
-                                "flow_id": flow_id,
-                                "lane": bound_edge.src,
-                                "name": f"{bound_edge.src}->{bound_edge.dst}",
-                            },
-                        )
-                    downstream_size_bits = (
-                        int(downstream_job.syndrome.size)
-                        if downstream_job.syndrome.size > 0
-                        else max(1, int(downstream_job.metadata.get("size_bits", 1)))
-                    )
-                    if bound_edge.link is None:
-                        _after_link(
-                            TransferItem(
-                                0, downstream_job.stream_id, send_start_ticks, downstream_size_bits
-                            ),
-                            send_start_ticks,
-                            False,
-                        )
-                    else:
-                        bound_edge.link.send(
-                            TransferItem(
-                                item_id=downstream_job.window_id,
-                                flow_id=downstream_job.stream_id,
-                                arrival_ticks=send_start_ticks,
-                                size_bits=downstream_size_bits,
-                                header_bits=64,
-                            ),
-                            send_start_ticks,
-                            _after_link,
-                        )
-
-                if (
-                    await_slice is not None
-                    and edge.contract != TierContract.RESIDUAL_SYNDROME
-                    and (escalation_slice is not None or slice_builder is not None)
-                ):
-                    await_slice(escalation_slice, escalation_ticks, _dispatch_edge)
-                else:
-                    _dispatch_edge(escalation_ticks)
-
-        def _on_entry_done(entry_record: TierExecutionRecord) -> None:
-            records.append(entry_record)
-            accumulators.provisional_result = entry_record.result
-            accumulators.queue_ticks += entry_record.queue_wait_ticks
-            accumulators.decode_ticks += entry_record.service_ticks
-            self._emit_tier_done_events(
-                observers,
-                shot_index=shot_idx,
-                tier_name=self.entry_tier,
-                job=job,
-                execution_record=entry_record,
-                flow_id=f"{job.stream_id}:{job.window_id}:buf->{self.entry_tier}",
-                flow_name=f"Buffer->{self.entry_tier}",
-                extra_payload={"escalated": False},
-            )
-            _step_after(self.entry_tier, job, entry_record, entry_record.result, is_entry=True)
-
-        self.pools[self.entry_tier].submit_async(
+        traversal = _AsyncWindowTraversal(
+            self,
             engine,
             job,
             arrival_ticks=arrival_ticks,
-            link_ticks=0,
-            on_complete=_on_entry_done,
+            shot_index=shot_idx,
+            slice_builder=slice_builder,
+            await_slice=await_slice,
+            window_bounds=window_bounds,
+            observers=observers,
+            on_provisional=on_provisional,
+            on_final=on_final,
         )
+        traversal.start()
 
     # ------------------------------------------------------------------
     # Synchronous Direct Window Traversal

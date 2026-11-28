@@ -29,6 +29,10 @@ DEFAULT_SCOPED_PATHS: tuple[str, ...] = (
     "decsim/shot_state.py",
     "decsim/executors",
     "decsim/shot_runner.py",
+    "decsim/pool.py",
+    "decsim/hierarchy.py",
+    "decsim/windows/retention.py",
+    "decsim/windows/schemes.py",
 )
 
 # Rule 2 explicit acronym allowlist (field-standard words).

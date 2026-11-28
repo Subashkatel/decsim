@@ -2,7 +2,7 @@
 
 Implements:
 - WindowSpec: geometry and dependency descriptor for one decode window.
-- SlidingWindow: sequential overlapping `(r_com, r_buf)` windows.
+- SlidingWindow: sequential overlapping `(commit_rounds, buffer_rounds)` windows.
 - NonBlockingSlidingWindow: non-blocking sliding window with asynchronous
   strong-tier reconciliation and causal seam repair.
 - ParallelWindow: two-layer A/B parallel windowing with dynamic sliding/parallel
@@ -79,37 +79,39 @@ class SlidingWindow:
         if total_rounds <= 0:
             return []
         specs: list[WindowSpec] = []
-        wid = 0
-        c_start = 0
-        while c_start < total_rounds:
-            end = min(total_rounds, c_start + self.commit_rounds + self.buffer_rounds)
+        window_id = 0
+        commit_start = 0
+        while commit_start < total_rounds:
+            end_round = min(total_rounds, commit_start + self.commit_rounds + self.buffer_rounds)
             if self.terminal_policy == "flush":
                 # Flush when fewer than W + F rounds remain (qLDPC / decsim v1 tail rule),
-                # i.e. either end >= total_rounds or the next window would be shorter than W.
-                is_final = end >= total_rounds
-                c_end = (
-                    total_rounds if is_final else min(total_rounds, c_start + self.commit_rounds)
+                # i.e. either end_round >= total_rounds or the next window would be shorter than W.
+                is_final = end_round >= total_rounds
+                commit_end = (
+                    total_rounds
+                    if is_final
+                    else min(total_rounds, commit_start + self.commit_rounds)
                 )
             else:
-                c_end = min(total_rounds, c_start + self.commit_rounds)
-                is_final = c_end >= total_rounds
-            deps = (wid - 1,) if wid > 0 else ()
+                commit_end = min(total_rounds, commit_start + self.commit_rounds)
+                is_final = commit_end >= total_rounds
+            dependencies = (window_id - 1,) if window_id > 0 else ()
             specs.append(
                 WindowSpec(
-                    window_id=wid,
-                    start_round=c_start,
-                    end_round=end,
-                    commit_start=c_start,
-                    commit_end=c_end,
+                    window_id=window_id,
+                    start_round=commit_start,
+                    end_round=end_round,
+                    commit_start=commit_start,
+                    commit_end=commit_end,
                     kind="sliding",
-                    depends_on=deps,
+                    depends_on=dependencies,
                     is_final=is_final,
                 )
             )
-            wid += 1
+            window_id += 1
             if is_final:
                 break
-            c_start = c_end
+            commit_start = commit_end
         return specs
 
 
@@ -182,81 +184,81 @@ class ParallelWindow:
             ]
 
         stride = self.a_rounds + self.b_rounds
-        a_specs: list[WindowSpec] = []
-        b_specs: list[WindowSpec] = []
-        wid = 0
+        layer_a_specs: list[WindowSpec] = []
+        layer_b_specs: list[WindowSpec] = []
+        window_id = 0
 
         # Layer A: independent chunks covering [a_offset + k*stride, a_offset + k*stride + a_rounds)
-        pos = self.a_offset
-        while pos < total_rounds:
-            a_c_start = pos
-            a_c_end = min(total_rounds, pos + self.a_rounds)
-            a_s = max(0, a_c_start - self.buffer_rounds)
-            a_e = min(total_rounds, a_c_end + self.buffer_rounds)
-            a_specs.append(
+        round_cursor = self.a_offset
+        while round_cursor < total_rounds:
+            layer_a_commit_start = round_cursor
+            layer_a_commit_end = min(total_rounds, round_cursor + self.a_rounds)
+            layer_a_start = max(0, layer_a_commit_start - self.buffer_rounds)
+            layer_a_end = min(total_rounds, layer_a_commit_end + self.buffer_rounds)
+            layer_a_specs.append(
                 WindowSpec(
-                    window_id=wid,
-                    start_round=a_s,
-                    end_round=a_e,
-                    commit_start=a_c_start,
-                    commit_end=a_c_end,
+                    window_id=window_id,
+                    start_round=layer_a_start,
+                    end_round=layer_a_end,
+                    commit_start=layer_a_commit_start,
+                    commit_end=layer_a_commit_end,
                     kind="parallel_a",
                     depends_on=(),
-                    is_final=(a_c_end >= total_rounds),
+                    is_final=(layer_a_commit_end >= total_rounds),
                 )
             )
-            wid += 1
-            pos += stride
+            window_id += 1
+            round_cursor += stride
 
         # Optional leading Layer-B window when a_offset > 0 covering [0, a_offset)
-        if self.a_offset > 0 and a_specs:
-            lead_end = min(total_rounds, a_specs[0].commit_start)
+        if self.a_offset > 0 and layer_a_specs:
+            lead_end = min(total_rounds, layer_a_specs[0].commit_start)
             if lead_end > 0:
-                b_specs.append(
+                layer_b_specs.append(
                     WindowSpec(
-                        window_id=wid,
+                        window_id=window_id,
                         start_round=0,
                         end_round=min(total_rounds, lead_end + self.buffer_rounds),
                         commit_start=0,
                         commit_end=lead_end,
                         kind="parallel_b",
-                        depends_on=(a_specs[0].window_id,),
+                        depends_on=(layer_a_specs[0].window_id,),
                         is_final=(lead_end >= total_rounds),
                     )
                 )
-                wid += 1
+                window_id += 1
 
-        # Layer B: seam windows filling [a_i.commit_end, a_{i+1}.commit_start)
-        for i, a_left in enumerate(a_specs):
-            seam_start = a_left.commit_end
+        # Layer B: seam windows filling [layer_a_left.commit_end, layer_a_right.commit_start)
+        for index, layer_a_left in enumerate(layer_a_specs):
+            seam_start = layer_a_left.commit_end
             if seam_start >= total_rounds:
                 break
-            a_right = a_specs[i + 1] if i + 1 < len(a_specs) else None
-            seam_end = a_right.commit_start if a_right is not None else total_rounds
+            layer_a_right = layer_a_specs[index + 1] if index + 1 < len(layer_a_specs) else None
+            seam_end = layer_a_right.commit_start if layer_a_right is not None else total_rounds
             if seam_end <= seam_start:
                 continue
-            b_s = max(0, seam_start - self.buffer_rounds)
-            b_e = min(total_rounds, seam_end + self.buffer_rounds)
-            deps = (
-                (a_left.window_id, a_right.window_id)
-                if a_right is not None
-                else (a_left.window_id,)
+            layer_b_start = max(0, seam_start - self.buffer_rounds)
+            layer_b_end = min(total_rounds, seam_end + self.buffer_rounds)
+            dependencies = (
+                (layer_a_left.window_id, layer_a_right.window_id)
+                if layer_a_right is not None
+                else (layer_a_left.window_id,)
             )
-            b_specs.append(
+            layer_b_specs.append(
                 WindowSpec(
-                    window_id=wid,
-                    start_round=b_s,
-                    end_round=b_e,
+                    window_id=window_id,
+                    start_round=layer_b_start,
+                    end_round=layer_b_end,
                     commit_start=seam_start,
                     commit_end=seam_end,
                     kind="parallel_b",
-                    depends_on=deps,
+                    depends_on=dependencies,
                     is_final=(seam_end >= total_rounds),
                 )
             )
-            wid += 1
+            window_id += 1
 
-        return a_specs + b_specs
+        return layer_a_specs + layer_b_specs
 
     def build_seam_redecode(
         self,
@@ -268,13 +270,13 @@ class ParallelWindow:
     ) -> WindowSpec:
         """Build a widened seam re-decode window when a parallel window has low confidence."""
         self.seam_redecodes += 1
-        pad = self.buffer_rounds if extra_buffer is None else extra_buffer
-        s = max(0, failed_window.start_round - pad)
-        e = min(total_rounds, failed_window.end_round + pad)
+        padding_rounds = self.buffer_rounds if extra_buffer is None else extra_buffer
+        start_round = max(0, failed_window.start_round - padding_rounds)
+        end_round = min(total_rounds, failed_window.end_round + padding_rounds)
         return WindowSpec(
             window_id=new_window_id,
-            start_round=s,
-            end_round=e,
+            start_round=start_round,
+            end_round=end_round,
             commit_start=failed_window.commit_start,
             commit_end=failed_window.commit_end,
             kind="seam_redecode",
@@ -336,19 +338,19 @@ class AdaptiveWindow:
 
     def observe_confidence(self, score: float, *, patch_id: object | None = None) -> int:
         """Update buffer depth for `patch_id` (isolated per patch) from confidence score."""
-        cur = self.buffer_for_patch(patch_id)
+        current_buffer_rounds = self.buffer_for_patch(patch_id)
         if score < self.low_confidence_threshold:
-            if cur < self.max_buffer:
-                cur += 1
+            if current_buffer_rounds < self.max_buffer:
+                current_buffer_rounds += 1
                 self.expansions += 1
         elif score > self.high_confidence_threshold:
-            if cur > self.min_buffer:
-                cur -= 1
+            if current_buffer_rounds > self.min_buffer:
+                current_buffer_rounds -= 1
                 self.contractions += 1
         if patch_id is not None:
-            self._patch_buffers[patch_id] = cur
-        self.current_buffer = cur
-        return cur
+            self._patch_buffers[patch_id] = current_buffer_rounds
+        self.current_buffer = current_buffer_rounds
+        return current_buffer_rounds
 
     def plan_windows(self, total_rounds: int) -> list[WindowSpec]:
         """Plan windows using the current adaptive `current_buffer` depth."""
@@ -366,16 +368,18 @@ class AdaptiveWindow:
         patch_id: object | None = None,
     ) -> WindowSpec:
         """Emit the next online adaptive window for `patch_id` starting at `commit_start`."""
-        buf = self.buffer_for_patch(patch_id)
-        end = min(total_rounds, commit_start + self.commit_rounds + buf)
-        is_final = end >= total_rounds
-        c_end = total_rounds if is_final else min(total_rounds, commit_start + self.commit_rounds)
+        buffer_rounds = self.buffer_for_patch(patch_id)
+        end_round = min(total_rounds, commit_start + self.commit_rounds + buffer_rounds)
+        is_final = end_round >= total_rounds
+        commit_end = (
+            total_rounds if is_final else min(total_rounds, commit_start + self.commit_rounds)
+        )
         return WindowSpec(
             window_id=window_id,
             start_round=commit_start,
-            end_round=end,
+            end_round=end_round,
             commit_start=commit_start,
-            commit_end=c_end,
+            commit_end=commit_end,
             kind="adaptive",
             depends_on=(window_id - 1,) if window_id > 0 else (),
             is_final=is_final,
@@ -423,19 +427,19 @@ class SpeculativeWindow:
 
     def plan_windows(self, total_rounds: int) -> list[WindowSpec]:
         """Plan windows tagged `kind='speculative'` without blocking dependencies."""
-        base = self._base.plan_windows(total_rounds)
+        base_specs = self._base.plan_windows(total_rounds)
         return [
             WindowSpec(
-                window_id=w.window_id,
-                start_round=w.start_round,
-                end_round=w.end_round,
-                commit_start=w.commit_start,
-                commit_end=w.commit_end,
+                window_id=spec.window_id,
+                start_round=spec.start_round,
+                end_round=spec.end_round,
+                commit_start=spec.commit_start,
+                commit_end=spec.commit_end,
                 kind="speculative",
                 depends_on=(),
-                is_final=w.is_final,
+                is_final=spec.is_final,
             )
-            for w in base
+            for spec in base_specs
         ]
 
 
@@ -475,15 +479,15 @@ class SpeculativeVerifier:
         unconfirmed_input: bool = False,
     ) -> None:
         """Register an in-flight speculative window."""
-        rec = SpeculativeRecord(
+        record = SpeculativeRecord(
             window_id=window_id,
             patch_id=patch_id,
             speculation_depth=speculation_depth,
-            predicted_boundary=tuple(int(x) for x in predicted_boundary),
+            predicted_boundary=tuple(int(value) for value in predicted_boundary),
             entangled_patches=tuple(entangled_patches),
             unconfirmed_input=unconfirmed_input,
         )
-        self._active[window_id] = rec
+        self._active[window_id] = record
         if unconfirmed_input:
             self.ui_window_count += 1
 
@@ -496,7 +500,7 @@ class SpeculativeVerifier:
     ) -> VerificationOutcome:
         """Verify window `window_id` and compute temporal/spatial blast radius."""
         self.total_verified += 1
-        rec = self._active.get(window_id)
+        record = self._active.get(window_id)
 
         def _no_restart(*, matched: bool) -> VerificationOutcome:
             return VerificationOutcome(
@@ -508,40 +512,44 @@ class SpeculativeVerifier:
                 unconfirmed_input_windows=self.ui_window_count,
             )
 
-        if rec is None:
+        if record is None:
             return _no_restart(matched=True)
-        actual = tuple(int(x) for x in actual_boundary)
-        if actual == rec.predicted_boundary:
-            rec.confirmed = True
+        actual = tuple(int(value) for value in actual_boundary)
+        if actual == record.predicted_boundary:
+            record.confirmed = True
             return _no_restart(matched=True)
 
         self.total_mismatches += 1
         if self.propagating_only_restart and not propagates:
-            rec.confirmed = True
+            record.confirmed = True
             return _no_restart(matched=False)
 
         # Propagating mis-speculation -> squash downstream windows in causal cone
-        downstream = [w for wid, w in self._active.items() if wid >= window_id and not w.confirmed]
-        patches: set[object] = {rec.patch_id, *rec.entangled_patches}
-        for w in downstream:
-            w.restarted = True
-            patches.add(w.patch_id)
-            patches.update(w.entangled_patches)
-        temporal = len(downstream)
-        spatial = len(patches)
+        downstream_records = [
+            active_record
+            for active_window_id, active_record in self._active.items()
+            if active_window_id >= window_id and not active_record.confirmed
+        ]
+        affected_patches: set[object] = {record.patch_id, *record.entangled_patches}
+        for downstream_record in downstream_records:
+            downstream_record.restarted = True
+            affected_patches.add(downstream_record.patch_id)
+            affected_patches.update(downstream_record.entangled_patches)
+        temporal_blast = len(downstream_records)
+        spatial_blast = len(affected_patches)
         self.total_restarts += 1
-        self.total_squashed_windows += temporal
-        if temporal > self.max_temporal_blast_radius:
-            self.max_temporal_blast_radius = temporal
-        if spatial > self.max_spatial_blast_radius:
-            self.max_spatial_blast_radius = spatial
+        self.total_squashed_windows += temporal_blast
+        if temporal_blast > self.max_temporal_blast_radius:
+            self.max_temporal_blast_radius = temporal_blast
+        if spatial_blast > self.max_spatial_blast_radius:
+            self.max_spatial_blast_radius = spatial_blast
 
         return VerificationOutcome(
             window_id=window_id,
             matched=False,
             restarted=True,
-            temporal_blast_radius=temporal,
-            spatial_blast_radius=spatial,
+            temporal_blast_radius=temporal_blast,
+            spatial_blast_radius=spatial_blast,
             unconfirmed_input_windows=self.ui_window_count,
         )
 
@@ -549,23 +557,25 @@ class SpeculativeVerifier:
 class NonBlockingSlidingWindow(SlidingWindow):
     """Non-blocking sliding window with asynchronous strong-tier reconciliation.
 
-    Decouples the sequential fast entry-tier (L1) sliding pipeline from slower
-    escalated strong-tier (L2) reconciliation:
-    - When L1 converges (including low-confidence soft escalations), L1 commits
-      provisional logical flips and propagates its provisional right seam so
-      window `k + 1` launches immediately without stalling on L2(`k`).
-    - When L1 suffers a non-converged hard abort (`converged=False` or timeout),
-      window `k + 1` waits for L2(`k`) to resolve the exact seam rather than
-      speculating past an empty abort boundary.
-    - When L2(`k`) completes, per-patch ordered reconciliation checks the seam
-      delta `A_final(k) XOR A_spec(k)` and repairs downstream windows according
-      to `repair_mode`:
+    Decouples the sequential fast entry-tier sliding pipeline from slower
+    escalated strong-tier reconciliation:
+    - When the entry tier converges (including low-confidence soft escalations),
+      it commits provisional logical flips and propagates its provisional right
+      seam so window `k + 1` launches immediately without stalling on downstream
+      reconciliation of window `k`.
+    - When the entry tier suffers a non-converged hard abort (`converged=False`
+      or timeout), window `k + 1` waits for the escalation tier to resolve the
+      exact seam rather than speculating past an empty abort boundary.
+    - When downstream reconciliation of window `k` completes, per-patch ordered
+      reconciliation checks the seam delta `A_final(k) XOR A_spec(k)` and
+      repairs downstream windows according to `repair_mode`:
       - `"causal_ripple"` (default): replays downstream windows on `replay_tier`
         (or `entry_tier` if None) whenever their input seam changed, escalating
-        to L2 only if the replayed decode itself escalates — matching synchronous
+        only if the replayed decode itself escalates — matching synchronous
         `SlidingWindow` bit-for-bit.
-      - `"strong_ripple"`: repairs downstream seam mismatches directly on L2.
-      - `"none"`: applies L2 logical flips without downstream seam repair.
+      - `"strong_ripple"`: repairs downstream seam mismatches directly on the
+        escalation tier.
+      - `"none"`: applies downstream logical flips without downstream seam repair.
     """
 
     def __init__(

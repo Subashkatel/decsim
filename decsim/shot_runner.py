@@ -33,7 +33,7 @@ from decsim.hierarchy import CommitStage
 from decsim.interfaces import BufferUnit, DecodeJob, TransferItem
 from decsim.observe.metrics import LatencyBreakdown
 from decsim.pauli_frame.frame import PauliFrame
-from decsim.pool import _buf_has_room
+from decsim.pool import _buffer_has_room
 from decsim.shot_state import (
     NonBlockingSlidingTotals,
     PatchRunState,
@@ -474,7 +474,7 @@ class ShotRunner:
         woke_patches: list[PatchRunState] = []
         seen_woke_ids: set[str] = set()
         for entry in self.stalled_rounds:
-            if not _buf_has_room(system.syndrome_buffer, entry.unit.size_bits):
+            if not _buffer_has_room(system.syndrome_buffer, entry.unit.size_bits):
                 remaining.append(entry)
                 continue
             admitted, buffer_ticks = system.retention.ingest(entry.unit, self.engine.now)
@@ -1177,7 +1177,9 @@ class ShotRunner:
                     if not admitted:
                         if getattr(
                             system.syndrome_buffer, "on_full", "drop"
-                        ) == "stall" and not _buf_has_room(system.syndrome_buffer, unit.size_bits):
+                        ) == "stall" and not _buffer_has_room(
+                            system.syndrome_buffer, unit.size_bits
+                        ):
                             self.stalled_rounds.append(
                                 StalledRound(
                                     patch_id=patch_id,
@@ -1235,9 +1237,9 @@ class ShotRunner:
                 "pinning footprint)."
             )
         stalled_tiers = {
-            tier_name: len(pool._stalled_q)
+            tier_name: len(pool._stalled_queue)
             for tier_name, pool in self.system.hierarchy.pools.items()
-            if pool._stalled_q
+            if pool._stalled_queue
         }
         if stalled_tiers:
             raise RuntimeError(

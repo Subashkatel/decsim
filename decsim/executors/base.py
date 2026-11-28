@@ -210,10 +210,10 @@ class WindowExecutor(ABC):
         system = self.runner.system
         system.hierarchy._emit_tier_done_events(
             system.observers,
-            shot_idx=self.runner.shot_index,
+            shot_index=self.runner.shot_index,
             tier_name=tier_name,
             job=job,
-            rec=execution_record,
+            execution_record=execution_record,
             flow_id=flow_id,
             flow_name=flow_name,
             extra_payload=extra_payload,

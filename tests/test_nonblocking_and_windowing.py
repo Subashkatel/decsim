@@ -547,7 +547,7 @@ def test_defect6_cancel_async_all_states_and_preempt_yield() -> None:
         invariants["busy_count"] = pool._busy_count
         invariants["recycled_len"] = len(pool._recycled_free)
         invariants["active_running_metas"] = sum(
-            1 for m in pool._async_meta.values() if m.unit_idx >= 0
+            1 for m in pool._async_meta.values() if m.unit_index >= 0
         )
 
     eng.schedule_at(us_to_ticks(9.5), _probe, label="probe_after_yield")

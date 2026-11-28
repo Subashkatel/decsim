@@ -59,7 +59,7 @@ from decsim.observe.metrics import (
     wilson_ci,
 )
 from decsim.pauli_frame.frame import PauliFrame
-from decsim.pool import _buf_has_room as _sys_buf_has_room
+from decsim.pool import _buffer_has_room as _sys_buf_has_room
 from decsim.qpu.qpu import QPU, SuperconductingQpu
 from decsim.schedulers.policies import MostCritical
 from decsim.shot_runner import ShotRunner
@@ -157,7 +157,7 @@ class System:
                         "Absorbing DoubleWindow(absorbing=True) does not support parallel "
                         f"race_group={_edge.race_group!r}; use DoubleWindow(absorbing=False)."
                     )
-                if self.hierarchy._adj.get(_edge.dst):
+                if self.hierarchy._outgoing_edges_by_tier.get(_edge.dst):
                     raise ValueError(
                         "Absorbing DoubleWindow(absorbing=True) does not support downstream "
                         f"edges leaving {_edge.dst!r} (3+ tiers); "
@@ -171,7 +171,9 @@ class System:
                     f"entry_tier {self.hierarchy.entry_tier!r}, got {len(entry_edges)}."
                 )
             for _edge in entry_edges:
-                if _edge.race_group is not None or self.hierarchy._adj.get(_edge.dst):
+                if _edge.race_group is not None or self.hierarchy._outgoing_edges_by_tier.get(
+                    _edge.dst
+                ):
                     raise ValueError(
                         "NonBlockingSlidingWindow supports 1- or 2-tier non-racing hierarchies; "
                         f"found downstream edges or race_group on {_edge.src!r}->{_edge.dst!r}."

@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from typing import Any, Literal
 
 from decsim.interfaces import BufferUnit, SyndromeBufferProtocol
-from decsim.pool import _buf_contains, _buf_release
+from decsim.pool import _buffer_contains, _buffer_release
 
 RetentionMode = Literal["pin_until_landed", "shadow_stream"]
 
@@ -21,7 +21,7 @@ class RoundRetention:
     """Reference-counted retention manager coordinating primary & shadow buffers.
 
     - `pin_until_landed`: keeps rounds pinned in `primary_buffer` until every
-      referencing window (including escalated L2/L3 windows) releases its hold.
+      referencing window (including escalated downstream windows) releases its hold.
     - `shadow_stream`: mirrors incoming rounds into `shadow_buffer` (e.g. host
       DRAM) so `primary_buffer` releases once ALL primary-tier holds finish
       (never prematurely evicting a round still pinned by an overlapping
@@ -63,31 +63,36 @@ class RoundRetention:
 
     def ingest(self, unit: BufferUnit, now: int) -> tuple[bool, int]:
         """Admit a round into primary (and shadow if `shadow_stream`)."""
-        ok, ready = self.primary_buffer.write(unit, now)
-        if not ok:
-            return False, ready
-        sid = unit.stream_id
-        self._key_stream[unit.unit_key] = sid
-        skeys = self._primary_stream_keys.setdefault(sid, set())
-        skeys.add(unit.unit_key)
-        occ = len(skeys)
-        if occ > self.peak_units_per_stream.get(sid, 0):
-            self.peak_units_per_stream[sid] = occ
-        if self.per_stream_capacity_units is not None and occ > self.per_stream_capacity_units:
+        admitted, ready_ticks = self.primary_buffer.write(unit, now)
+        if not admitted:
+            return False, ready_ticks
+        stream_id = unit.stream_id
+        self._key_stream[unit.unit_key] = stream_id
+        stream_keys = self._primary_stream_keys.setdefault(stream_id, set())
+        stream_keys.add(unit.unit_key)
+        occupancy_units = len(stream_keys)
+        if occupancy_units > self.peak_units_per_stream.get(stream_id, 0):
+            self.peak_units_per_stream[stream_id] = occupancy_units
+        if (
+            self.per_stream_capacity_units is not None
+            and occupancy_units > self.per_stream_capacity_units
+        ):
             self.per_stream_overflows += 1
-            self.overflow_events_per_stream[sid] = self.overflow_events_per_stream.get(sid, 0) + 1
+            self.overflow_events_per_stream[stream_id] = (
+                self.overflow_events_per_stream.get(stream_id, 0) + 1
+            )
         if self.mode == "shadow_stream" and self.shadow_buffer is not None:
-            s_ok, _ = self.shadow_buffer.write(unit, now)
-            if not s_ok:
+            shadow_admitted, _ = self.shadow_buffer.write(unit, now)
+            if not shadow_admitted:
                 self.shadow_drops += 1
-        return True, ready
+        return True, ready_ticks
 
     def _release_primary_tracking(self, key: tuple[Any, ...]) -> None:
-        sid = self._key_stream.pop(key, None)
-        if sid is not None:
-            skeys = self._primary_stream_keys.get(sid)
-            if skeys is not None:
-                skeys.discard(key)
+        stream_id = self._key_stream.pop(key, None)
+        if stream_id is not None:
+            stream_keys = self._primary_stream_keys.get(stream_id)
+            if stream_keys is not None:
+                stream_keys.discard(key)
 
     def pin(
         self,
@@ -112,32 +117,34 @@ class RoundRetention:
         """Release holds for `(holder_tier, window_id)`; free unreferenced rounds."""
         token = (holder_tier, window_id)
         is_primary_tier = self._is_primary(holder_tier)
-        freed = 0
+        freed_count = 0
         for key in keys:
             holders = self._holds.get(key)
             if holders is None:
                 continue
             holders.discard(token)
             if self.mode == "shadow_stream" and is_primary_tier:
-                has_primary_hold = any(self._is_primary(t) for t, _ in holders)
+                has_primary_hold = any(
+                    self._is_primary(holder_tier_name) for holder_tier_name, _ in holders
+                )
                 if not has_primary_hold:
                     self._release_primary_tracking(key)
-                    if _buf_contains(self.primary_buffer, key):
-                        _buf_release(self.primary_buffer, key, now)
-                        freed += 1
+                    if _buffer_contains(self.primary_buffer, key):
+                        _buffer_release(self.primary_buffer, key, now)
+                        freed_count += 1
                 if not holders:
                     self._holds.pop(key, None)
-                    if self.shadow_buffer is not None and _buf_contains(self.shadow_buffer, key):
-                        _buf_release(self.shadow_buffer, key, now)
+                    if self.shadow_buffer is not None and _buffer_contains(self.shadow_buffer, key):
+                        _buffer_release(self.shadow_buffer, key, now)
             elif not holders:
                 self._holds.pop(key, None)
                 self._release_primary_tracking(key)
-                if _buf_contains(self.primary_buffer, key):
-                    _buf_release(self.primary_buffer, key, now)
-                    freed += 1
-                if self.shadow_buffer is not None and _buf_contains(self.shadow_buffer, key):
-                    _buf_release(self.shadow_buffer, key, now)
-        return freed
+                if _buffer_contains(self.primary_buffer, key):
+                    _buffer_release(self.primary_buffer, key, now)
+                    freed_count += 1
+                if self.shadow_buffer is not None and _buffer_contains(self.shadow_buffer, key):
+                    _buffer_release(self.shadow_buffer, key, now)
+        return freed_count
 
     def active_hold_count(self, key: tuple[Any, ...]) -> int:
         """Number of active tier/window holds pinning `key`."""

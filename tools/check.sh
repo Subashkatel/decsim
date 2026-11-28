@@ -12,6 +12,7 @@ TARGETS=(decsim tools)
 ruff format --check "${TARGETS[@]}"
 ruff check "${TARGETS[@]}"
 python tools/check_uses_graph.py
+python tools/check_naming.py
 if command -v mypy >/dev/null 2>&1; then
     mypy decsim
 fi

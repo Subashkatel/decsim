@@ -204,13 +204,13 @@ def test_reliable_channel_stale_epoch_and_reset_gen() -> None:
     rc.send(
         TransferItem(item_id=100, flow_id="P0", arrival_ticks=0, size_bits=64),
         0,
-        lambda it, t, d: delivered.append(("shot0", it.item_id, d)),
+        lambda it, _t, d: delivered.append(("shot0", it.item_id, d)),
     )
     rc.reset_for_shot()
     rc.send(
         TransferItem(item_id=200, flow_id="P0", arrival_ticks=100, size_bits=64),
         100,
-        lambda it, t, d: delivered.append(("shot1", it.item_id, d)),
+        lambda it, _t, d: delivered.append(("shot1", it.item_id, d)),
     )
     eng.run()
     assert delivered == [("shot1", 200, False)]

@@ -175,6 +175,7 @@ def test_t_gate_stall_shifts_subsequent_rounds_without_double_charging() -> None
 
     class _Obs:
         def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
+            del data
             if kind == "window_complete":
                 emitted_at.append(tick)
 

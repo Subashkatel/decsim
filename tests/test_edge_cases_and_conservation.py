@@ -1071,11 +1071,11 @@ def test_find_min_servers_edge_cases() -> None:
     assert res_hi.feasible and res_hi.min_servers == 120
 
     with pytest.raises(ValueError, match="high"):
-        find_min_servers(lambda m: True, low=10, high=5)
+        find_min_servers(lambda _m: True, low=10, high=5)
     with pytest.raises(ValueError, match="length 2"):
-        find_min_servers(lambda m: (True,), low=1, high=4)  # type: ignore[arg-type,return-value]
+        find_min_servers(lambda _m: (True,), low=1, high=4)  # type: ignore[arg-type,return-value]
     with pytest.raises(TypeError, match="bool"):
-        find_min_servers(lambda m: 1, low=1, high=4)  # type: ignore[arg-type,return-value]
+        find_min_servers(lambda _m: 1, low=1, high=4)  # type: ignore[arg-type,return-value]
 
 
 def test_metrics_ndarray_and_inf_and_wilson_bounds() -> None:

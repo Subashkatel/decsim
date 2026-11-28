@@ -302,6 +302,7 @@ def test_defect3_ooo_l2_monotonic_reconciliation_timestamp() -> None:
         name = "match_seam_l2"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
+            del job
             return DecodeResult(
                 logical_flips=(0,),
                 physical_edges=None,
@@ -360,6 +361,7 @@ def test_defect4_parallel_executor_eager_primary_release_under_shadow_stream() -
         name = "esc_all_l1"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
+            del job
             return DecodeResult(
                 logical_flips=(0,),
                 physical_edges=None,
@@ -372,6 +374,7 @@ def test_defect4_parallel_executor_eager_primary_release_under_shadow_stream() -
         name = "slow_l2"
 
         def decode(self, job: DecodeJob) -> DecodeResult:
+            del job
             return DecodeResult(
                 logical_flips=(0,),
                 physical_edges=None,

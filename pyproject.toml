@@ -44,7 +44,7 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "D"]
+select = ["E", "F", "I", "B", "UP", "D", "N", "ARG"]
 ignore = [
     "D100", "D104", "D105", "D107", "D203", "D213",
     "D400", "D401", "D415",
@@ -54,6 +54,8 @@ ignore = [
 "tests/*" = ["D"]
 "tools/*" = ["D"]
 "examples/*" = ["D"]
+"decsim/links/presets.py" = ["N802"]
+"decsim/qpu/qpu.py" = ["N802"]
 
 [tool.mypy]
 python_version = "3.11"

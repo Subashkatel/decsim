@@ -172,7 +172,14 @@ def passes_of(chip: Chip, defects: np.ndarray) -> tuple[list[PairComparePass], n
         has_collided=np.zeros((entry_count, entry_count), dtype=bool),
     )
     passes: list[PairComparePass] = []
-    while True:
+    finite_b = boundary_reach[boundary_reach < _NO_BOUNDARY]
+    max_reach = int(np.max(finite_b)) if finite_b.size else 0
+    if pair_reach.size:
+        finite_p = pair_reach[pair_reach < _NO_BOUNDARY]
+        if finite_p.size:
+            max_reach = max(max_reach, int(np.max(finite_p)))
+    max_passes = max(entry_count + 2, max_reach + 2)
+    while len(passes) < max_passes:
         grows = stack.is_odd[stack.root] & ~stack.touches[stack.root]
         grown_count = int(np.count_nonzero(grows))
         root_steps = int(stack.depth.sum())
@@ -205,6 +212,7 @@ def passes_of(chip: Chip, defects: np.ndarray) -> tuple[list[PairComparePass], n
                 first_collision_count=len(firsts),
             )
         )
+    return passes, stack.root
 
 
 @dataclasses.dataclass(frozen=True)

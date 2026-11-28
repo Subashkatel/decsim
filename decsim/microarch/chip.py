@@ -623,7 +623,10 @@ class DecoderChip:
         mem_cost = self.memory.estimate_access(lit_addrs)
 
         # Stage 3: main compute core + decoupled timing model (respects core.timing.clock!)
-        core_res = self.core.decoder.decode(job)
+        if self.core.timing is not None and hasattr(self.core.timing, "time_call"):
+            core_res = self.core.timing.time_call(lambda: self.core.decoder.decode(job))
+        else:
+            core_res = self.core.decoder.decode(job)
         overlap_mem = False
         extra_wb_c = 0
         if self.core.timing is not None:

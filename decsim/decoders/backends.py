@@ -242,7 +242,6 @@ class CorrelatedPyMatchingDecoder:
     def __init__(self, *, seam_observable_mode: bool = False) -> None:
         self.seam_observable_mode = bool(seam_observable_mode)
         self._cache = _ModelLruCache()
-        self._seam_cache = _ModelLruCache()
         self._forced_fallback = PyMatchingDecoder()
 
     def _compile(
@@ -271,6 +270,18 @@ class CorrelatedPyMatchingDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("CorrelatedPyMatchingDecoder requires job.window_model")
+        if model.detector_count == 0 or model.fault_count == 0:
+            return DecodeResult(
+                logical_flips=tuple(0 for _ in range(model.observable_count)),
+                physical_edges=None
+                if self.seam_observable_mode
+                else np.zeros(model.fault_count, dtype=np.uint8),
+                converged=True,
+                forced_class_weight=0.0,
+                seam_flips={"left": frozenset(), "right": frozenset()}
+                if self.seam_observable_mode
+                else None,
+            )
         if job.forced_logical_class is not None:
             return self._forced_fallback.decode(job)
 
@@ -279,23 +290,23 @@ class CorrelatedPyMatchingDecoder:
             job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
         )
         use_custom_w = job.prior_weights is not None or has_overlay
-        eff_w = (
-            np.asarray(job.prior_weights, dtype=np.float64)
-            if job.prior_weights is not None
-            else model.apply_overlay(job.weight_overlay)
-        )
 
         if self.seam_observable_mode:
             if use_custom_w:
+                eff_w = (
+                    np.asarray(job.prior_weights, dtype=np.float64)
+                    if job.prior_weights is not None
+                    else model.apply_overlay(job.weight_overlay)
+                )
                 matcher, left_ids, right_ids = self._compile_seam(model, weights_override=eff_w)
             else:
-                cached_seam = self._seam_cache.get(model)
+                cached_seam = self._cache.get(model)
                 if cached_seam is None:
                     cached_seam = self._compile_seam(model)
-                    self._seam_cache.put(model, cached_seam)
+                    self._cache.put(model, cached_seam)
                 matcher, left_ids, right_ids = cached_seam
             try:
-                pred = matcher.decode(syn, enable_correlations=True)
+                pred, weight = matcher.decode(syn, return_weight=True, enable_correlations=True)
             except ValueError:
                 return DecodeResult(
                     logical_flips=tuple(0 for _ in range(model.observable_count)),
@@ -322,8 +333,14 @@ class CorrelatedPyMatchingDecoder:
                 logical_flips=flips,
                 physical_edges=None,
                 converged=True,
+                forced_class_weight=float(weight),
                 seam_flips={"left": left_set, "right": right_set},
             )
+        eff_w = (
+            np.asarray(job.prior_weights, dtype=np.float64)
+            if job.prior_weights is not None
+            else model.apply_overlay(job.weight_overlay)
+        )
         if use_custom_w:
             matcher = self._compile(model, weights_override=eff_w)
         else:
@@ -356,16 +373,68 @@ def _effective_channel_probs(model: WindowErrorModel, job: DecodeJob) -> np.ndar
     """Convert job.prior_weights or job.weight_overlay into channel probabilities."""
     if job.prior_weights is not None:
         w = np.clip(np.asarray(job.prior_weights, dtype=np.float64), -30.0, 30.0)
-        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 0.5)
+        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 1.0 - 1e-12)
     if job.weight_overlay is not None and (
         job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
     ):
         w = np.clip(model.apply_overlay(job.weight_overlay), -30.0, 30.0)
-        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 0.5)
+        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 1.0 - 1e-12)
     return None
 
 
-class BPOSDDecoder:
+def _empty_window_result(model: WindowErrorModel, syn: np.ndarray) -> DecodeResult:
+    """Return trivial DecodeResult for empty (0-detector or 0-fault) window models."""
+    return DecodeResult(
+        logical_flips=tuple(0 for _ in range(model.observable_count)),
+        physical_edges=np.zeros(model.fault_count, dtype=np.uint8),
+        converged=not bool(syn.any()),
+    )
+
+
+class _LdpcBpDecoderBase:
+    """Shared base for `ldpc`-backed BP+OSD and BP+LSD decoders."""
+
+    name = "ldpc_bp"
+
+    def __init__(self, *, max_iter: int, bp_method: str) -> None:
+        if max_iter <= 0:
+            raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+        self.max_iter = int(max_iter)
+        self.bp_method = str(bp_method)
+        self._cache = _ModelLruCache()
+
+    def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
+        raise NotImplementedError
+
+    def decode(self, job: DecodeJob) -> DecodeResult:
+        """Decode using lazy-imported `ldpc`, guarding 0-fault windows and checking H@e == s."""
+        model: WindowErrorModel | None = job.window_model
+        if model is None:
+            raise ValueError(f"{type(self).__name__} requires job.window_model")
+        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        if model.detector_count == 0 or model.fault_count == 0:
+            return _empty_window_result(model, syn)
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
+            dec = self._build(model, custom_probs.tolist())
+        else:
+            dec = self._cache.get(model)
+            if dec is None:
+                safe_priors = np.clip(model.priors, 1e-12, 1.0 - 1e-12).tolist()
+                dec = self._build(model, safe_priors)
+                self._cache.put(model, dec)
+        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
+        # In `ldpc >= 2`, `dec.converge` reflects BP-only convergence BEFORE OSD/LSD.
+        # Verify actual syndrome satisfaction H @ e == s (mod 2).
+        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
+        return DecodeResult(
+            logical_flips=_owned_flips(model, selected),
+            physical_edges=selected,
+            converged=not bool(residual.any()),
+        )
+
+
+class BPOSDDecoder(_LdpcBpDecoderBase):
     """Belief Propagation + Ordered Statistics Decoding via `ldpc` (Panteleev 1904.02703)."""
 
     name = "bp_osd"
@@ -378,56 +447,30 @@ class BPOSDDecoder:
         osd_method: str = "osd_cs",
         osd_order: int = 2,
     ) -> None:
-        self.max_iter = max_iter
-        self.bp_method = bp_method
-        self.osd_method = osd_method
-        self.osd_order = osd_order
-        self._cache = _ModelLruCache()
+        if osd_order < 0:
+            raise ValueError(f"osd_order must be >= 0, got {osd_order!r}")
+        super().__init__(max_iter=max_iter, bp_method=bp_method)
+        self.osd_method = str(osd_method)
+        self.osd_order = int(osd_order)
 
-    def decode(self, job: DecodeJob) -> DecodeResult:
-        """Decode using lazy-imported `ldpc.BpOsdDecoder`, honoring overlays & priors."""
-        model: WindowErrorModel | None = job.window_model
-        if model is None:
-            raise ValueError("BPOSDDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
-        custom_probs = _effective_channel_probs(model, job)
-        if custom_probs is not None:
+    def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
+        try:
             ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
-            dec = ldpc_mod.BpOsdDecoder(
-                model.check_matrix,
-                error_channel=custom_probs.tolist(),
-                max_iter=self.max_iter,
-                bp_method=self.bp_method,
-                osd_method=self.osd_method,
-                osd_order=self.osd_order,
-            )
-        else:
-            dec = self._cache.get(model)
-            if dec is None:
-                ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
-                dec = ldpc_mod.BpOsdDecoder(
-                    model.check_matrix,
-                    error_channel=model.priors.tolist(),
-                    max_iter=self.max_iter,
-                    bp_method=self.bp_method,
-                    osd_method=self.osd_method,
-                    osd_order=self.osd_order,
-                )
-                self._cache.put(model, dec)
-        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
-        # In `ldpc >= 2`, `dec.converge` reflects BP-only convergence BEFORE OSD.
-        # Verify actual syndrome satisfaction H @ e == s (mod 2) so valid OSD solutions
-        # are never silently discarded by DecodeHierarchy!
-        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
-        converged = not bool(residual.any())
-        return DecodeResult(
-            logical_flips=_owned_flips(model, selected),
-            physical_edges=selected,
-            converged=converged,
+        except ImportError as exc:
+            raise ImportError(
+                "BPOSDDecoder requires optional `ldpc>=2.0` (`pip install '.[ldpc]'`)"
+            ) from exc
+        return ldpc_mod.BpOsdDecoder(
+            model.check_matrix,
+            error_channel=error_channel,
+            max_iter=self.max_iter,
+            bp_method=self.bp_method,
+            osd_method=self.osd_method,
+            osd_order=self.osd_order,
         )
 
 
-class BPLSDDecoder:
+class BPLSDDecoder(_LdpcBpDecoderBase):
     """Belief Propagation + Localized Statistics Decoding via `ldpc` (Hillmann 2406.18655)."""
 
     name = "bp_lsd"
@@ -441,12 +484,14 @@ class BPLSDDecoder:
         lsd_method: str = "lsd_cs",
         lsd_order: int = 0,
     ) -> None:
-        self.max_iter = int(max_iter)
-        self.bp_method = str(bp_method)
+        if lsd_order < 0:
+            raise ValueError(f"lsd_order must be >= 0, got {lsd_order!r}")
+        if ms_scaling_factor < 0.0:
+            raise ValueError(f"ms_scaling_factor must be >= 0, got {ms_scaling_factor!r}")
+        super().__init__(max_iter=max_iter, bp_method=bp_method)
         self.ms_scaling_factor = float(ms_scaling_factor)
         self.lsd_method = str(lsd_method)
         self.lsd_order = int(lsd_order)
-        self._cache = _ModelLruCache()
 
     def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
         try:
@@ -463,29 +508,6 @@ class BPLSDDecoder:
             ms_scaling_factor=self.ms_scaling_factor,
             lsd_method=self.lsd_method,
             lsd_order=self.lsd_order,
-        )
-
-    def decode(self, job: DecodeJob) -> DecodeResult:
-        """Decode using lazy-imported `ldpc.bplsd_decoder.BpLsdDecoder`."""
-        model: WindowErrorModel | None = job.window_model
-        if model is None:
-            raise ValueError("BPLSDDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
-        custom_probs = _effective_channel_probs(model, job)
-        if custom_probs is not None:
-            dec = self._build(model, custom_probs.tolist())
-        else:
-            dec = self._cache.get(model)
-            if dec is None:
-                dec = self._build(model, model.priors.tolist())
-                self._cache.put(model, dec)
-        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
-        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
-        converged = not bool(residual.any())
-        return DecodeResult(
-            logical_flips=_owned_flips(model, selected),
-            physical_edges=selected,
-            converged=converged,
         )
 
 
@@ -505,6 +527,8 @@ class BeliefMatchingDecoder:
         if model is None:
             raise ValueError("BeliefMatchingDecoder requires job.window_model")
         syn = np.asarray(job.syndrome, dtype=np.uint8)
+        if model.detector_count == 0 or model.fault_count == 0:
+            return _empty_window_result(model, syn)
         custom_probs = _effective_channel_probs(model, job)
         if custom_probs is not None:
             bp_mod = importlib.import_module("ldpc.bp_decoder")
@@ -520,7 +544,7 @@ class BeliefMatchingDecoder:
                 bp_mod = importlib.import_module("ldpc.bp_decoder")
                 bp = bp_mod.BpDecoder(
                     model.check_matrix,
-                    error_channel=model.priors.tolist(),
+                    error_channel=np.clip(model.priors, 1e-12, 1.0 - 1e-12).tolist(),
                     max_iter=self.max_bp_iters,
                     bp_method="minimum_sum",
                 )
@@ -584,15 +608,11 @@ class RelayBPDecoder:
         if model is None:
             raise ValueError("RelayBPDecoder requires job.window_model")
         syn = np.asarray(job.syndrome, dtype=np.uint8) & np.uint8(1)
-        use_custom = job.weight_overlay is not None or job.prior_weights is not None
-        if use_custom:
-            w = (
-                np.asarray(job.prior_weights, dtype=np.float64)
-                if job.prior_weights is not None
-                else model.apply_overlay(job.weight_overlay)
-            )
-            priors = 1.0 / (1.0 + np.exp(np.clip(w, -30.0, 30.0)))
-            dec = self._build_decoder(rb, model, priors)
+        if model.detector_count == 0 or model.fault_count == 0:
+            return _empty_window_result(model, syn)
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
+            dec = self._build_decoder(rb, model, custom_probs)
         else:
             dec = self._cache.get(model)
             if dec is None:
@@ -646,16 +666,13 @@ class TesseractDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("TesseractDecoder requires job.window_model")
-        use_custom = job.weight_overlay is not None or job.prior_weights is not None
-        if use_custom:
-            w = (
-                np.asarray(job.prior_weights, dtype=np.float64)
-                if job.prior_weights is not None
-                else model.apply_overlay(job.weight_overlay)
-            )
-            priors = 1.0 / (1.0 + np.exp(np.clip(w, -30.0, 30.0)))
+        syn = np.asarray(job.syndrome, dtype=bool)
+        if model.detector_count == 0 or model.fault_count == 0:
+            return _empty_window_result(model, syn)
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
             cfg = td.TesseractConfig(
-                dem=self._compile_dem(model, priors),
+                dem=self._compile_dem(model, custom_probs),
                 det_beam=self.det_beam,
                 pqlimit=self.pqlimit,
             )
@@ -670,7 +687,6 @@ class TesseractDecoder:
                 )
                 dec = cfg.compile_decoder()
                 self._cache.put(model, dec)
-        syn = np.asarray(job.syndrome, dtype=bool)
         raw = dec.decode(syn)
         if isinstance(raw, (int, np.integer)):
             pred_mask = int(raw)

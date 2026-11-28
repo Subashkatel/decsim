@@ -16,6 +16,8 @@ def wilson_ci(successes: int, trials: int, *, z: float = 1.959963984540054) -> t
     """Wilson score 95% confidence interval for a binomial proportion."""
     if trials <= 0:
         return (0.0, 1.0)
+    if successes < 0 or successes > trials:
+        raise ValueError(f"successes ({successes}) must lie in [0, {trials}]")
     p = successes / trials
     z2 = z * z
     denom = 1.0 + z2 / trials
@@ -52,7 +54,9 @@ def mcnemar_exact_pvalue(b: int, c: int) -> float:
 
 def summarize_reaction_times(samples_us: Sequence[float]) -> dict[str, Any]:
     """Compute standardized reaction-time summary percentiles for `samples_us`."""
-    if not samples_us:
+    arr = np.asarray(samples_us, dtype=np.float64).ravel()
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
         return {
             "count": 0,
             "mean_us": 0.0,
@@ -62,15 +66,14 @@ def summarize_reaction_times(samples_us: Sequence[float]) -> dict[str, Any]:
             "p999_us": 0.0,
             "max_us": 0.0,
         }
-    arr = np.asarray(samples_us, dtype=np.float64)
     return {
-        "count": int(arr.size),
-        "mean_us": float(arr.mean()),
-        "p50_us": float(np.percentile(arr, 50.0)),
-        "p95_us": float(np.percentile(arr, 95.0)),
-        "p99_us": float(np.percentile(arr, 99.0)),
-        "p999_us": float(np.percentile(arr, 99.9)),
-        "max_us": float(arr.max()),
+        "count": int(finite.size),
+        "mean_us": float(finite.mean()),
+        "p50_us": float(np.percentile(finite, 50.0)),
+        "p95_us": float(np.percentile(finite, 95.0)),
+        "p99_us": float(np.percentile(finite, 99.0)),
+        "p999_us": float(np.percentile(finite, 99.9)),
+        "max_us": float(finite.max()),
     }
 
 
@@ -400,6 +403,8 @@ def compute_latency_histogram(samples_us: Sequence[float]) -> dict[str, int]:
     bins: dict[str, int] = {}
     for x in samples_us:
         fx = float(x)
+        if not math.isfinite(fx):
+            continue
         if fx <= 0.0:
             key = "zero"
         else:
@@ -469,13 +474,14 @@ def quantiles_from_histogram(
 
 def compute_ccdf_quantiles(samples_us: Sequence[float]) -> dict[str, float]:
     """Compute compact log-spaced latency quantiles for tail CCDF plots."""
-    if not samples_us:
+    arr = np.asarray(samples_us, dtype=np.float64).ravel()
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
         return {}
-    arr = np.asarray(samples_us, dtype=np.float64)
     pcts = (50.0, 75.0, 90.0, 95.0, 98.0, 99.0, 99.5, 99.9, 99.95, 99.99)
-    vals = np.percentile(arr, pcts)
+    vals = np.percentile(finite, pcts)
     out = {f"{p:g}": float(v) for p, v in zip(pcts, vals, strict=True)}
-    out["100"] = float(np.max(arr))
+    out["100"] = float(np.max(finite))
     return out
 
 
@@ -500,15 +506,16 @@ def compute_latency_summary(
     breakdowns: Sequence[LatencyBreakdown],
 ) -> tuple[float, float, float, float, float, LatencyBreakdown, LatencyBreakdown]:
     """Compute mean/p50/p99/p999/max plus overall and conditional-p99 Eq. 1 breakdowns."""
-    if not samples_us:
+    arr = np.asarray(samples_us, dtype=np.float64).ravel()
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
         zero = LatencyBreakdown()
         return (0.0, 0.0, 0.0, 0.0, 0.0, zero, zero)
-    arr = np.asarray(samples_us, dtype=np.float64)
-    mean_v = float(np.mean(arr))
-    p50_v = float(np.percentile(arr, 50))
-    p99_v = float(np.percentile(arr, 99))
-    p999_v = float(np.percentile(arr, 99.9))
-    max_v = float(np.max(arr))
+    mean_v = float(np.mean(finite))
+    p50_v = float(np.percentile(finite, 50))
+    p99_v = float(np.percentile(finite, 99))
+    p999_v = float(np.percentile(finite, 99.9))
+    max_v = float(np.max(finite))
 
     def _avg_bd(items: Sequence[LatencyBreakdown]) -> LatencyBreakdown:
         if not items:

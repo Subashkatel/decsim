@@ -10,11 +10,19 @@ Implements:
 from __future__ import annotations
 
 import math
+import zlib
 from collections.abc import Callable
 
 from decsim.engine import TICKS_PER_SEC, Engine, ns_to_ticks
 from decsim.interfaces import TransferItem
 from decsim.links.channels import LinkStats
+
+
+def _deterministic_flow_coord(flow_id: str | int, width: int, height: int) -> tuple[int, int]:
+    """Deterministically map `flow_id` onto a 2D `(x, y)` coordinate across processes."""
+    n = width * height
+    idx = (flow_id if isinstance(flow_id, int) else zlib.crc32(flow_id.encode("utf-8"))) % n
+    return (idx % width, idx // width)
 
 
 class Mesh2DFabric:
@@ -113,11 +121,7 @@ class Mesh2DFabric:
         self.send_routed(item, src, (0, 0), now, on_delivered)
 
     def _coord_for_flow(self, flow_id: str | int) -> tuple[int, int]:
-        if isinstance(flow_id, int):
-            idx = flow_id % (self.width * self.height)
-        else:
-            idx = abs(hash(flow_id)) % (self.width * self.height)
-        return (idx % self.width, idx // self.width)
+        return _deterministic_flow_coord(flow_id, self.width, self.height)
 
 
 class DeconetTreeGridFabric:
@@ -232,9 +236,5 @@ class DeconetTreeGridFabric:
         on_delivered: Callable[[TransferItem, int, bool], None],
     ) -> None:
         """LinkModel adapter routing from `flow_id` to root (0, 0)."""
-        if isinstance(item.flow_id, int):
-            idx = item.flow_id % (self.width * self.height)
-        else:
-            idx = abs(hash(item.flow_id)) % (self.width * self.height)
-        src = (idx % self.width, idx // self.width)
+        src = _deterministic_flow_coord(item.flow_id, self.width, self.height)
         self.send_routed(item, src, (0, 0), now, on_delivered)

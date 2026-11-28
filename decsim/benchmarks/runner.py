@@ -212,10 +212,16 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
     else:
         ler_pr = _ler_per_round_from_rate(ler, first.rounds)
 
-    w_sum = float(max(1, total_wins))
+    if total_wins > 0:
+        w_sum = float(total_wins)
 
-    def _wavg(getter: Callable[[ShotReport], float]) -> float:
-        return sum(getter(r) * max(1, r.total_windows) for r in reports) / w_sum
+        def _wavg(getter: Callable[[ShotReport], float]) -> float:
+            return sum(getter(r) * r.total_windows for r in reports) / w_sum
+    else:
+        n_rep = float(len(reports))
+
+        def _wavg(getter: Callable[[ShotReport], float]) -> float:
+            return sum(getter(r) for r in reports) / n_rep
 
     def _merge_bd(attr: str) -> LatencyBreakdown:
         return LatencyBreakdown(
@@ -578,6 +584,11 @@ def collect_streaming(
                     if max_errors is not None and done_errs >= max_errors:
                         break
 
+            if not batches:
+                raise ValueError(
+                    f"collect_streaming produced 0 batches for task {task.name!r} "
+                    f"(shots={task.shots}, max_errors={max_errors})"
+                )
             results[task.name] = merge_shot_reports(batches)
     return results
 

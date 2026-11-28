@@ -206,16 +206,22 @@ class SyndromeBuffer:
                 self.stats.writes_dropped += 1
                 return False, now
             if self.on_full == "spill":
-                self.stats.writes_spilled += 1
-                self.stats.total_spill_ticks += self.spill_latency_ticks
                 if self.spill_target is not None:
                     ok, ready = self.spill_target.write(unit, now + self.spill_latency_ticks)
+                    if ok:
+                        self.stats.writes_spilled += 1
+                        self.stats.total_spill_ticks += self.spill_latency_ticks
                     return ok, ready
+                self.stats.writes_spilled += 1
+                self.stats.total_spill_ticks += self.spill_latency_ticks
                 return True, now + self.spill_latency_ticks
             # "stall" backpressure: caller must wait until space is freed
             self.stats.writes_stalled += 1
             return False, now
 
+        prev = self._entries.get(unit.unit_key)
+        if prev is not None:
+            self._used_bits = max(0, self._used_bits - prev[0].size_bits)
         self._entries[unit.unit_key] = (unit, now)
         self._used_bits += unit.size_bits
         self.stats.writes_admitted += 1
@@ -474,6 +480,13 @@ class RegionBuffer(SyndromeBuffer):
         ser = int(round((size_bits / self.dram_bandwidth_bps) * TICKS_PER_SEC))
         return self.dram_base_latency_ticks + ser
 
+    def _untrack_region_bits(self, unit_key: tuple[Any, ...], bits: int) -> None:
+        if unit_key in self._spilled_keys:
+            self._spilled_keys.remove(unit_key)
+            self._dram_used_bits = max(0, self._dram_used_bits - bits)
+        else:
+            self._sram_used_bits = max(0, self._sram_used_bits - bits)
+
     def write(
         self,
         unit: BufferUnit,
@@ -482,9 +495,12 @@ class RegionBuffer(SyndromeBuffer):
         reservation_id: int | None = None,
     ) -> tuple[bool, int]:
         """Store region in on-chip SRAM if it fits, else spill to DRAM."""
+        prev = self._entries.get(unit.unit_key)
         ok, base_ready = super().write(unit, now, reservation_id=reservation_id)
         if not ok:
             return False, base_ready
+        if prev is not None:
+            self._untrack_region_bits(unit.unit_key, prev[0].size_bits)
         if self._sram_used_bits + unit.size_bits <= self.sram_capacity_bits:
             self._sram_used_bits += unit.size_bits
             return True, base_ready
@@ -495,6 +511,14 @@ class RegionBuffer(SyndromeBuffer):
         spill_ticks = self._dram_transfer_ticks(unit.size_bits)
         self.stats.total_spill_ticks += spill_ticks
         return True, base_ready + spill_ticks
+
+    def dequeue_check(self, unit_key: tuple[Any, ...], now: int) -> tuple[bool, int]:
+        """Keep SRAM/DRAM footprint accounting consistent when AQM drops on dequeue."""
+        prev = self._entries.get(unit_key)
+        dropped, ready = super().dequeue_check(unit_key, now)
+        if dropped and prev is not None:
+            self._untrack_region_bits(unit_key, prev[0].size_bits)
+        return dropped, ready
 
     def read(self, keys: Sequence[tuple[Any, ...]], now: int) -> int:
         """Charge DRAM fetch latency for any spilled region in `keys`."""
@@ -519,10 +543,5 @@ class RegionBuffer(SyndromeBuffer):
         """Free SRAM or DRAM footprint for `unit_key`."""
         entry = self._entries.get(unit_key)
         if entry is not None:
-            bits = entry[0].size_bits
-            if unit_key in self._spilled_keys:
-                self._spilled_keys.remove(unit_key)
-                self._dram_used_bits = max(0, self._dram_used_bits - bits)
-            else:
-                self._sram_used_bits = max(0, self._sram_used_bits - bits)
+            self._untrack_region_bits(unit_key, entry[0].size_bits)
         super().release(unit_key, now=now, notify_aqm=notify_aqm)

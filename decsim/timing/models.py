@@ -420,11 +420,11 @@ class MeasuredHostTiming:
 
     def time_call(self, fn: Callable[[], DecodeResult]) -> DecodeResult:
         """Invoke `fn`, record both thread CPU ns and wall-clock ns, and return result."""
-        t0_cpu = time.thread_time_ns()
         t0_wall = time.perf_counter_ns()
+        t0_cpu = time.thread_time_ns()
         res = fn()
-        t1_wall = time.perf_counter_ns()
         t1_cpu = time.thread_time_ns()
+        t1_wall = time.perf_counter_ns()
         self.last_thread_cputime_ns = float(max(0, t1_cpu - t0_cpu))
         self.last_wall_ns = float(max(0, t1_wall - t0_wall))
         self._last_ns = (
@@ -491,6 +491,18 @@ class EmpiricalDistributionTiming:
         self.clock = clock
         self.evidence = evidence
 
+    def __copy__(self) -> EmpiricalDistributionTiming:
+        clone = EmpiricalDistributionTiming.__new__(EmpiricalDistributionTiming)
+        clone._distributions = self._distributions
+        clone.key_fn = self.key_fn
+        clone.default_us = self.default_us
+        clone.scale = self.scale
+        clone._seed = self._seed
+        clone._rng = np.random.default_rng(self._seed)
+        clone.clock = self.clock
+        clone.evidence = self.evidence
+        return clone
+
     def reset_stats(self) -> None:
         """Reseed the deterministic sampling RNG for reproducible runs."""
         self._rng = np.random.default_rng(self._seed)
@@ -501,7 +513,7 @@ class EmpiricalDistributionTiming:
         if "timing_key" in job.metadata:
             return job.metadata["timing_key"]
         if "geometry" in job.metadata:
-            esc = bool(job.metadata.get("escalated", result.escalated))
+            esc = bool(result.escalated or job.metadata.get("escalated", False))
             return (job.metadata["geometry"], esc)
         return (job.num_rounds, bool(result.escalated))
 

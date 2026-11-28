@@ -254,7 +254,7 @@ def find_min_servers(
     evaluate_fn: Callable[[int], bool | tuple[bool, Any]],
     *,
     low: int = 1,
-    high: int = 64,
+    high: int | None = None,
     max_high: int = 1_048_576,
     auto_expand: bool = True,
 ) -> MinServersResult:
@@ -266,10 +266,13 @@ def find_min_servers(
     """
     if low < 1:
         raise ValueError(f"low must be >= 1, got {low!r}")
-    if high < low:
-        high = low
-    if max_high < high:
-        raise ValueError(f"max_high ({max_high}) must be >= high ({high})")
+    if max_high < low:
+        raise ValueError(f"max_high ({max_high}) must be >= low ({low})")
+    resolved_high = min(64, max_high) if high is None else int(high)
+    if resolved_high < low:
+        raise ValueError(f"high ({resolved_high}) must be >= low ({low})")
+    if auto_expand and max_high < resolved_high:
+        raise ValueError(f"max_high ({max_high}) must be >= high ({resolved_high})")
 
     cache: dict[int, tuple[bool, Any]] = {}
 
@@ -277,16 +280,22 @@ def find_min_servers(
         cached = cache.get(m)
         if cached is not None:
             return cached
-        raw = evaluate_fn(m)
+        raw: Any = evaluate_fn(m)
         if isinstance(raw, tuple):
+            if len(raw) != 2:
+                raise ValueError(f"evaluate_fn tuple return must have length 2, got {len(raw)}")
             ok, metric = bool(raw[0]), raw[1]
-        else:
+        elif isinstance(raw, bool) or type(raw).__name__ == "bool_":
             ok, metric = bool(raw), None
+        else:
+            raise TypeError(
+                f"evaluate_fn must return bool or (bool, metric), got {type(raw).__name__!r}"
+            )
         cache[m] = (ok, metric)
         return ok, metric
 
     lo = int(low)
-    hi = int(high)
+    hi = resolved_high
 
     ok_lo, met_lo = _eval(lo)
     if ok_lo:

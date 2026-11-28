@@ -539,8 +539,8 @@ class ReliableChannel:
                 self._expected_rx_psn = from_psn + 1
             self.stats.packets_dropped += 1
             head[3](head[0], now, True)
-            self._drain_send_queue(now)
-            # Resend remaining in-flight peers (dropped OOO at rx) without burning their retries
+            # Resend ONLY already-in-flight peers BEFORE draining new send-queue items
+            # so newly drained packets are not double-transmitted on the wire.
             if self._in_flight:
                 self._rtx_epoch += 1
                 ep = self._rtx_epoch
@@ -550,6 +550,7 @@ class ReliableChannel:
                     self._in_flight[p][4] = ep
                     self._send_wire_copy(p, now, ep)
                 self._schedule_timeout(rem[0], now, ep)
+            self._drain_send_queue(now)
             return
 
         head[2] -= 1

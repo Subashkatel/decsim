@@ -74,17 +74,24 @@ class Workload:
         """Build a zero-Stim timing/queueing trace `Workload` driven through real `System`."""
         if num_patches <= 0:
             raise ValueError(f"num_patches must be >= 1, got {num_patches!r}")
-        if start_offsets_ticks is not None and len(start_offsets_ticks) != num_patches:
-            raise ValueError(
-                f"start_offsets_ticks len ({len(start_offsets_ticks)}) != {num_patches}"
-            )
+        if start_offsets_ticks is not None:
+            if len(start_offsets_ticks) != num_patches:
+                raise ValueError(
+                    f"start_offsets_ticks len ({len(start_offsets_ticks)}) != {num_patches}"
+                )
+            if any(int(t) < 0 for t in start_offsets_ticks):
+                raise ValueError("start_offsets_ticks entries must be >= 0")
         cat = TimingCatalog(
             round_count=total_rounds,
             distance=distance,
             bits_per_round=bits_per_round,
             batch_timing_rounds=batch_timing_rounds,
         )
-        barriers = tuple(int(r) for r in t_barrier_rounds)
+        barriers = tuple(sorted({int(r) for r in t_barrier_rounds}))
+        if any(r < 0 or r >= total_rounds for r in barriers):
+            raise ValueError(
+                f"t_barrier_rounds must lie in [0, {total_rounds}), got {t_barrier_rounds!r}"
+            )
         patches = tuple(
             PatchStream(
                 patch_id=f"P{i}",

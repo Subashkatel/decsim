@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -12,6 +12,7 @@ from decsim.dem.model import WindowErrorModel
 from decsim.hierarchy import TierEdge
 from decsim.interfaces import DecodeJob, DecodeResult, TransferItem
 from decsim.observe.metrics import LatencyBreakdown
+from decsim.pool import TierExecutionRecord
 from decsim.shot_state import PatchRunState
 from decsim.windows.schemes import WindowSpec
 from decsim.workloads.workloads import PatchStream
@@ -21,13 +22,32 @@ if TYPE_CHECKING:
 
 __all__ = [
     "WindowExecutor",
+    "WindowTimingCtx",
     "_apply_result_seam",
     "_dets_with_seam",
     "_extract_result_seam",
+    "_extract_right_seam",
     "_job_size_bits",
+    "_release_link_credit",
     "_require_physical_edges",
     "_send_via_edge_link",
 ]
+
+
+class WindowTimingCtx(NamedTuple):
+    """Per-window timing & retention context returned by `ShotRunner.prepare_window_timing`."""
+
+    last_r: int
+    t_window_arr: int
+    dep_wait_ticks: int
+    r_keys: list[Any]
+    deadline: int | None
+
+
+def _release_link_credit(link: Any, now: int) -> None:
+    """Release one flow-control credit on `link` if supported."""
+    if link is not None and hasattr(link, "release_credit"):
+        link.release_credit(now, 1)
 
 
 def _require_physical_edges(
@@ -72,6 +92,22 @@ def _extract_result_seam(
     if res.physical_edges is not None:
         return wm.extract_seam_flips(res.physical_edges)
     return {"left": frozenset(), "right": frozenset()}
+
+
+def _extract_right_seam(
+    tier_name: str,
+    spec: WindowSpec,
+    total_rounds: int,
+    wm: WindowErrorModel,
+    res: DecodeResult,
+    *,
+    dropped: bool = False,
+) -> frozenset[int]:
+    """Validate and extract right-seam flips for non-final windows (empty on final window)."""
+    if spec.commit_end >= total_rounds:
+        return frozenset()
+    _require_physical_edges(tier_name, spec.window_id, res, dropped=dropped)
+    return _extract_result_seam(wm, res, dropped=dropped)["right"]
 
 
 def _apply_result_seam(
@@ -149,10 +185,52 @@ def _send_via_edge_link(
 class WindowExecutor(ABC):
     """Strategy interface encapsulating one windowing mode's lifecycle."""
 
-    use_seam_prop: bool = True
-
     def __init__(self, runner: ShotRunner) -> None:
         self.runner = runner
+
+    def emit_tier_done(
+        self,
+        tier_name: str,
+        job: DecodeJob,
+        rec: TierExecutionRecord,
+        *,
+        flow_id: str,
+        flow_name: str,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Forward a tier execution record to system observers."""
+        sys_inst = self.runner.system
+        sys_inst.hierarchy._emit_tier_done_events(
+            sys_inst.observers,
+            shot_idx=self.runner.shot_idx,
+            tier_name=tier_name,
+            job=job,
+            rec=rec,
+            flow_id=flow_id,
+            flow_name=flow_name,
+            extra_payload=extra_payload,
+        )
+
+    def offload_primary_pins_if_shadow(
+        self,
+        st: PatchRunState,
+        wid: int,
+        r_keys: list[Any],
+        now: int,
+        *,
+        dst_tier: str | None = None,
+    ) -> str | None:
+        """Under `shadow_stream`, hand off escalated pins from primary to downstream tier."""
+        sys_inst = self.runner.system
+        if sys_inst.retention.mode != "shadow_stream" or not r_keys:
+            return None
+        entry_tier = sys_inst.hierarchy.entry_tier
+        target = dst_tier or next(
+            (e.dst for e in sys_inst.hierarchy.edges if e.src == entry_tier), "shadow"
+        )
+        self.runner.pin_retention(st, wid, r_keys, holder_tier=target, now=now)
+        self.runner.release_retention(st, wid, r_keys, holder_tier=entry_tier, now=now)
+        return target
 
     def init_patch_plans(self, patch: PatchStream) -> list[WindowSpec]:
         """Build initial `WindowSpec` list for `patch`."""

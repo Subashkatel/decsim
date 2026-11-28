@@ -88,6 +88,8 @@ class HeldDoubleWindow:
     was_probed: bool
     retention_holder_tier: str = ""
     launched: bool = False
+    merged_l1_queue_ticks: int = 0
+    merged_l1_decode_ticks: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -106,6 +108,7 @@ class SpeculativePatchState:
 
     verifier: SpeculativeVerifier
     spec_gen: dict[int, int] = dataclasses.field(default_factory=dict)
+    window_pin_holder: dict[int, str] = dataclasses.field(default_factory=dict)
     spec_applied_seam: dict[
         int, tuple[WindowErrorModel, np.ndarray | dict[str, frozenset[int]]]
     ] = dataclasses.field(default_factory=dict)
@@ -130,18 +133,21 @@ class NonBlockingSlidingPatchState:
     final_seam_out: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
     spec_flips: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     spec_escalated: dict[int, bool] = dataclasses.field(default_factory=dict)
+    spec_was_probed: dict[int, bool] = dataclasses.field(default_factory=dict)
     spec_dropped: dict[int, bool] = dataclasses.field(default_factory=dict)
     spec_l1_rec: dict[int, TierExecutionRecord] = dataclasses.field(default_factory=dict)
     spec_timing: dict[int, tuple[int, int, list[Any], int | None]] = dataclasses.field(
         default_factory=dict
     )
+    spec_replay_queue_ticks: dict[int, int] = dataclasses.field(default_factory=dict)
+    spec_replay_decode_ticks: dict[int, int] = dataclasses.field(default_factory=dict)
     offloaded_holder_tier: dict[int, str] = dataclasses.field(default_factory=dict)
     l2_inflight_jid: dict[int, int] = dataclasses.field(default_factory=dict)
     l2_on_link: set[int] = dataclasses.field(default_factory=set)
     l2_spec_gen: dict[int, int] = dataclasses.field(default_factory=dict)
     l2_speculative: set[int] = dataclasses.field(default_factory=set)
     l2_spec_seam_in: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
-    pending_l2_results: dict[int, tuple[TierExecutionRecord, WindowErrorModel, int, bool]] = (
+    pending_l2_results: dict[int, tuple[TierExecutionRecord, WindowErrorModel, int]] = (
         dataclasses.field(default_factory=dict)
     )
     repair_inflight: bool = False
@@ -191,7 +197,7 @@ class PatchRunState:
     committed_windows: set[int] = dataclasses.field(default_factory=set)
     frame_ready: dict[int, int] = dataclasses.field(default_factory=dict)
     window_landed_at: dict[int, int] = dataclasses.field(default_factory=dict)
-    held_escalations: list[tuple[int, int, int, Callable[[int], None]]] = dataclasses.field(
+    held_escalations: list[tuple[int, int, int, Callable[[int], None], int]] = dataclasses.field(
         default_factory=list
     )
     last_barrier_resolved_at: int = 0
@@ -223,6 +229,21 @@ class SpeculationTotals:
     ui_window_count: int = 0
     rollback_ticks: int = 0
 
+    def merge_from(self, other: SpeculationTotals | SpeculativeVerifier, rb_ticks: int = 0) -> None:
+        """Accumulate counters from another `SpeculationTotals` or `SpeculativeVerifier`."""
+        self.total_verified += other.total_verified
+        self.total_mismatches += other.total_mismatches
+        self.total_restarts += other.total_restarts
+        self.total_squashed_windows += other.total_squashed_windows
+        if other.max_temporal_blast_radius > self.max_temporal_blast_radius:
+            self.max_temporal_blast_radius = other.max_temporal_blast_radius
+        if other.max_spatial_blast_radius > self.max_spatial_blast_radius:
+            self.max_spatial_blast_radius = other.max_spatial_blast_radius
+        self.ui_window_count += other.ui_window_count
+        self.rollback_ticks += (
+            other.rollback_ticks if isinstance(other, SpeculationTotals) else rb_ticks
+        )
+
 
 @dataclasses.dataclass(slots=True)
 class NonBlockingSlidingTotals:
@@ -237,6 +258,20 @@ class NonBlockingSlidingTotals:
     speculative_escalation_hits: int = 0
     speculative_escalations_cancelled: int = 0
     max_unreconciled_gap: int = 0
+
+    def merge_from(self, other: NonBlockingSlidingTotals | NonBlockingSlidingPatchState) -> None:
+        """Accumulate counters from another totals or patch-state object."""
+        self.escalations += other.escalations
+        self.seam_mismatches += other.seam_mismatches
+        if other.max_ripple_depth > self.max_ripple_depth:
+            self.max_ripple_depth = other.max_ripple_depth
+        self.ripple_replays += other.ripple_replays
+        self.out_of_order_completions += other.out_of_order_completions
+        self.speculative_escalations_launched += other.speculative_escalations_launched
+        self.speculative_escalation_hits += other.speculative_escalation_hits
+        self.speculative_escalations_cancelled += other.speculative_escalations_cancelled
+        if other.max_unreconciled_gap > self.max_unreconciled_gap:
+            self.max_unreconciled_gap = other.max_unreconciled_gap
 
 
 @dataclasses.dataclass(slots=True)

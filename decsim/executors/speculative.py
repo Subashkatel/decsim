@@ -71,8 +71,21 @@ class SpeculativeExecutor(SlidingExecutor):
     def _count_window_on_launch(self) -> bool:
         return False
 
-    def _count_esc_redecode(self) -> bool:
-        return False
+    def _record_pin_holder(self, st: PatchRunState, wid: int, holder: str) -> None:
+        sp = st.speculative
+        assert sp is not None
+        sp.window_pin_holder[wid] = holder
+
+    def _resolve_release_holder(
+        self, st: PatchRunState, wid: int, offloaded: str | None, *, is_rollback: bool
+    ) -> tuple[bool, str]:
+        del is_rollback
+        sp = st.speculative
+        assert sp is not None
+        holder = sp.window_pin_holder.pop(wid, None)
+        if holder is None:
+            return False, offloaded or self.runner.system.hierarchy.entry_tier
+        return True, offloaded or holder
 
     def _speculation_depth_for(self, spec: WindowSpec) -> int:
         return spec.window_id
@@ -155,8 +168,14 @@ class SpeculativeExecutor(SlidingExecutor):
         rb_pen = runner.shot_frame.rollback_penalty_ticks
         if rb_pen > 0:
             runner.metrics.stall_ticks += rb_pen
+            runner.metrics.patch_stall_ticks[pid] = (
+                runner.metrics.patch_stall_ticks.get(pid, 0) + rb_pen
+            )
             sp.rollback_ticks += rb_pen
-        for w_sq in [w for w in later_launched if w >= w_chk]:
+        squashed_set = {w for w in later_launched if w >= w_chk}
+        if st.held_escalations:
+            st.held_escalations = [e for e in st.held_escalations if e[4] not in squashed_set]
+        for w_sq in sorted(squashed_set):
             sp.spec_applied_seam.pop(w_sq, None)
             runner.commit_stage.reset_window(pid, w_sq)
             sp.spec_gen[w_sq] = sp.spec_gen.get(w_sq, 0) + 1

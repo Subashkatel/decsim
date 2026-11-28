@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import numpy as np
 
 from decsim.dem.model import WindowErrorModel
 from decsim.escalation.scopes import EscalationSlice
-from decsim.executors.base import WindowExecutor, _apply_result_seam, _require_physical_edges
+from decsim.executors.base import (
+    WindowExecutor,
+    WindowTimingCtx,
+    _apply_result_seam,
+    _require_physical_edges,
+)
 from decsim.hierarchy import HierarchyOutcome
 from decsim.interfaces import DecodeJob
 from decsim.pool import TierExecutionRecord
@@ -38,23 +42,19 @@ class SlidingExecutor(WindowExecutor):
         if esc is not None:
             s_r, e_r = esc.start_round, esc.end_round
             cs_r, ce_r = esc.commit_start, esc.commit_end
-            if self.use_seam_prop and spec.start_round == spec.commit_start > 0:
+            if spec.start_round == spec.commit_start > 0:
                 s_r = max(s_r, cs_r)
         else:
             s_r, e_r = spec.start_round, spec.end_round
             cs_r, ce_r = spec.commit_start, spec.commit_end
         e_r = min(e_r, patch.total_rounds)
-        ce_r = min(ce_r, e_r)
-        return s_r, e_r, cs_r, ce_r
+        return s_r, e_r, cs_r, min(ce_r, e_r)
 
     def _build_window_model_and_dets(
         self, st: PatchRunState, spec: WindowSpec
     ) -> tuple[WindowErrorModel, np.ndarray]:
         pin_past = (
-            self.use_seam_prop
-            and spec.start_round > 0
-            and spec.start_round == spec.commit_start
-            and bool(spec.depends_on)
+            spec.start_round > 0 and spec.start_round == spec.commit_start and bool(spec.depends_on)
         )
         wm = self.runner.system._get_window_model(
             st.patch,
@@ -64,8 +64,7 @@ class SlidingExecutor(WindowExecutor):
             spec.commit_end,
             pin_past_face=pin_past,
         )
-        src_dets = st.residual_dets if self.use_seam_prop else st.raw_dets
-        return wm, src_dets
+        return wm, st.residual_dets
 
     def _build_esc_model_and_dets(
         self,
@@ -77,22 +76,13 @@ class SlidingExecutor(WindowExecutor):
         ce_r: int,
     ) -> tuple[WindowErrorModel, np.ndarray]:
         del spec
-        esc_pin = self.use_seam_prop and s_r > 0 and s_r == cs_r
+        esc_pin = s_r > 0 and s_r == cs_r
         ewm = self.runner.system._get_window_model(
-            st.patch,
-            s_r,
-            e_r,
-            cs_r,
-            ce_r,
-            pin_past_face=esc_pin,
+            st.patch, s_r, e_r, cs_r, ce_r, pin_past_face=esc_pin
         )
-        esrc = st.residual_dets if esc_pin else st.raw_dets
-        return ewm, esrc
+        return ewm, (st.residual_dets if esc_pin else st.raw_dets)
 
     def _count_window_on_launch(self) -> bool:
-        return True
-
-    def _count_esc_redecode(self) -> bool:
         return True
 
     def _speculation_depth_for(self, spec: WindowSpec) -> int:
@@ -115,11 +105,20 @@ class SlidingExecutor(WindowExecutor):
     ) -> None:
         del st, spec, l1_rec
 
+    def _record_pin_holder(self, st: PatchRunState, wid: int, holder: str) -> None:
+        del st, wid, holder
+
+    def _resolve_release_holder(
+        self, st: PatchRunState, wid: int, offloaded: str | None, *, is_rollback: bool
+    ) -> tuple[bool, str]:
+        del st, wid
+        return (not is_rollback, offloaded or self.runner.system.hierarchy.entry_tier)
+
     def _on_final_seam_and_plan_hook(
         self, st: PatchRunState, spec: WindowSpec, outcome: HierarchyOutcome
     ) -> None:
         final_wm = outcome.final_job.window_model
-        if self.use_seam_prop and final_wm is not None and spec.commit_end < st.patch.total_rounds:
+        if final_wm is not None and spec.commit_end < st.patch.total_rounds:
             _require_physical_edges(
                 outcome.final_tier,
                 spec.window_id,
@@ -131,52 +130,22 @@ class SlidingExecutor(WindowExecutor):
                 ),
             )
             _apply_result_seam(
-                final_wm,
-                outcome.final_result,
-                st.residual_dets,
-                dropped=outcome.dropped,
+                final_wm, outcome.final_result, st.residual_dets, dropped=outcome.dropped
             )
         st.committed_windows.add(spec.window_id)
         self.runner.notify_dep_ready(st, spec.window_id)
 
-    def _offload_primary_pins_if_shadow(
-        self,
-        st: PatchRunState,
-        wid: int,
-        r_keys: list[Any],
-        now: int,
-    ) -> str | None:
-        """Under `shadow_stream`, hand off escalated pins from primary to downstream tier."""
-        sys_inst = self.runner.system
-        if sys_inst.retention.mode != "shadow_stream" or not r_keys:
-            return None
-        entry_tier = sys_inst.hierarchy.entry_tier
-        dst_tier = next(
-            (e.dst for e in sys_inst.hierarchy.edges if e.src == entry_tier),
-            "shadow",
-        )
-        self.runner.pin_retention(st, wid, r_keys, holder_tier=dst_tier, now=now)
-        self.runner.release_retention(st, wid, r_keys, holder_tier=entry_tier, now=now)
-        return dst_tier
-
     def _make_slice_builder(
-        self,
-        st: PatchRunState,
-        spec: WindowSpec,
-        t_window_arr: int,
-        deadline: int | None,
+        self, st: PatchRunState, spec: WindowSpec, ctx: WindowTimingCtx
     ) -> Callable[[EscalationSlice], DecodeJob]:
         runner = self.runner
         patch = st.patch
-        pid = patch.patch_id
 
         def _slice_builder(esc: EscalationSlice) -> DecodeJob:
-            s_r, e_r, cs_r, ce_r = self._resolve_slice_bounds(
-                patch, spec, esc, count_redecode=self._count_esc_redecode()
-            )
+            s_r, e_r, cs_r, ce_r = self._resolve_slice_bounds(patch, spec, esc, count_redecode=True)
             if not runner.rounds_ready(st, s_r, e_r):
                 raise RuntimeError(
-                    f"Causality violation on patch {pid!r} window "
+                    f"Causality violation on patch {patch.patch_id!r} window "
                     f"{spec.window_id}: requested rounds [{s_r}, {e_r}) before all "
                     "rounds landed from QPU."
                 )
@@ -188,28 +157,55 @@ class SlidingExecutor(WindowExecutor):
                 esrc,
                 s_r=s_r,
                 e_r=e_r,
-                arrival_ticks=max(t_window_arr, runner.eng.now),
-                deadline=deadline,
+                arrival_ticks=max(ctx.t_window_arr, runner.eng.now),
+                deadline=ctx.deadline,
             )
 
         return _slice_builder
+
+    def _handle_provisional_outcome(
+        self,
+        st: PatchRunState,
+        spec: WindowSpec,
+        l1_rec: TierExecutionRecord,
+        will_escalate: bool,
+        ctx: WindowTimingCtx,
+        *,
+        my_spec_gen: int | None,
+        is_rollback: bool,
+    ) -> str | None:
+        if self._is_stale_gen(st, spec.window_id, my_spec_gen):
+            return None
+        p_ready = self.runner.commit_stage.commit_provisional(
+            st.patch.patch_id,
+            spec.window_id,
+            l1_rec.result.logical_flips,
+            l1_rec.finish_ticks,
+            escalated=will_escalate,
+        )
+        st.frame_ready[spec.window_id] = max(st.frame_ready.get(spec.window_id, 0), p_ready)
+        offloaded: str | None = None
+        if not is_rollback and will_escalate:
+            offloaded = self.offload_primary_pins_if_shadow(
+                st, spec.window_id, ctx.r_keys, l1_rec.finish_ticks
+            )
+            if offloaded is not None:
+                self._record_pin_holder(st, spec.window_id, offloaded)
+        self._on_provisional_hook(st, spec, l1_rec)
+        return offloaded
 
     def _finalize_window_outcome(
         self,
         st: PatchRunState,
         spec: WindowSpec,
         outcome: HierarchyOutcome,
+        ctx: WindowTimingCtx,
         *,
         my_spec_gen: int | None,
-        dep_wait_ticks: int,
-        r_keys: list[Any],
-        last_r: int,
-        deadline: int | None,
         is_rollback: bool,
         offloaded_tier: str | None,
     ) -> None:
         runner = self.runner
-        entry_tier = runner.system.hierarchy.entry_tier
         if self._is_stale_gen(st, spec.window_id, my_spec_gen):
             return
         if outcome.dropped:
@@ -226,6 +222,9 @@ class SlidingExecutor(WindowExecutor):
                 runner.handle_barrier_violation(st, spec.commit_end)
         self._on_final_seam_and_plan_hook(st, spec, outcome)
         runner.try_launch_ready_windows(st)
+        should_release, holder_tier = self._resolve_release_holder(
+            st, spec.window_id, offloaded_tier, is_rollback=is_rollback
+        )
         runner.finish_window_feedback(
             st=st,
             spec=spec,
@@ -235,46 +234,16 @@ class SlidingExecutor(WindowExecutor):
             total_link_ticks=outcome.total_link_ticks,
             total_queue_ticks=outcome.total_queue_ticks,
             total_decode_ticks=outcome.total_decode_ticks,
-            dep_wait_ticks=dep_wait_ticks,
-            r_keys=r_keys,
-            last_r=last_r,
-            deadline=deadline,
+            dep_wait_ticks=ctx.dep_wait_ticks,
+            r_keys=ctx.r_keys,
+            last_r=ctx.last_r,
+            deadline=ctx.deadline,
             final_tier=outcome.final_tier,
             dropped=outcome.dropped,
-            release_retention=not is_rollback,
-            retention_holder_tier=offloaded_tier or entry_tier,
+            release_retention=should_release,
+            retention_holder_tier=holder_tier,
             spec_gen=my_spec_gen,
         )
-
-    def _handle_provisional_outcome(
-        self,
-        st: PatchRunState,
-        spec: WindowSpec,
-        l1_rec: TierExecutionRecord,
-        will_escalate: bool,
-        *,
-        my_spec_gen: int | None,
-        is_rollback: bool,
-        r_keys: list[Any],
-    ) -> str | None:
-        if self._is_stale_gen(st, spec.window_id, my_spec_gen):
-            return None
-        runner = self.runner
-        p_ready = runner.commit_stage.commit_provisional(
-            st.patch.patch_id,
-            spec.window_id,
-            l1_rec.result.logical_flips,
-            l1_rec.finish_ticks,
-            escalated=will_escalate,
-        )
-        st.frame_ready[spec.window_id] = max(st.frame_ready.get(spec.window_id, 0), p_ready)
-        offloaded_tier: str | None = None
-        if not is_rollback and will_escalate:
-            offloaded_tier = self._offload_primary_pins_if_shadow(
-                st, spec.window_id, r_keys, l1_rec.finish_ticks
-            )
-        self._on_provisional_hook(st, spec, l1_rec)
-        return offloaded_tier
 
     def launch_window(self, st: PatchRunState, spec: WindowSpec, *, is_rollback: bool) -> None:
         """Build a sliding/parallel/speculative window job and dispatch it to the hierarchy."""
@@ -284,9 +253,9 @@ class SlidingExecutor(WindowExecutor):
         if self._count_window_on_launch():
             runner.metrics.windows += 1
 
-        last_r, t_window_arr, dep_wait_ticks, r_keys, deadline = runner.prepare_window_timing(
-            st, spec, is_rollback=is_rollback
-        )
+        ctx = runner.prepare_window_timing(st, spec, is_rollback=is_rollback)
+        if not is_rollback and ctx.r_keys:
+            self._record_pin_holder(st, spec.window_id, sys_inst.hierarchy.entry_tier)
         my_spec_gen = self._current_spec_gen(st, spec.window_id)
         wm, src_dets = self._build_window_model_and_dets(st, spec)
         job = runner.build_decode_job(
@@ -294,8 +263,8 @@ class SlidingExecutor(WindowExecutor):
             spec,
             wm,
             src_dets,
-            arrival_ticks=t_window_arr,
-            deadline=deadline,
+            arrival_ticks=ctx.t_window_arr,
+            deadline=ctx.deadline,
             speculation_depth=self._speculation_depth_for(spec),
         )
         self._after_job_built(st, spec, job)
@@ -306,9 +275,9 @@ class SlidingExecutor(WindowExecutor):
         ) -> None:
             s_r, e_r, _, _ = self._resolve_slice_bounds(patch, spec, esc, count_redecode=False)
             if runner.rounds_ready(st, s_r, e_r):
-                resume_fn(t_esc)
+                resume_fn(max(t_esc, st.round_ready_at.get(e_r - 1, 0)))
             else:
-                st.held_escalations.append((s_r, e_r, t_esc, resume_fn))
+                st.held_escalations.append((s_r, e_r, t_esc, resume_fn, spec.window_id))
 
         def _on_provisional(l1_rec: TierExecutionRecord, will_escalate: bool) -> None:
             nonlocal offloaded_tier
@@ -317,32 +286,18 @@ class SlidingExecutor(WindowExecutor):
                 spec,
                 l1_rec,
                 will_escalate,
+                ctx,
                 my_spec_gen=my_spec_gen,
                 is_rollback=is_rollback,
-                r_keys=r_keys,
             )
 
-        def _on_final(outcome: HierarchyOutcome) -> None:
-            self._finalize_window_outcome(
-                st,
-                spec,
-                outcome,
-                my_spec_gen=my_spec_gen,
-                dep_wait_ticks=dep_wait_ticks,
-                r_keys=r_keys,
-                last_r=last_r,
-                deadline=deadline,
-                is_rollback=is_rollback,
-                offloaded_tier=offloaded_tier,
-            )
-
-        runner.emit_window_flow_start(patch.patch_id, spec.window_id, t_window_arr)
+        runner.emit_window_flow_start(patch.patch_id, spec.window_id, ctx.t_window_arr)
         sys_inst.hierarchy.submit_window_async(
             runner.eng,
             job,
-            arrival_ticks=t_window_arr,
+            arrival_ticks=ctx.t_window_arr,
             shot_idx=runner.shot_idx,
-            slice_builder=self._make_slice_builder(st, spec, t_window_arr, deadline),
+            slice_builder=self._make_slice_builder(st, spec, ctx),
             await_slice=_await_slice,
             window_bounds=(
                 spec.start_round,
@@ -353,7 +308,15 @@ class SlidingExecutor(WindowExecutor):
             ),
             observers=sys_inst.observers,
             on_provisional=_on_provisional,
-            on_final=_on_final,
+            on_final=lambda outcome: self._finalize_window_outcome(
+                st,
+                spec,
+                outcome,
+                ctx,
+                my_spec_gen=my_spec_gen,
+                is_rollback=is_rollback,
+                offloaded_tier=offloaded_tier,
+            ),
         )
 
 

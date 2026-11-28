@@ -8,8 +8,8 @@ from decsim.dem.model import WindowErrorModel
 from decsim.executors.base import (
     WindowExecutor,
     _dets_with_seam,
-    _extract_result_seam,
-    _require_physical_edges,
+    _extract_right_seam,
+    _release_link_credit,
     _send_via_edge_link,
 )
 from decsim.hierarchy import DecodeHierarchy, TierEdge
@@ -41,11 +41,7 @@ class NonBlockingSlidingExecutor(WindowExecutor):
     def __init__(self, runner: ShotRunner) -> None:
         super().__init__(runner)
         hier = runner.system.hierarchy
-        self.edge: TierEdge | None = None
-        for e in hier.edges:
-            if e.src == hier.entry_tier:
-                self.edge = e
-                break
+        self.edge: TierEdge | None = next((e for e in hier.edges if e.src == hier.entry_tier), None)
         wm = runner.system.window_manager
         assert isinstance(wm, NonBlockingSlidingWindow)
         if wm.replay_tier is not None and wm.replay_tier not in hier.pools:
@@ -103,8 +99,11 @@ class NonBlockingSlidingExecutor(WindowExecutor):
                 did_cancel = strong_rt.cancel_async(
                     jid, now, preempt_running=nb_wm.preempt_cancelled_speculation
                 )
+                if did_cancel:
+                    # `on_complete` will never fire after cancel_async -> release link credit now.
+                    _release_link_credit(self.edge.link, now)
             elif j in nb.pending_l2_results:
-                popped_rec, _, _, _ = nb.pending_l2_results.pop(j)
+                popped_rec, _, _ = nb.pending_l2_results.pop(j)
                 strong_rt.wasted_speculative_jobs += 1
                 strong_rt.wasted_speculative_busy_ticks += popped_rec.service_ticks
                 did_cancel = True
@@ -196,36 +195,33 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         l2_rec: TierExecutionRecord,
         *,
         speculative: bool,
+        link_dropped: bool = False,
     ) -> None:
         assert self.edge is not None
-        runner = self.runner
-        sys_inst = runner.system
         nb = st.non_blocking
         assert nb is not None
         edge = self.edge
         wid = spec.window_id
-        if edge.link is not None and hasattr(edge.link, "release_credit"):
-            edge.link.release_credit(l2_rec.finish_ticks, 1)
-        nb.l2_inflight_jid.pop(wid, None)
-        sys_inst.hierarchy._emit_tier_done_events(
-            sys_inst.observers,
-            shot_idx=runner.shot_idx,
-            tier_name=edge.dst,
-            job=sjob,
-            rec=l2_rec,
-            flow_id=f"{st.patch.patch_id}:{wid}:{edge.src}->{edge.dst}",
-            flow_name=f"{edge.src}->{edge.dst}",
-            extra_payload={"contract": edge.contract.value},
-        )
+        _release_link_credit(edge.link, l2_rec.finish_ticks)
+        if nb.l2_inflight_jid.get(wid) == l2_rec.job_id:
+            nb.l2_inflight_jid.pop(wid, None)
+        if not link_dropped:
+            self.emit_tier_done(
+                edge.dst,
+                sjob,
+                l2_rec,
+                flow_id=f"{st.patch.patch_id}:{wid}:{edge.src}->{edge.dst}",
+                flow_name=f"{edge.src}->{edge.dst}",
+                extra_payload={"contract": edge.contract.value},
+            )
         link_t = l2_rec.link_ticks
         if speculative:
             if wid not in nb.l2_speculative:
                 return
+            nb.pending_l2_results[wid] = (l2_rec, l2_wm, link_t)
             if wid > nb.k_final:
                 nb.out_of_order_completions += 1
-                nb.pending_l2_results[wid] = (l2_rec, l2_wm, link_t, True)
                 return
-            nb.pending_l2_results[wid] = (l2_rec, l2_wm, link_t, True)
             self._advance_reconciliation(st)
             return
 
@@ -254,14 +250,10 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         link_t = max(0, t_arr - t_rel)
         if speculative:
             if wid not in nb.l2_speculative or nb.l2_spec_gen.get(wid) != spec_gen:
-                if edge.link is not None and hasattr(edge.link, "release_credit"):
-                    edge.link.release_credit(t_arr, 1)
+                _release_link_credit(edge.link, t_arr)
                 return
             nb.l2_on_link.discard(wid)
         if drop_link:
-            if edge.link is not None and hasattr(edge.link, "release_credit"):
-                edge.link.release_credit(t_arr, 1)
-            self.runner.metrics.window_drops += 1
             fake_rec = TierExecutionRecord(
                 tier_name=edge.dst,
                 job_id=0,
@@ -275,7 +267,9 @@ class NonBlockingSlidingExecutor(WindowExecutor):
                 result=nb.spec_l1_rec[wid].result,
                 escalated=False,
             )
-            self._handle_l2_done(st, spec, sjob, l2_wm, fake_rec, speculative=speculative)
+            self._handle_l2_done(
+                st, spec, sjob, l2_wm, fake_rec, speculative=speculative, link_dropped=True
+            )
             return
 
         strong_rt = self.runner.system.hierarchy.pools[edge.dst]
@@ -373,18 +367,22 @@ class NonBlockingSlidingExecutor(WindowExecutor):
                 self.edge.src,
             )
         else:
-            if spec.commit_end < st.patch.total_rounds:
-                _require_physical_edges(self.edge.dst, wid, l2_rec.result, dropped=False)
             final_flips = l2_rec.result.logical_flips
-            final_seam = (
-                _extract_result_seam(l2_wm, l2_rec.result, dropped=False)["right"]
-                if spec.commit_end < st.patch.total_rounds
-                else frozenset()
+            final_seam = _extract_right_seam(
+                self.edge.dst, spec, st.patch.total_rounds, l2_wm, l2_rec.result, dropped=False
             )
             final_tier = self.edge.dst
+            if self.edge.policy is not None and hasattr(self.edge.policy, "observe_outcome"):
+                self.edge.policy.observe_outcome(
+                    escalated=True,
+                    probed=nb.spec_was_probed.get(wid, False),
+                    disagreed=final_flips != l1_rec.result.logical_flips,
+                )
 
         reconcile_ticks = max(self.runner.eng.now, l2_rec.finish_ticks)
         ooo_wait_ticks = max(0, reconcile_ticks - l2_rec.finish_ticks)
+        rep_q = nb.spec_replay_queue_ticks.pop(wid, 0)
+        rep_d = nb.spec_replay_decode_ticks.pop(wid, 0)
         self._finish_and_step(
             st,
             spec,
@@ -392,8 +390,8 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             final_seam=final_seam,
             finish_ticks=reconcile_ticks,
             link_ticks=l1_rec.link_ticks + link_t,
-            queue_ticks=l1_rec.queue_wait_ticks + l2_rec.queue_wait_ticks + ooo_wait_ticks,
-            decode_ticks=l1_rec.service_ticks + l2_rec.service_ticks,
+            queue_ticks=l1_rec.queue_wait_ticks + rep_q + l2_rec.queue_wait_ticks + ooo_wait_ticks,
+            decode_ticks=l1_rec.service_ticks + rep_d + l2_rec.service_ticks,
             final_tier=final_tier,
             dropped=dropped,
             needs_commit_final=True,
@@ -410,41 +408,41 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         replay_tier: str,
         a_in_final: frozenset[int],
     ) -> None:
-        runner = self.runner
-        sys_inst = runner.system
+        sys_inst = self.runner.system
         nb = st.non_blocking
         assert nb is not None
         wid = spec.window_id
-        sys_inst.hierarchy._emit_tier_done_events(
-            sys_inst.observers,
-            shot_idx=runner.shot_idx,
-            tier_name=replay_tier,
-            job=rjob,
-            rec=rep_rec,
+        self.emit_tier_done(
+            replay_tier,
+            rjob,
+            rep_rec,
             flow_id=f"{st.patch.patch_id}:{wid}:ripple->{replay_tier}",
             flow_name=f"Ripple->{replay_tier}",
             extra_payload={"replay": True},
         )
         nb.repair_inflight = False
+        if rep_rec.dropped:
+            self.runner.metrics.window_drops += 1
         will_esc = False
-        if self.edge is not None and not rep_rec.dropped:
-            will_esc, _ = DecodeHierarchy.evaluate_edge_trigger(
+        was_probed = False
+        # Never re-escalate L2 -> L2 if replay_tier is already the strong destination tier.
+        if self.edge is not None and not rep_rec.dropped and replay_tier != self.edge.dst:
+            will_esc, was_probed = DecodeHierarchy.evaluate_edge_trigger(
                 self.edge, rjob, rep_rec.result, rep_rec.finish_ticks, dropped=False
             )
-            if not rep_rec.result.converged:
+            if not rep_rec.result.converged or rep_rec.result.timed_out:
                 will_esc = True
         if will_esc and self.edge is not None:
             sys_inst.hierarchy.pools[sys_inst.hierarchy.entry_tier].escalations_out += 1
             nb.escalations += 1
+            nb.spec_was_probed[wid] = was_probed
+            nb.spec_replay_queue_ticks[wid] = rep_rec.queue_wait_ticks
+            nb.spec_replay_decode_ticks[wid] = rep_rec.service_ticks
             self._dispatch_l2(st, spec, a_in_final, speculative=False)
             return
 
-        if spec.commit_end < st.patch.total_rounds:
-            _require_physical_edges(replay_tier, wid, rep_rec.result, dropped=rep_rec.dropped)
-        rep_seam = (
-            _extract_result_seam(wm, rep_rec.result, dropped=rep_rec.dropped)["right"]
-            if spec.commit_end < st.patch.total_rounds
-            else frozenset()
+        rep_seam = _extract_right_seam(
+            replay_tier, spec, st.patch.total_rounds, wm, rep_rec.result, dropped=rep_rec.dropped
         )
         l1_rec = nb.spec_l1_rec[wid]
         self._finish_and_step(
@@ -505,24 +503,23 @@ class NonBlockingSlidingExecutor(WindowExecutor):
     def _consume_pending_l2(
         self, st: PatchRunState, spec: WindowSpec, a_in_final: frozenset[int]
     ) -> bool:
-        """Consume a completed out-of-order L2 result for `spec` if present."""
+        """Consume a completed out-of-order speculative L2 result for `spec` if present."""
         nb = st.non_blocking
         assert nb is not None
         k = spec.window_id
         if k not in nb.pending_l2_results:
             return False
-        l2_rec, l2_wm, link_t, was_spec = nb.pending_l2_results.pop(k)
+        l2_rec, l2_wm, link_t = nb.pending_l2_results.pop(k)
         nb.l2_speculative.discard(k)
         spec_in = nb.l2_spec_seam_in.pop(k, frozenset())
-        if was_spec and spec_in != a_in_final:
+        if spec_in != a_in_final:
             if self.edge is not None:
                 s_pool = self.runner.system.hierarchy.pools[self.edge.dst]
                 s_pool.wasted_speculative_jobs += 1
                 s_pool.wasted_speculative_busy_ticks += l2_rec.service_ticks
             nb.speculative_escalations_cancelled += 1
             return True
-        if was_spec:
-            nb.speculative_escalation_hits += 1
+        nb.speculative_escalation_hits += 1
         self._complete_head_l2(st, spec, l2_rec, l2_wm, link_t)
         return True
 
@@ -570,47 +567,22 @@ class NonBlockingSlidingExecutor(WindowExecutor):
                 break
 
             l1_rec = nb.spec_l1_rec[k]
+            reconcile_ticks = max(self.runner.eng.now, l1_rec.finish_ticks)
+            hol_wait = max(0, reconcile_ticks - l1_rec.finish_ticks)
             self._finish_and_step(
                 st,
                 spec,
                 flips=nb.spec_flips[k],
                 final_seam=nb.spec_seam_out[k],
-                finish_ticks=max(self.runner.eng.now, l1_rec.finish_ticks),
+                finish_ticks=reconcile_ticks,
                 link_ticks=l1_rec.link_ticks,
-                queue_ticks=l1_rec.queue_wait_ticks,
+                queue_ticks=l1_rec.queue_wait_ticks + hol_wait,
                 decode_ticks=l1_rec.service_ticks,
                 final_tier=self.runner.system.hierarchy.entry_tier,
                 dropped=nb.spec_dropped[k],
                 needs_commit_final=(k in nb.spec_provisional),
                 check_seam_delta=False,
             )
-
-    def _maybe_offload_primary_pins(
-        self,
-        st: PatchRunState,
-        wid: int,
-        is_provisional: bool,
-        finish_ticks: int,
-    ) -> None:
-        runner = self.runner
-        sys_inst = runner.system
-        nb = st.non_blocking
-        assert nb is not None
-        nb_wm = sys_inst.window_manager
-        assert isinstance(nb_wm, NonBlockingSlidingWindow)
-        _, _, r_keys, _ = nb.spec_timing[wid]
-        if (
-            nb_wm.eager_primary_release
-            and is_provisional
-            and self.edge is not None
-            and sys_inst.retention.mode == "shadow_stream"
-            and r_keys
-        ):
-            runner.pin_retention(st, wid, r_keys, holder_tier=self.edge.dst, now=finish_ticks)
-            runner.release_retention(
-                st, wid, r_keys, holder_tier=sys_inst.hierarchy.entry_tier, now=finish_ticks
-            )
-            nb.offloaded_holder_tier[wid] = self.edge.dst
 
     def _maybe_launch_speculative_l2(
         self,
@@ -642,6 +614,7 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         l1_rec: TierExecutionRecord,
         a_in: frozenset[int],
         will_esc: bool,
+        was_probed: bool,
     ) -> None:
         """Record L1 provisional outcome, offload primary pins if enabled, and trigger next step."""
         runner = self.runner
@@ -653,15 +626,11 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         wid = spec.window_id
         entry_tier = sys_inst.hierarchy.entry_tier
 
-        if spec.commit_end < st.patch.total_rounds:
-            _require_physical_edges(entry_tier, wid, l1_rec.result, dropped=l1_rec.dropped)
         l1_seam_valid = (
             not l1_rec.dropped and not l1_rec.result.timed_out and l1_rec.result.converged
         )
-        a_spec = (
-            _extract_result_seam(wm, l1_rec.result, dropped=l1_rec.dropped)["right"]
-            if spec.commit_end < st.patch.total_rounds
-            else frozenset()
+        a_spec = _extract_right_seam(
+            entry_tier, spec, st.patch.total_rounds, wm, l1_rec.result, dropped=l1_rec.dropped
         )
         prov_flips = (
             l1_rec.result.logical_flips
@@ -672,6 +641,7 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         nb.spec_seam_out[wid] = a_spec
         nb.spec_flips[wid] = prov_flips
         nb.spec_escalated[wid] = will_esc
+        nb.spec_was_probed[wid] = was_probed
         nb.spec_dropped[wid] = bool(l1_rec.dropped)
         nb.spec_l1_rec[wid] = l1_rec
         nb.l1_done_windows.add(wid)
@@ -695,7 +665,13 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             sys_inst.hierarchy.pools[entry_tier].escalations_out += 1
             nb.escalations += 1
 
-        self._maybe_offload_primary_pins(st, wid, is_prov, l1_rec.finish_ticks)
+        if nb_wm.eager_primary_release and is_prov and self.edge is not None:
+            _, _, r_keys, _ = nb.spec_timing[wid]
+            offloaded = self.offload_primary_pins_if_shadow(
+                st, wid, r_keys, l1_rec.finish_ticks, dst_tier=self.edge.dst
+            )
+            if offloaded is not None:
+                nb.offloaded_holder_tier[wid] = offloaded
 
         # Only unblock L1(k + 1) immediately when L1(k) produced a converged seam
         # (never speculate past a Class II hard-abort empty seam!).
@@ -718,10 +694,8 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         wid = spec.window_id
         runner.metrics.windows += 1
 
-        last_r, t_window_arr, dep_wait_ticks, r_keys, deadline = runner.prepare_window_timing(
-            st, spec, is_rollback=False
-        )
-        nb.spec_timing[wid] = (last_r, dep_wait_ticks, r_keys, deadline)
+        ctx = runner.prepare_window_timing(st, spec, is_rollback=False)
+        nb.spec_timing[wid] = (ctx.last_r, ctx.dep_wait_ticks, ctx.r_keys, ctx.deadline)
 
         a_in: frozenset[int]
         if wid == 0:
@@ -738,39 +712,38 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             spec,
             wm,
             _dets_with_seam(st.raw_dets, a_in),
-            arrival_ticks=t_window_arr,
-            deadline=deadline,
+            arrival_ticks=ctx.t_window_arr,
+            deadline=ctx.deadline,
             speculation_depth=max(0, wid - nb.k_final),
         )
-        runner.emit_window_flow_start(pid, wid, t_window_arr)
+        runner.emit_window_flow_start(pid, wid, ctx.t_window_arr)
         entry_tier = sys_inst.hierarchy.entry_tier
         entry_rt = sys_inst.hierarchy.pools[entry_tier]
 
         def _on_l1_done(l1_rec: TierExecutionRecord) -> None:
-            sys_inst.hierarchy._emit_tier_done_events(
-                sys_inst.observers,
-                shot_idx=runner.shot_idx,
-                tier_name=entry_tier,
-                job=job,
-                rec=l1_rec,
+            self.emit_tier_done(
+                entry_tier,
+                job,
+                l1_rec,
                 flow_id=f"{pid}:{wid}:buf->{entry_tier}",
                 flow_name=f"Buffer->{entry_tier}",
                 extra_payload={"escalated": False},
             )
             will_esc = False
+            was_probed = False
             if l1_rec.dropped:
                 runner.metrics.window_drops += 1
             elif self.edge is not None:
-                will_esc, _ = DecodeHierarchy.evaluate_edge_trigger(
+                will_esc, was_probed = DecodeHierarchy.evaluate_edge_trigger(
                     self.edge, job, l1_rec.result, l1_rec.finish_ticks, dropped=False
                 )
-                if not l1_rec.result.converged:
+                if not l1_rec.result.converged or l1_rec.result.timed_out:
                     will_esc = True
-            self._record_l1_completion(st, spec, wm, l1_rec, a_in, will_esc)
+            self._record_l1_completion(st, spec, wm, l1_rec, a_in, will_esc, was_probed)
 
         entry_rt.submit_async(
             runner.eng,
             job,
-            arrival_ticks=t_window_arr,
+            arrival_ticks=ctx.t_window_arr,
             on_complete=_on_l1_done,
         )

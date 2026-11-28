@@ -161,6 +161,19 @@ class System:
                         f"edges leaving {_edge.dst!r} (3+ tiers); "
                         "use DoubleWindow(absorbing=False)."
                     )
+        if isinstance(self.window_manager, NonBlockingSlidingWindow):
+            entry_edges = [e for e in self.hierarchy.edges if e.src == self.hierarchy.entry_tier]
+            if len(entry_edges) > 1:
+                raise ValueError(
+                    "NonBlockingSlidingWindow supports at most one escalation edge leaving "
+                    f"entry_tier {self.hierarchy.entry_tier!r}, got {len(entry_edges)}."
+                )
+            for _edge in entry_edges:
+                if _edge.race_group is not None or self.hierarchy._adj.get(_edge.dst):
+                    raise ValueError(
+                        "NonBlockingSlidingWindow supports 1- or 2-tier non-racing hierarchies; "
+                        f"found downstream edges or race_group on {_edge.src!r}->{_edge.dst!r}."
+                    )
         self.syndrome_buffer: SyndromeBufferProtocol = (
             syndrome_buffer
             if syndrome_buffer is not None
@@ -395,30 +408,13 @@ class System:
         pf_rb_t = 0
         pf_wp_t = 0
 
+        from decsim.shot_state import NonBlockingSlidingTotals, SpeculationTotals
+
         is_speculative = isinstance(self.window_manager, SpeculativeWindow)
         is_non_blocking = isinstance(self.window_manager, NonBlockingSlidingWindow)
         barrier_reaction_us: list[float] = []
-        spec_totals: dict[str, int] = {
-            "total_verified": 0,
-            "total_mismatches": 0,
-            "total_restarts": 0,
-            "total_squashed_windows": 0,
-            "max_temporal_blast_radius": 0,
-            "max_spatial_blast_radius": 0,
-            "ui_window_count": 0,
-            "rollback_ticks": 0,
-        }
-        nb_totals: dict[str, int] = {
-            "escalations": 0,
-            "seam_mismatches": 0,
-            "max_ripple_depth": 0,
-            "ripple_replays": 0,
-            "out_of_order_completions": 0,
-            "speculative_escalations_launched": 0,
-            "speculative_escalation_hits": 0,
-            "speculative_escalations_cancelled": 0,
-            "max_unreconciled_gap": 0,
-        }
+        spec_totals = SpeculationTotals()
+        nb_totals = NonBlockingSlidingTotals()
 
         for shot_idx in range(shots):
             bd_start = len(breakdowns)
@@ -480,35 +476,12 @@ class System:
             pf_rb_t += pfs.total_rollback_ticks
             pf_wp_t += pfs.total_write_port_wait_ticks
 
-            if is_speculative and st.speculation is not None:
-                sp_st = st.speculation
-                spec_totals["total_verified"] += sp_st.total_verified
-                spec_totals["total_mismatches"] += sp_st.total_mismatches
-                spec_totals["total_restarts"] += sp_st.total_restarts
-                spec_totals["total_squashed_windows"] += sp_st.total_squashed_windows
-                spec_totals["ui_window_count"] += sp_st.ui_window_count
-                spec_totals["rollback_ticks"] += sp_st.rollback_ticks
-                if sp_st.max_temporal_blast_radius > spec_totals["max_temporal_blast_radius"]:
-                    spec_totals["max_temporal_blast_radius"] = sp_st.max_temporal_blast_radius
-                if sp_st.max_spatial_blast_radius > spec_totals["max_spatial_blast_radius"]:
-                    spec_totals["max_spatial_blast_radius"] = sp_st.max_spatial_blast_radius
-            if is_non_blocking and st.non_blocking is not None:
-                nb_st = st.non_blocking
-                nb_totals["escalations"] += nb_st.escalations
-                nb_totals["seam_mismatches"] += nb_st.seam_mismatches
-                if nb_st.max_ripple_depth > nb_totals["max_ripple_depth"]:
-                    nb_totals["max_ripple_depth"] = nb_st.max_ripple_depth
-                nb_totals["ripple_replays"] += nb_st.ripple_replays
-                nb_totals["out_of_order_completions"] += nb_st.out_of_order_completions
-                nb_totals["speculative_escalations_launched"] += (
-                    nb_st.speculative_escalations_launched
-                )
-                nb_totals["speculative_escalation_hits"] += nb_st.speculative_escalation_hits
-                nb_totals["speculative_escalations_cancelled"] += (
-                    nb_st.speculative_escalations_cancelled
-                )
-                if nb_st.max_unreconciled_gap > nb_totals["max_unreconciled_gap"]:
-                    nb_totals["max_unreconciled_gap"] = nb_st.max_unreconciled_gap
+            if st.speculation is not None:
+                is_speculative = True
+                spec_totals.merge_from(st.speculation)
+            if st.non_blocking is not None:
+                is_non_blocking = True
+                nb_totals.merge_from(st.non_blocking)
 
         ler = logical_errors / shots
         ci_lo, ci_hi = wilson_ci(logical_errors, shots)
@@ -618,19 +591,18 @@ class System:
         }
         if is_speculative:
             extra_payload["speculation"] = {
-                "total_verified": spec_totals["total_verified"],
-                "total_mismatches": spec_totals["total_mismatches"],
-                "mismatch_rate": spec_totals["total_mismatches"]
-                / max(1, spec_totals["total_verified"]),
-                "total_restarts": spec_totals["total_restarts"],
-                "total_squashed_windows": spec_totals["total_squashed_windows"],
-                "max_temporal_blast_radius": spec_totals["max_temporal_blast_radius"],
-                "max_spatial_blast_radius": spec_totals["max_spatial_blast_radius"],
-                "ui_window_count": spec_totals["ui_window_count"],
-                "rollback_us": ticks_to_us(spec_totals["rollback_ticks"]),
+                "total_verified": spec_totals.total_verified,
+                "total_mismatches": spec_totals.total_mismatches,
+                "mismatch_rate": spec_totals.total_mismatches / max(1, spec_totals.total_verified),
+                "total_restarts": spec_totals.total_restarts,
+                "total_squashed_windows": spec_totals.total_squashed_windows,
+                "max_temporal_blast_radius": spec_totals.max_temporal_blast_radius,
+                "max_spatial_blast_radius": spec_totals.max_spatial_blast_radius,
+                "ui_window_count": spec_totals.ui_window_count,
+                "rollback_us": ticks_to_us(spec_totals.rollback_ticks),
             }
         if is_non_blocking:
-            extra_payload["non_blocking_sliding"] = dict(nb_totals)
+            extra_payload["non_blocking_sliding"] = dataclasses.asdict(nb_totals)
         extra_payload["barrier_reaction_us"] = barrier_reaction_us
         extra_payload["barrier_reaction_summary"] = summarize_reaction_times(barrier_reaction_us)
         extra_payload["non_converged_total"] = sum(tr.non_converged for tr in tier_reports.values())

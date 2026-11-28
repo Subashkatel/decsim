@@ -19,8 +19,6 @@ __all__ = ["ParallelExecutor"]
 class ParallelExecutor(SlidingExecutor):
     """Skoric 2-layer parallel window strategy (Layer A on raw_dets -> Layer B pinned)."""
 
-    use_seam_prop: bool = False
-
     def _resolve_slice_bounds(
         self,
         patch: PatchStream,

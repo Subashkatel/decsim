@@ -321,104 +321,263 @@
     }
   },
   "part_b_gpts_magic_factory": {
-    "eps_1e-3_ising34": {
-      "static_g104": {
-        "total_stall_us": 2571.0,
-        "total_qubits": 58370,
-        "spacetime_volume_M_q_cycles": 150.07,
-        "telemetry": {
-          "mode": "static_g104",
-          "t_consumed": 20,
-          "total_se_cycles": 2562.5,
-          "budget_spent_fraction": 0.1479,
+    "eps_1e-3_all_8_small": {
+      "benchmarks": [
+        {
+          "benchmark": "ising-34",
+          "core_qubits": 58370,
+          "n_t": 13544,
+          "base_stall_us": 2571.0,
+          "dyn_stall_us": 1070.4,
+          "budget_spent_frac": 0.8678,
           "budget_respected": true,
-          "mean_cutoff_G": 104.0
-        }
-      },
-      "gpts_dynamic": {
-        "total_stall_us": 1070.4,
-        "total_qubits": 58370,
-        "spacetime_volume_M_q_cycles": 62.48,
-        "telemetry": {
-          "mode": "gpts_dynamic",
-          "t_consumed": 20,
-          "total_se_cycles": 1061.9,
-          "budget_spent_fraction": 0.8678,
+          "cycle_reduction_pct": 58.4,
+          "volume_reduction_pct": 58.4
+        },
+        {
+          "benchmark": "qaoa-16",
+          "core_qubits": 28287,
+          "n_t": 22292,
+          "base_stall_us": 5133.5,
+          "dyn_stall_us": 2911.1,
+          "budget_spent_frac": 0.8291,
           "budget_respected": true,
-          "mean_cutoff_G": 92.5
+          "cycle_reduction_pct": 43.3,
+          "volume_reduction_pct": 43.3
+        },
+        {
+          "benchmark": "knn-25",
+          "core_qubits": 49390,
+          "n_t": 35883,
+          "base_stall_us": 2937.1,
+          "dyn_stall_us": 2011.5,
+          "budget_spent_frac": 0.8739,
+          "budget_respected": true,
+          "cycle_reduction_pct": 31.5,
+          "volume_reduction_pct": 31.5
+        },
+        {
+          "benchmark": "heisenberg-16",
+          "core_qubits": 28287,
+          "n_t": 45854,
+          "base_stall_us": 5133.5,
+          "dyn_stall_us": 3862.1,
+          "budget_spent_frac": 0.9346,
+          "budget_respected": true,
+          "cycle_reduction_pct": 24.8,
+          "volume_reduction_pct": 24.8
+        },
+        {
+          "benchmark": "qv-8",
+          "core_qubits": 16164,
+          "n_t": 48614,
+          "base_stall_us": 10258.5,
+          "dyn_stall_us": 7998.2,
+          "budget_spent_frac": 0.8823,
+          "budget_respected": true,
+          "cycle_reduction_pct": 22.0,
+          "volume_reduction_pct": 22.0
+        },
+        {
+          "benchmark": "qft-16",
+          "core_qubits": 28287,
+          "n_t": 65107,
+          "base_stall_us": 5133.5,
+          "dyn_stall_us": 4672.0,
+          "budget_spent_frac": 0.8935,
+          "budget_respected": true,
+          "cycle_reduction_pct": 9.0,
+          "volume_reduction_pct": 9.0
+        },
+        {
+          "benchmark": "wstate-76",
+          "core_qubits": 122577,
+          "n_t": 70690,
+          "base_stall_us": 1214.4,
+          "dyn_stall_us": 1136.8,
+          "budget_spent_frac": 0.9124,
+          "budget_respected": true,
+          "cycle_reduction_pct": 6.4,
+          "volume_reduction_pct": 6.4
+        },
+        {
+          "benchmark": "adder-64",
+          "core_qubits": 99229,
+          "n_t": 76415,
+          "base_stall_us": 1472.8,
+          "dyn_stall_us": 1446.7,
+          "budget_spent_frac": 0.901,
+          "budget_respected": true,
+          "cycle_reduction_pct": 1.8,
+          "volume_reduction_pct": 1.8
         }
-      },
-      "cycle_reduction_pct": 58.4,
-      "volume_reduction_pct": 58.4,
-      "pub_ising34_cycle_reduction_pct": 65.0,
-      "pub_small_range_cycle_pct": [
+      ],
+      "sim_cycle_range_pct": [
+        1.8,
+        58.4
+      ],
+      "pub_cycle_range_pct": [
         35.0,
         65.0
       ],
-      "pub_small_range_volume_pct": [
+      "sim_volume_range_pct": [
+        1.8,
+        58.4
+      ],
+      "pub_volume_range_pct": [
         32.0,
         56.0
-      ]
+      ],
+      "all_budgets_respected": true
     },
-    "eps_1e-5_ising34": {
-      "single_factory_baseline": {
-        "total_stall_us": 7460.5,
-        "total_qubits": 66545,
-        "spacetime_volume_M_q_cycles": 496.46,
-        "telemetry": {
-          "mode": "single_factory",
-          "t_consumed": 20,
-          "total_se_cycles": 7452.0,
-          "budget_spent_fraction": 0.1851,
+    "eps_1e-5_all_8_small": {
+      "benchmarks": [
+        {
+          "benchmark": "ising-34",
+          "core_qubits": 58370,
+          "n_t": 13544,
+          "single_factory": "(21,11,G40)",
+          "min_cycle_factories": {
+            "(21,11,G40)": 10
+          },
+          "min_vol_factories": {
+            "(21,11,G40)": 10
+          },
+          "budget_spent_frac": 0.8518,
           "budget_respected": true,
-          "mean_cutoff_G": 40.0
-        }
-      },
-      "single_factory_type": "(21,11,G40)",
-      "alg1_pareto_points": 1322,
-      "gpts_min_cycle": {
-        "total_stall_us": 692.0,
-        "total_qubits": 140120,
-        "spacetime_volume_M_q_cycles": 96.96,
-        "telemetry": {
-          "mode": "gpts_dynamic",
-          "t_consumed": 20,
-          "total_se_cycles": 683.5,
-          "budget_spent_fraction": 0.8518,
-          "budget_respected": true,
-          "mean_cutoff_G": 49.2
+          "cycle_reduction_pct": 90.7,
+          "volume_reduction_pct": 80.5
         },
-        "allocated_factories": {
-          "(21,11,G40)": 10
-        }
-      },
-      "gpts_min_volume": {
-        "total_stall_us": 692.0,
-        "total_qubits": 140120,
-        "spacetime_volume_M_q_cycles": 96.96,
-        "telemetry": {
-          "mode": "gpts_dynamic",
-          "t_consumed": 20,
-          "total_se_cycles": 683.5,
-          "budget_spent_fraction": 0.8518,
+        {
+          "benchmark": "qaoa-16",
+          "core_qubits": 28287,
+          "n_t": 22292,
+          "single_factory": "(21,11,G40)",
+          "min_cycle_factories": {
+            "(21,11,G40)": 7
+          },
+          "min_vol_factories": {
+            "(21,11,G40)": 7
+          },
+          "budget_spent_frac": 0.8256,
           "budget_respected": true,
-          "mean_cutoff_G": 49.2
+          "cycle_reduction_pct": 86.2,
+          "volume_reduction_pct": 67.6
         },
-        "allocated_factories": {
-          "(21,11,G40)": 10
+        {
+          "benchmark": "knn-25",
+          "core_qubits": 49390,
+          "n_t": 35883,
+          "single_factory": "(21,11,G40)",
+          "min_cycle_factories": {
+            "(21,11,G40)": 9
+          },
+          "min_vol_factories": {
+            "(21,11,G40)": 9
+          },
+          "budget_spent_frac": 0.8269,
+          "budget_respected": true,
+          "cycle_reduction_pct": 89.0,
+          "volume_reduction_pct": 76.5
+        },
+        {
+          "benchmark": "heisenberg-16",
+          "core_qubits": 28287,
+          "n_t": 45854,
+          "single_factory": "(21,11,G40)",
+          "min_cycle_factories": {
+            "(21,11,G40)": 7
+          },
+          "min_vol_factories": {
+            "(21,11,G40)": 7
+          },
+          "budget_spent_frac": 0.7485,
+          "budget_respected": true,
+          "cycle_reduction_pct": 85.7,
+          "volume_reduction_pct": 66.5
+        },
+        {
+          "benchmark": "qv-8",
+          "core_qubits": 16164,
+          "n_t": 48614,
+          "single_factory": "(21,11,G40)",
+          "min_cycle_factories": {
+            "(21,11,G40)": 5
+          },
+          "min_vol_factories": {
+            "(21,11,G40)": 5
+          },
+          "budget_spent_frac": 0.8264,
+          "budget_respected": true,
+          "cycle_reduction_pct": 80.0,
+          "volume_reduction_pct": 53.1
+        },
+        {
+          "benchmark": "qft-16",
+          "core_qubits": 28287,
+          "n_t": 65107,
+          "single_factory": "(25,9,G60)",
+          "min_cycle_factories": {
+            "(25,9,G60)": 7
+          },
+          "min_vol_factories": {
+            "(25,9,G60)": 7
+          },
+          "budget_spent_frac": 0.6632,
+          "budget_respected": true,
+          "cycle_reduction_pct": 85.9,
+          "volume_reduction_pct": 65.2
+        },
+        {
+          "benchmark": "wstate-76",
+          "core_qubits": 122577,
+          "n_t": 70690,
+          "single_factory": "(25,9,G60)",
+          "min_cycle_factories": {
+            "(25,9,G60)": 16
+          },
+          "min_vol_factories": {
+            "(25,9,G60)": 16
+          },
+          "budget_spent_frac": 0.4412,
+          "budget_respected": true,
+          "cycle_reduction_pct": 93.8,
+          "volume_reduction_pct": 87.3
+        },
+        {
+          "benchmark": "adder-64",
+          "core_qubits": 99229,
+          "n_t": 76415,
+          "single_factory": "(25,9,G60)",
+          "min_cycle_factories": {
+            "(25,9,G60)": 14
+          },
+          "min_vol_factories": {
+            "(25,9,G60)": 14
+          },
+          "budget_spent_frac": 0.4581,
+          "budget_respected": true,
+          "cycle_reduction_pct": 92.9,
+          "volume_reduction_pct": 85.1
         }
-      },
-      "min_cycle_reduction_pct": 90.7,
-      "min_volume_cycle_reduction_pct": 90.7,
-      "min_volume_spacetime_reduction_pct": 80.5,
-      "pub_small_range_cycle_pct": [
+      ],
+      "sim_cycle_range_pct": [
+        80.0,
+        93.8
+      ],
+      "pub_cycle_range_pct": [
         81.0,
         95.0
       ],
-      "pub_small_range_volume_pct": [
+      "sim_volume_range_pct": [
+        53.1,
+        87.3
+      ],
+      "pub_volume_range_pct": [
         43.0,
         93.0
-      ]
+      ],
+      "all_budgets_respected": true
     }
   }
 }

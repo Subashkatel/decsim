@@ -784,7 +784,7 @@ class ShotRunner:
                         stall_ticks=total_b_stall,
                     )
 
-            if release_retention:
+            if release_retention and self.executor.consume_pin_holder(st, spec.window_id):
                 holder = (
                     retention_holder_tier
                     if retention_holder_tier is not None

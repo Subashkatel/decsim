@@ -499,6 +499,9 @@ class RegionBuffer(SyndromeBuffer):
         ok, base_ready = super().write(unit, now, reservation_id=reservation_id)
         if not ok:
             return False, base_ready
+        if unit.unit_key not in self._entries:
+            # Overflow spilled directly to `self.spill_target`; not stored in this buffer.
+            return True, base_ready
         if prev is not None:
             self._untrack_region_bits(unit.unit_key, prev[0].size_bits)
         if self._sram_used_bits + unit.size_bits <= self.sram_capacity_bits:

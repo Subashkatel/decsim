@@ -530,9 +530,16 @@ def compute_latency_summary(
             stall_us=sum(b.stall_us for b in items) / n,
         )
 
-    overall_bd = _avg_bd(breakdowns)
-    tail_items = [bd for v, bd in zip(samples_us, breakdowns, strict=True) if v >= p99_v]
-    p99_bd = _avg_bd(tail_items if tail_items else breakdowns[-1:])
+    finite_bds = [
+        bd for v, bd in zip(samples_us, breakdowns, strict=True) if math.isfinite(float(v))
+    ]
+    overall_bd = _avg_bd(finite_bds)
+    tail_items = [
+        bd
+        for v, bd in zip(samples_us, breakdowns, strict=True)
+        if math.isfinite(float(v)) and float(v) >= p99_v
+    ]
+    p99_bd = _avg_bd(tail_items if tail_items else finite_bds[-1:])
     return (mean_v, p50_v, p99_v, p999_v, max_v, overall_bd, p99_bd)
 
 

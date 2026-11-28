@@ -91,8 +91,11 @@ class _AlwaysEscalate:
 
 
 @pytest.mark.parametrize("use_shadow", [False, True])
-def test_speculative_rollback_retention_pin_conservation(use_shadow: bool) -> None:
-    """In-flight squash in SpeculativeExecutor must release all primary/shadow pins cleanly."""
+@pytest.mark.parametrize("with_feedback_link", [False, True])
+def test_speculative_rollback_retention_pin_conservation(
+    use_shadow: bool, with_feedback_link: bool
+) -> None:
+    """In-flight squash in SpeculativeExecutor (even mid-feedback_link) conserves all pins."""
     wl = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=1e-3, noise_model="SD6")
     cat = wl.patches[0].catalog
     assert isinstance(cat, FaultCatalog)
@@ -108,6 +111,7 @@ def test_speculative_rollback_retention_pin_conservation(use_shadow: bool) -> No
                 logical_flips=(0,),
                 physical_edges=None,
                 converged=True,
+                confidence=SoftConfidence(score=0.1 if use_shadow else 100.0, method="s"),
                 seam_flips={"left": frozenset(), "right": r},
             )
 
@@ -116,7 +120,8 @@ def test_speculative_rollback_retention_pin_conservation(use_shadow: bool) -> No
 
         def estimate(self, job: DecodeJob, res: DecodeResult) -> StageCycles:
             del res
-            us = 4.0 if job.window_id == 0 else 6.0
+            # W1 finishes before W0 so W1's feedback is in flight on feedback_link when W0 squashes
+            us = 10.0 if job.window_id == 0 else 4.0
             return StageCycles(compute=int(us * 1000), clock=Clock(mhz=1000.0))
 
     pbuf = SyndromeBuffer(capacity_units=1000)
@@ -125,12 +130,35 @@ def test_speculative_rollback_retention_pin_conservation(use_shadow: bool) -> No
         RoundRetention(pbuf, mode="shadow_stream", shadow_buffer=sbuf) if use_shadow else None
     )
     obs = _EventCollector()
-    hier = DecodeHierarchy(tiers=[Tier(name="L1", decoder=_L1(), timing=_SlowW0(), num_units=4)])
+    if use_shadow:
+        hier = DecodeHierarchy(
+            tiers=[
+                Tier(name="L1", decoder=_L1(), timing=FixedLatency(latency_us=0.5), num_units=4),
+                Tier(name="L2", decoder=_L1(), timing=_SlowW0(), num_units=4),
+            ],
+            edges=[
+                TierEdge(
+                    src="L1",
+                    dst="L2",
+                    policy=FixedThreshold(threshold=1.0),
+                    scope=RedoWindow(),
+                    contract=TierContract.ALL_OR_FALLBACK,
+                )
+            ],
+        )
+    else:
+        hier = DecodeHierarchy(
+            tiers=[Tier(name="L1", decoder=_L1(), timing=_SlowW0(), num_units=4)]
+        )
+    fb_link = (
+        Channel(bandwidth_bps=100e9, latency_ticks=us_to_ticks(5.0)) if with_feedback_link else None
+    )
     rep = System(
         qpu=SuperconductingQpu(),
         hierarchy=hier,
         syndrome_buffer=pbuf,
         retention=retention,
+        feedback_link=fb_link,
         window_manager=SpeculativeWindow(commit_rounds=3, buffer_rounds=3),
         observers=[obs],
     ).run(wl, shots=1, seed=1)
@@ -475,6 +503,7 @@ def test_multi_barrier_window_serves_all_barriers() -> None:
         observers=[obs],
     ).run(wl, shots=1, seed=0)
     assert len(rep.extra["barrier_reaction_us"]) == 2
+    assert rep.extra["pauli_frame"]["barrier_checks"] == 2
 
 
 def test_single_round_zero_buffer_and_stalled_round_rejection() -> None:
@@ -724,8 +753,10 @@ def test_dem_empty_submodel_seam_bounds_and_override_weights() -> None:
 
 
 def test_hierarchy_race_group_cancels_loser_and_freezes_records() -> None:
-    """Race group cancels the losing tier and does not mutate records after on_final fires."""
+    """Race group cancels loser, releases link credits, freezes records, and drops late await."""
     eng = Engine()
+    link_fast = CreditChannel(Channel(bandwidth_bps=100e9, latency_ticks=10), credits=2)
+    link_slow = CreditChannel(Channel(bandwidth_bps=100e9, latency_ticks=10), credits=2)
     hier = DecodeHierarchy(
         tiers=[
             Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=0.5)),
@@ -738,6 +769,7 @@ def test_hierarchy_race_group_cancels_loser_and_freezes_records() -> None:
                 dst="L2_fast",
                 policy=_AlwaysEscalate(),
                 scope=RedoWindow(),
+                link=link_fast,
                 race_group="r0",
             ),
             TierEdge(
@@ -745,6 +777,7 @@ def test_hierarchy_race_group_cancels_loser_and_freezes_records() -> None:
                 dst="L2_slow",
                 policy=_AlwaysEscalate(),
                 scope=RedoWindow(),
+                link=link_slow,
                 race_group="r0",
             ),
         ],
@@ -762,17 +795,75 @@ def test_hierarchy_race_group_cancels_loser_and_freezes_records() -> None:
         window_model=wm,
     )
     snapshot: list[int] = []
-    recs_ref: list[Any] = []
+    outcomes: list[Any] = []
 
     def _on_final(outcome: Any) -> None:
         snapshot.append(len(outcome.records))
-        recs_ref.extend(outcome.records)
+        outcomes.append(outcome)
 
     hier.submit_window_async(eng, job, arrival_ticks=0, on_final=_on_final)
     eng.run()
     assert len(snapshot) == 1
     assert hier.pools["L2_slow"].jobs_executed == 0
-    assert snapshot[0] == len(recs_ref)
+    # Verify outcome.records was NOT mutated after on_final returned
+    assert snapshot[0] == len(outcomes[0].records)
+    assert link_fast.available_credits == 2
+    assert link_slow.available_credits == 2
+
+    # Also test losing racer held in await_slice: must send 0 packets & 0 dangling flow_start!
+    eng2 = Engine()
+    obs2 = _EventCollector()
+    link_fast2 = Channel(bandwidth_bps=100e9, latency_ticks=10)
+    link_slow2 = Channel(bandwidth_bps=100e9, latency_ticks=10)
+    hier2 = DecodeHierarchy(
+        tiers=[
+            Tier(name="L1", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=0.5)),
+            Tier(name="L2_fast", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=1.0)),
+            Tier(name="L2_slow", decoder=PyMatchingDecoder(), timing=FixedLatency(latency_us=1.0)),
+        ],
+        edges=[
+            TierEdge(
+                src="L1",
+                dst="L2_fast",
+                policy=_AlwaysEscalate(),
+                scope=RedoWindow(),
+                link=link_fast2,
+                race_group="r1",
+            ),
+            TierEdge(
+                src="L1",
+                dst="L2_slow",
+                policy=_AlwaysEscalate(),
+                scope=RedoWindow(),
+                link=link_slow2,
+                race_group="r1",
+            ),
+        ],
+    )
+    hier2.attach_engine(eng2)
+    await_call = [0]
+
+    def _await_slow_second(_esc: Any, t_esc: int, resume: Any) -> None:
+        idx = await_call[0]
+        await_call[0] += 1
+        if idx == 0:
+            resume(t_esc)
+        else:
+            eng2.schedule_at(t_esc + us_to_ticks(5.0), lambda: resume(t_esc + us_to_ticks(5.0)))
+
+    hier2.submit_window_async(
+        eng2,
+        job,
+        arrival_ticks=0,
+        await_slice=_await_slow_second,
+        window_bounds=(0, 6, 0, 3, 6),
+        observers=[obs2],
+        on_final=lambda _o: None,
+    )
+    eng2.run()
+    assert link_slow2.stats.packets_sent == 0
+    slow_starts = [d for k, _t, d in obs2.events if k == "flow_start" and "L2_slow" in str(d)]
+    assert slow_starts == []
 
 
 # ---------------------------------------------------------------------------
@@ -918,10 +1009,12 @@ def test_reliable_channel_gbn_no_double_transmit_on_retry_exhaustion() -> None:
     ch.send(it1, now=1, on_delivered=lambda item, _t, drop: events.append((item.item_id, drop)))
     ch._trigger_go_back_n(from_psn=0, now=us_to_ticks(0.1), from_nak=False)
     eng.run()
-    # p1 must appear exactly once (not double-transmitted)
+    # p1 must be transmitted on the physical wire exactly once (not double-sent!)
     p1_deliveries = [e for e in events if e[0] == "p1"]
     assert len(p1_deliveries) == 1
     assert p1_deliveries[0][1] is False
+    assert ch._phy.stats.packets_sent == 2
+    assert ch.stats.total_bits == it0.total_bits + it1.total_bits
 
 
 def test_fabrics_deterministic_coords() -> None:
@@ -970,9 +1063,12 @@ def test_workload_timing_trace_validation() -> None:
 
 
 def test_find_min_servers_edge_cases() -> None:
-    """find_min_servers handles max_high < 64, np.bool_, and rejects invalid bounds/returns."""
+    """find_min_servers handles max_high < 64, low > 64, np.bool_, and rejects invalid bounds."""
     res = find_min_servers(lambda m: np.bool_(m >= 10), max_high=32)  # type: ignore[arg-type,return-value]
     assert res.feasible and res.min_servers == 10
+
+    res_hi = find_min_servers(lambda m: m >= 120, low=100)
+    assert res_hi.feasible and res_hi.min_servers == 120
 
     with pytest.raises(ValueError, match="high"):
         find_min_servers(lambda m: True, low=10, high=5)
@@ -991,8 +1087,12 @@ def test_metrics_ndarray_and_inf_and_wilson_bounds() -> None:
     s_inf = summarize_reaction_times([1.0, float("inf"), float("nan"), 3.0])
     assert np.isfinite(s_inf["p50_us"])
     assert compute_ccdf_quantiles(arr)["50"] == pytest.approx(3.0)  # type: ignore[arg-type]
-    bd = LatencyBreakdown(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-    assert np.isfinite(compute_latency_summary([1.0, float("inf"), 3.0], [bd, bd, bd])[0])
+    bd_ok = LatencyBreakdown(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    bd_inf = LatencyBreakdown(0.0, 0.0, 0.0, 999.0, 0.0, 0.0)
+    summary = compute_latency_summary([1.0, float("inf"), 3.0], [bd_ok, bd_inf, bd_ok])
+    assert np.isfinite(summary[0])
+    assert summary[5].decode_us == pytest.approx(1.0)
+    assert summary[6].decode_us == pytest.approx(1.0)
     hist = compute_latency_histogram([1.0, float("nan"), float("inf")])
     assert isinstance(hist, dict) and sum(hist.values()) == 1
 

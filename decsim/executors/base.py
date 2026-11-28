@@ -268,6 +268,11 @@ class WindowExecutor(ABC):
         del st, wid, spec_gen
         return False
 
+    def consume_pin_holder(self, st: PatchRunState, wid: int) -> bool:
+        """Claim ownership of retention pin release once feedback is confirmed live."""
+        del st, wid
+        return True
+
     def record_window_metrics(
         self, st: PatchRunState, wid: int, bd: LatencyBreakdown, is_dl_miss: bool
     ) -> None:

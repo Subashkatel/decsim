@@ -86,7 +86,6 @@ class WindowErrorModel:
     include_right_seam_slice: bool = False
     left_seam_detector_ids: tuple[int, ...] = ()
     right_seam_detector_ids: tuple[int, ...] = ()
-    right_seam_local_indices: tuple[int, ...] = ()
     detector_coordinates: np.ndarray | None = None
     _half_ticks_cache: dict[float, np.ndarray] = dataclasses.field(
         default_factory=dict, repr=False, compare=False
@@ -403,7 +402,6 @@ class WindowErrorModel:
             right_seam_detector_ids=tuple(
                 d for d in self.right_seam_detector_ids if d in sub_global_set
             ),
-            right_seam_local_indices=(),
             detector_coordinates=sub_coords,
         )
         return sub_model, kept_arr
@@ -921,7 +919,6 @@ class FaultCatalog:
             include_right_seam_slice=right_seam_pinned,
             left_seam_detector_ids=tuple(sorted(left_seam_set)),
             right_seam_detector_ids=tuple(sorted(right_seam_set)),
-            right_seam_local_indices=right_seam_local,
             detector_coordinates=win_coords,
             _corr_builder=_build_correlated_errors,
         )
@@ -1138,7 +1135,6 @@ class TimingCatalog:
             include_right_seam_slice=right_pinned,
             left_seam_detector_ids=left_ids,
             right_seam_detector_ids=right_ids,
-            right_seam_local_indices=(),
             detector_coordinates=self.detector_coordinates,
         )
         self._window_cache[key] = wm

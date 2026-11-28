@@ -268,7 +268,7 @@ def find_min_servers(
         raise ValueError(f"low must be >= 1, got {low!r}")
     if max_high < low:
         raise ValueError(f"max_high ({max_high}) must be >= low ({low})")
-    resolved_high = min(64, max_high) if high is None else int(high)
+    resolved_high = min(max(64, int(low)), max_high) if high is None else int(high)
     if resolved_high < low:
         raise ValueError(f"high ({resolved_high}) must be >= low ({low})")
     if auto_expand and max_high < resolved_high:

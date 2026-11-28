@@ -655,6 +655,9 @@ class DecodeHierarchy:
                     _esc_slice: EscalationSlice | None = esc_slice,
                     _t_esc: int = t_esc,
                 ) -> None:
+                    if race_state["resolved"]:
+                        race_state["remaining"] -= 1
+                        return
                     hold_wait = max(0, send_start - _t_esc)
                     ds_job = self._prepare_downstream_job(
                         _edge,

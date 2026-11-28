@@ -82,10 +82,16 @@ class SpeculativeExecutor(SlidingExecutor):
         del is_rollback
         sp = st.speculative
         assert sp is not None
-        holder = sp.window_pin_holder.pop(wid, None)
+        holder = sp.window_pin_holder.get(wid)
         if holder is None:
             return False, offloaded or self.runner.system.hierarchy.entry_tier
         return True, offloaded or holder
+
+    def consume_pin_holder(self, st: PatchRunState, wid: int) -> bool:
+        """Pop the recorded pin holder only after feedback passes `is_stale_feedback`."""
+        sp = st.speculative
+        assert sp is not None
+        return sp.window_pin_holder.pop(wid, None) is not None
 
     def _speculation_depth_for(self, spec: WindowSpec) -> int:
         return spec.window_id

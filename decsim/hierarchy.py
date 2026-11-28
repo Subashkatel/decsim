@@ -30,12 +30,12 @@ from decsim.interfaces import (
     EscalationPolicy,
     LinkModel,
     Observer,
+    PauliFrameProtocol,
     SoftConfidence,
     TierContract,
     TransferItem,
 )
 from decsim.observe.metrics import TierReport
-from decsim.pauli_frame.frame import PauliFrame
 from decsim.pool import (
     AsyncJobMeta,
     DecoderPool,
@@ -564,7 +564,7 @@ class CommitStage:
 
     def __init__(
         self,
-        pauli_frame: PauliFrame,
+        pauli_frame: PauliFrameProtocol,
         *,
         keep_table: KeepTable | None = None,
     ) -> None:
@@ -579,10 +579,25 @@ class CommitStage:
         now: int,
         *,
         escalated: bool,
+        confidence: float | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> int:
         """Write provisional entry decision to KeepTable & PauliFrame."""
         flip_bits = tuple(int(bit) & 1 for bit in flips)
         self.keep_table.record(patch_id, window_id, flip_bits, escalated=escalated)
+        if confidence is not None or metadata is not None:
+            try:
+                return self.pauli_frame.commit(
+                    patch_id,
+                    window_id,
+                    flip_bits,
+                    now,
+                    provisional=escalated,
+                    confidence=confidence,
+                    metadata=metadata,
+                )
+            except TypeError:
+                pass
         return self.pauli_frame.commit(patch_id, window_id, flip_bits, now, provisional=escalated)
 
     def commit_final(
@@ -591,10 +606,25 @@ class CommitStage:
         window_id: int,
         authoritative_flips: Sequence[int],
         now: int,
+        *,
+        confidence: float | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> tuple[int, bool]:
         """Reconcile authoritative downstream flips via XOR delta into PauliFrame."""
         authoritative_bits = tuple(int(bit) & 1 for bit in authoritative_flips)
         delta_bits = self.keep_table.reconcile(patch_id, window_id, authoritative_bits)
+        if confidence is not None or metadata is not None:
+            try:
+                return self.pauli_frame.apply_repair_delta(
+                    patch_id,
+                    window_id,
+                    delta_bits,
+                    now,
+                    confidence=confidence,
+                    metadata=metadata,
+                )
+            except TypeError:
+                pass
         return self.pauli_frame.apply_repair_delta(patch_id, window_id, delta_bits, now)
 
     def reset_window(self, patch_id: object, window_id: int) -> None:

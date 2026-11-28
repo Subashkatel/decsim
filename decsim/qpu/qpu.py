@@ -14,14 +14,66 @@ Supports:
 from __future__ import annotations
 
 import dataclasses
+import functools
+import inspect
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from decsim.engine import ticks_to_us, us_to_ticks
 from decsim.interfaces import EdgeWeightOverlay, EvidenceTag, SyndromePacket
-from decsim.qpu.factories import InfiniteFactory
+from decsim.qpu.factories import InfiniteFactory, MagicStateOutcome
+
+
+@functools.lru_cache(maxsize=128)
+def _qpu_accepted_kwargs(func: Any) -> tuple[frozenset[str], bool]:
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return frozenset(), False
+    names: set[str] = set()
+    has_var_kw = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            names.add(param.name)
+    return frozenset(names), has_var_kw
+
+
+def invoke_apply_stall(
+    qpu: Any,
+    stall_ticks: int,
+    *,
+    zone_name: str | None = None,
+    distance: int | None = None,
+    physical_error_rate: float | None = None,
+    noise_model: str | None = None,
+    patch_id: Any = None,
+    stall_start_tick: int = 0,
+    reason: str = "barrier",
+) -> bool:
+    """Invoke `qpu.apply_stall` passing only kwargs accepted by its signature."""
+    fn = qpu.apply_stall
+    key_fn = getattr(fn, "__func__", fn)
+    accepted, has_var_kw = _qpu_accepted_kwargs(key_fn)
+    all_kwargs = {
+        "zone_name": zone_name,
+        "distance": distance,
+        "physical_error_rate": physical_error_rate,
+        "noise_model": noise_model,
+        "patch_id": patch_id,
+        "stall_start_tick": stall_start_tick,
+        "reason": reason,
+    }
+    if has_var_kw:
+        return bool(fn(stall_ticks, **all_kwargs))
+    return bool(fn(stall_ticks, **{k: v for k, v in all_kwargs.items() if k in accepted}))
 
 
 class PeriodicClock:
@@ -148,20 +200,81 @@ class QPU:
         self.name = name
         self._seed = int(seed)
         self._rng = np.random.default_rng(self._seed)
+        self._magic_error_rng = np.random.default_rng(
+            np.random.SeedSequence([self._seed, 0x4D414749])
+        )
         self.total_stall_ticks: int = 0
         self.stall_induced_flips: int = 0
         self.burst_rounds_injected: int = 0
         self.erasure_events: int = 0
+        self.magic_state_errors: int = 0
+        self.magic_state_rejections: int = 0
 
     def reset_stats(self, *, seed: int | None = None) -> None:
         """Reset cumulative QPU telemetry counters & RNG stream at the start of a new run."""
-        self._rng = np.random.default_rng(self._seed if seed is None else int(seed))
+        eff_seed = self._seed if seed is None else int(seed)
+        self._rng = np.random.default_rng(eff_seed)
+        self._magic_error_rng = np.random.default_rng(
+            np.random.SeedSequence([eff_seed, 0x4D414749])
+        )
         self.total_stall_ticks = 0
         self.stall_induced_flips = 0
         self.burst_rounds_injected = 0
         self.erasure_events = 0
+        self.magic_state_errors = 0
+        self.magic_state_rejections = 0
         if hasattr(self.magic_factory, "reset_stats"):
             self.magic_factory.reset_stats()
+
+    def nominal_round_ticks(self, zone_name: str | None = None) -> int:
+        """Return nominal single-round duration in ticks for `zone_name`."""
+        return int(self.get_zone(zone_name).round_clock.round_duration_ticks(0))
+
+    def evidence_by_component(self) -> dict[str, EvidenceTag]:
+        """Return provenance tags keyed by QPU zone component name."""
+        out: dict[str, EvidenceTag] = {}
+        for z_name, z_obj in self.zones.items():
+            if hasattr(z_obj, "evidence"):
+                out[f"qpu:zone:{z_name}"] = z_obj.evidence
+        return out
+
+    def sample_round_burst_faults(
+        self,
+        round_faults: Sequence[Any],
+        *,
+        zone_name: str | None = None,
+    ) -> Sequence[int]:
+        """Sample catalog fault indices fired by a cosmic-ray / TLS burst on one round."""
+        zone = self.get_zone(zone_name)
+        if zone.burst_prob <= 0.0 or float(self._rng.random()) >= zone.burst_prob:
+            return ()
+        self.burst_rounds_injected += 1
+        if not round_faults:
+            return ()
+        multiplier = max(0.0, float(zone.burst_error_multiplier))
+        probabilities = np.array(
+            [min(0.45, fault.probability * multiplier) for fault in round_faults],
+            dtype=np.float64,
+        )
+        return tuple(
+            int(i) for i in np.flatnonzero(self._rng.random(len(round_faults)) < probabilities)
+        )
+
+    def sample_magic_error(self, outcome: MagicStateOutcome) -> bool:
+        """Return True if a consumed magic state injects a logical T-state error."""
+        if outcome.error_injected is not None:
+            flip = bool(outcome.error_injected)
+        else:
+            p_err = float(outcome.output_error_rate)
+            if p_err <= 0.0:
+                return False
+            if p_err >= 1.0:
+                flip = True
+            else:
+                flip = float(self._magic_error_rng.random()) < p_err
+        if flip:
+            self.magic_state_errors += 1
+        return flip
 
     def get_zone(self, zone_name: str | None = None) -> Zone:
         """Return named zone or the first/default zone."""
@@ -241,8 +354,12 @@ class QPU:
         distance: int | None = None,
         physical_error_rate: float | None = None,
         noise_model: str | None = None,
+        patch_id: Any = None,
+        stall_start_tick: int = 0,
+        reason: str = "barrier",
     ) -> bool:
         """Record a QPU barrier stall; return True if idling noise triggers a flip."""
+        del patch_id, stall_start_tick, reason
         if stall_ticks <= 0:
             return False
         self.total_stall_ticks += stall_ticks

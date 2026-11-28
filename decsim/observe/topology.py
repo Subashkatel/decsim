@@ -53,7 +53,8 @@ def to_dot(system: Any, report: ShotReport | None = None) -> str:
         '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10];',
         '  edge [fontname="Helvetica", fontsize=9];',
         "",
-        f'  QPU [label="QPU ({system.qpu.name})", fillcolor="#e8f0fe", color="#1a73e8"];',
+        f'  QPU [label="QPU ({getattr(system.qpu, "name", type(system.qpu).__name__)})", '
+        'fillcolor="#e8f0fe", color="#1a73e8"];',
         '  Controller [label="Controller\\n(ADC / EventFormer / Packer)", '
         'fillcolor="#eef2f6", color="#455a64"];',
         f'  Buffer [label="{buf_lbl}", fillcolor="#eef2f6", color="#455a64"];',
@@ -133,7 +134,7 @@ def to_mermaid(system: Any, report: ShotReport | None = None) -> str:
     buf_cap = getattr(system.syndrome_buffer, "capacity_units", "custom")
     lines = [
         "flowchart LR",
-        f'  QPU["QPU ({system.qpu.name})"]',
+        f'  QPU["QPU ({getattr(system.qpu, "name", type(system.qpu).__name__)})"]',
         '  Controller["Controller (ADC / EventFormer)"]',
         f'  Buffer["SyndromeBuffer (cap={buf_cap}'
         + (f", peak={report.buffer_peak_units}" if report is not None else "")

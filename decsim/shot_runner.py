@@ -7,7 +7,7 @@ executors (`decsim/executors/`).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -20,6 +20,8 @@ from decsim.controller.controller import (
     EventFormer,
     PulseGenerator,
     RoundPacker,
+    invoke_send_feedback,
+    invoke_send_feedback_async,
 )
 from decsim.dem.model import FaultCatalog, TimingCatalog, WindowErrorModel
 from decsim.engine import Engine, ticks_to_us, us_to_ticks
@@ -38,9 +40,10 @@ from decsim.executors import (
 from decsim.hierarchy import CommitStage
 from decsim.interfaces import BufferUnit, DecodeJob, TransferItem
 from decsim.observe.metrics import LatencyBreakdown
-from decsim.pauli_frame.frame import PauliFrame
+from decsim.pauli_frame.frame import PauliFrameStats
 from decsim.pool import _buffer_has_room
-from decsim.qpu.qpu import QPU
+from decsim.qpu.factories import invoke_request_state
+from decsim.qpu.qpu import QPU, invoke_apply_stall
 from decsim.shot_state import (
     NonBlockingSlidingTotals,
     PatchRunState,
@@ -106,13 +109,12 @@ class ShotRunner:
         )
         self.stalled_rounds: list[StalledRound] = []
         max_observables = max(1, max(patch.catalog.num_observables for patch in workload.patches))
-        self.shot_frame = PauliFrame(
-            num_observables=max_observables,
-            write_ports=len(system.pauli_frame._port_free),
-            clock=system.pauli_frame.clock,
-            write_cycles=system.pauli_frame.write_cycles,
-            rollback_penalty_ticks=system.pauli_frame.rollback_penalty_ticks,
-        )
+        if hasattr(system.pauli_frame, "spawn_for_shot"):
+            self.shot_frame: Any = system.pauli_frame.spawn_for_shot(max_observables)
+        else:
+            if hasattr(system.pauli_frame, "reset_for_shot"):
+                system.pauli_frame.reset_for_shot()
+            self.shot_frame = system.pauli_frame
         self.commit_stage = CommitStage(self.shot_frame)
         self.executor: WindowExecutor = self._select_executor()
         self.patch_states: dict[str, PatchRunState] = {}
@@ -141,29 +143,45 @@ class ShotRunner:
     def run(self) -> ShotMetrics:
         """Reset per-shot hardware state, drive `Engine`, verify invariants, and return metrics."""
         system = self.system
-        system.controller.reset()
-        system.retention.reset_for_shot()
+        if hasattr(system.controller, "reset_for_shot"):
+            system.controller.reset_for_shot()
+        elif hasattr(system.controller, "reset"):
+            system.controller.reset()
+        if hasattr(system.controller, "attach_engine"):
+            system.controller.attach_engine(self.engine)
+        if hasattr(system.retention, "reset_for_shot"):
+            system.retention.reset_for_shot()
         system.hierarchy.reset_shot_timing()
         system.hierarchy.attach_engine(self.engine)
         system._bind_link(system.uplink, self.engine)
         system._bind_link(system.feedback_link, self.engine)
-        if hasattr(system.qpu.magic_factory, "reset_for_shot"):
-            system.qpu.magic_factory.reset_for_shot()
+        if hasattr(system.qpu, "reset_for_shot"):
+            system.qpu.reset_for_shot()
+        magic_factory = getattr(system.qpu, "magic_factory", None)
+        if magic_factory is not None:
+            if hasattr(magic_factory, "reset_for_shot"):
+                magic_factory.reset_for_shot()
+            if hasattr(magic_factory, "attach_engine"):
+                magic_factory.attach_engine(self.engine)
         if hasattr(system.window_manager, "reset_for_shot"):
             system.window_manager.reset_for_shot()
 
+        has_dynamic_qpu_clock = hasattr(system.qpu, "next_round_tick")
         for patch in self.workload.patches:
             detectors_matrix, _ = self.patch_samples[patch.patch_id]
             shot_detectors = detectors_matrix[self.sample_index]
-            raw_timestamps = system.qpu.round_timestamps(
-                patch.total_rounds, zone_name=patch.zone_name
-            )
-            offset_ticks = int(patch.start_offset_ticks)
-            round_timestamps_ticks = (
-                [tick + offset_ticks for tick in raw_timestamps]
-                if offset_ticks
-                else list(raw_timestamps)
-            )
+            if has_dynamic_qpu_clock:
+                round_timestamps_ticks = [0] * patch.total_rounds
+            else:
+                raw_timestamps = system.qpu.round_timestamps(
+                    patch.total_rounds, zone_name=patch.zone_name
+                )
+                offset_ticks = int(patch.start_offset_ticks)
+                round_timestamps_ticks = (
+                    [tick + offset_ticks for tick in raw_timestamps]
+                    if offset_ticks
+                    else list(raw_timestamps)
+                )
             plans = self.executor.init_patch_plans(patch)
             observable_width = max(1, patch.catalog.num_observables)
             # `residual_detectors` is mutated in-place by sequential/parallel/speculative
@@ -441,19 +459,25 @@ class ShotRunner:
         for resume_ticks, resume_callback in ready_callbacks:
             resume_callback(resume_ticks)
 
-    def _charge_qpu_stall(self, patch_state: PatchRunState, stall_ticks: int) -> None:
+    def _charge_qpu_stall(
+        self, patch_state: PatchRunState, stall_ticks: int, *, reason: str = "barrier"
+    ) -> None:
         """Record QPU stall ticks and XOR any physical idling flip onto `observable_stall_mask`."""
         if stall_ticks <= 0:
             return
         patch_id = patch_state.patch.patch_id
         self.metrics.stall_ticks += stall_ticks
         self.metrics.patch_stall_ticks_by_patch[patch_id] += stall_ticks
-        if self.system.qpu.apply_stall(
+        if invoke_apply_stall(
+            self.system.qpu,
             stall_ticks,
             zone_name=patch_state.patch.zone_name,
             distance=patch_state.patch.distance,
             physical_error_rate=self.workload.p if self.workload.p > 0.0 else None,
             noise_model=self.workload.noise_model,
+            patch_id=patch_id,
+            stall_start_tick=self.engine.now,
+            reason=reason,
         ):
             if patch_state.observable_stall_mask.size > 0:
                 patch_state.observable_stall_mask[0] ^= 1
@@ -503,6 +527,16 @@ class ShotRunner:
             if dropped_round
             else self._map_global_erasures(round_detector_indices, packet.erasure_flags)
         )
+        if not dropped_round:
+            if packet.leakage_flags:
+                patch_state.leakage_detectors_by_round[round_index] = self._map_global_erasures(
+                    round_detector_indices, packet.leakage_flags
+                )
+            if packet.soft_iq is not None:
+                patch_state.soft_iq_by_round[round_index] = packet.soft_iq
+            packet_metadata = getattr(packet, "metadata", None)
+            if packet_metadata:
+                patch_state.round_metadata_by_round[round_index] = packet_metadata
         self._mark_round_landed(patch_state, round_index)
         occupancy_units = _buffer_occupancy_units(system.syndrome_buffer)
         if occupancy_units > self.metrics.peak_buffer_units:
@@ -593,8 +627,10 @@ class ShotRunner:
             self.metrics.failed = True
             self.metrics.patch_failed.add(patch_id)
         elif policy == "rollback_stall":
-            rollback_ticks = max(self.shot_frame.rollback_penalty_ticks, us_to_ticks(1.0))
-            self._charge_qpu_stall(patch_state, rollback_ticks)
+            rollback_ticks = max(
+                int(getattr(self.shot_frame, "rollback_penalty_ticks", 0)), us_to_ticks(1.0)
+            )
+            self._charge_qpu_stall(patch_state, rollback_ticks, reason="rollback")
             self._apply_patch_stall(patch_state, barrier_round, rollback_ticks)
 
     def _sync_entangled_barrier(self, patch_state: PatchRunState, barrier_round: int) -> None:
@@ -691,8 +727,35 @@ class ShotRunner:
             if round_erasure:
                 erased_detectors.extend(round_erasure)
         erased_edges = _erased_detectors_to_edges(erased_detectors, window_model)
-        overlay = self.system.qpu.build_erasure_overlay(erased_edges, window_model.num_edges)
+        build_overlay = getattr(self.system.qpu, "build_erasure_overlay", None)
+        overlay = (
+            build_overlay(erased_edges, window_model.num_edges) if callable(build_overlay) else None
+        )
         metadata: dict[str, Any] = {"shot_idx": self.global_shot_index}
+        if patch_state.leakage_detectors_by_round:
+            leakage_flags = tuple(
+                detector_id
+                for round_index in range(start_round, end_round)
+                for detector_id in patch_state.leakage_detectors_by_round.get(round_index, ())
+            )
+            if leakage_flags:
+                metadata["leakage_flags"] = leakage_flags
+        if patch_state.soft_iq_by_round:
+            soft_iq_slice = {
+                round_index: patch_state.soft_iq_by_round[round_index]
+                for round_index in range(start_round, end_round)
+                if round_index in patch_state.soft_iq_by_round
+            }
+            if soft_iq_slice:
+                metadata["soft_iq_by_round"] = soft_iq_slice
+        if patch_state.round_metadata_by_round:
+            round_meta_slice = {
+                round_index: patch_state.round_metadata_by_round[round_index]
+                for round_index in range(start_round, end_round)
+                if round_index in patch_state.round_metadata_by_round
+            }
+            if round_meta_slice:
+                metadata["round_metadata"] = round_meta_slice
         if syndrome.size == 0 and isinstance(patch.catalog, TimingCatalog):
             metadata["size_bits"] = max(1, round_count * patch.catalog.bits_per_round)
         return DecodeJob(
@@ -897,12 +960,48 @@ class ShotRunner:
                 if queued_depth > self.metrics.barrier_queue_depth_max:
                     self.metrics.barrier_queue_depth_max = queued_depth
             if decode_stall_ticks > 0:
-                self._charge_qpu_stall(patch_state, decode_stall_ticks)
-            magic_outcome = system.qpu.magic_factory.request_state(cursor_ticks)
-            magic_delay_ticks = max(0, magic_outcome.wait_ticks)
+                self._charge_qpu_stall(patch_state, decode_stall_ticks, reason="decode_barrier")
+            magic_factory = getattr(system.qpu, "magic_factory", None)
+            magic_delay_ticks = 0
+            if magic_factory is not None:
+                patch_ids = (
+                    (patch_id, *patch.entangled_with) if patch.entangled_with else (patch_id,)
+                )
+                magic_outcome = invoke_request_state(
+                    magic_factory,
+                    cursor_ticks,
+                    patch_id=patch_id,
+                    patch_ids=patch_ids,
+                    zone_name=patch.zone_name,
+                    decoder_lag_ticks=decode_stall_ticks,
+                    barrier_round=barrier_round,
+                    window_id=window_spec.window_id,
+                    distance=patch.distance,
+                )
+                magic_delay_ticks = max(0, int(magic_outcome.wait_ticks))
+                if not bool(getattr(magic_outcome, "accepted", True)):
+                    if hasattr(system.qpu, "magic_state_rejections"):
+                        system.qpu.magic_state_rejections = (
+                            int(system.qpu.magic_state_rejections) + 1
+                        )
+                    self.metrics.failed = True
+                    self.metrics.patch_failed.add(patch_id)
+                else:
+                    sample_magic = getattr(system.qpu, "sample_magic_error", None)
+                    magic_error_flipped = (
+                        bool(sample_magic(magic_outcome))
+                        if callable(sample_magic)
+                        else bool(getattr(magic_outcome, "error_injected", False))
+                    )
+                    if magic_error_flipped:
+                        if patch_state.observable_stall_mask.size > 0:
+                            patch_state.observable_stall_mask[0] ^= 1
+                        else:
+                            self.metrics.failed = True
+                            self.metrics.patch_failed.add(patch_id)
             if magic_delay_ticks > 0:
                 magic_wait_ticks += magic_delay_ticks
-                self._charge_qpu_stall(patch_state, magic_delay_ticks)
+                self._charge_qpu_stall(patch_state, magic_delay_ticks, reason="magic_wait")
             total_barrier_stall_ticks = decode_stall_ticks + magic_delay_ticks
             cursor_ticks += magic_delay_ticks
             patch_state.last_barrier_resolved_ticks = max(
@@ -949,6 +1048,93 @@ class ShotRunner:
         _release_link_credit(system.feedback_link, feedback_arrived_at_ticks)
         if self.executor.is_stale_feedback(patch_state, window_spec.window_id, generation):
             return
+
+        def _finalize_landed_feedback(landed_at_ticks: int) -> None:
+            if self.executor.is_stale_feedback(patch_state, window_spec.window_id, generation):
+                return
+            feedback_latency_ticks = max(0, landed_at_ticks - finish_ticks)
+            patch_state.window_landed_ticks_by_window[window_spec.window_id] = landed_at_ticks
+
+            magic_wait_ticks = self._resolve_window_barriers(
+                patch_state=patch_state,
+                window_spec=window_spec,
+                last_round=last_round,
+                landed_ticks=landed_at_ticks,
+                barrier_span=barrier_span,
+            )
+
+            if release_retention and self.executor.consume_pin_holder(
+                patch_state, window_spec.window_id
+            ):
+                holder_tier = (
+                    retention_holder_tier
+                    if retention_holder_tier is not None
+                    else system.hierarchy.entry_tier
+                )
+                self.release_retention(
+                    patch_state,
+                    window_spec.window_id,
+                    round_keys,
+                    holder_tier=holder_tier,
+                    now_ticks=landed_at_ticks,
+                )
+
+            if not (feedback_dropped or dropped):
+                # Signal an uncongested window completion for AIMD escalation policies.
+                system.hierarchy.notify_congestion(None)
+
+            complete_at_ticks = landed_at_ticks + magic_wait_ticks
+            readout_latency_ticks = patch_state.readout_latency_ticks_by_round[last_round]
+            total_link_latency_ticks = (
+                patch_state.uplink_latency_ticks_by_round[last_round] + total_link_ticks
+            )
+            buffer_latency_ticks = patch_state.buffer_latency_ticks_by_round[last_round]
+            breakdown = LatencyBreakdown(
+                readout_us=ticks_to_us(readout_latency_ticks),
+                link_us=ticks_to_us(total_link_latency_ticks),
+                queue_us=ticks_to_us(
+                    total_queue_ticks + buffer_latency_ticks + dependency_wait_ticks
+                ),
+                decode_us=ticks_to_us(total_decode_ticks),
+                feedback_us=ticks_to_us(feedback_latency_ticks),
+                stall_us=ticks_to_us(magic_wait_ticks),
+            )
+            is_deadline_miss = deadline_ticks is not None and complete_at_ticks > deadline_ticks
+            if is_deadline_miss:
+                self.metrics.current_deadline_miss_run_windows += 1
+                if (
+                    self.metrics.current_deadline_miss_run_windows
+                    > self.metrics.max_deadline_miss_run_windows
+                ):
+                    self.metrics.max_deadline_miss_run_windows = (
+                        self.metrics.current_deadline_miss_run_windows
+                    )
+            else:
+                self.metrics.current_deadline_miss_run_windows = 0
+            self.executor.record_window_metrics(
+                patch_state, window_spec.window_id, breakdown, is_deadline_miss
+            )
+            if complete_at_ticks > self.metrics.max_ticks:
+                self.metrics.max_ticks = complete_at_ticks
+
+            if system.observers:
+                system._emit(
+                    "window_complete",
+                    landed_at_ticks,
+                    {
+                        "shot": self.shot_index,
+                        "patch": patch_id,
+                        "stream_id": patch_id,
+                        "window_id": window_spec.window_id,
+                        "layer": window_spec.kind,
+                        "deps": window_spec.depends_on,
+                        "tier": final_tier,
+                        "final_tier": final_tier,
+                        "latency_us": breakdown.total_us,
+                        "dropped": feedback_dropped or dropped,
+                    },
+                )
+
         if feedback_dropped:
             self.metrics.window_drop_count += 1
             zeros = tuple(0 for _ in flips)
@@ -959,89 +1145,45 @@ class ShotRunner:
                 feedback_arrived_at_ticks,
                 provisional=False,
             )
-            landed_at_ticks = max(feedback_arrived_at_ticks, drop_ready_ticks)
-        else:
-            landed_at_ticks = system.controller.send_feedback(feedback_arrived_at_ticks)
-        feedback_latency_ticks = max(0, landed_at_ticks - finish_ticks)
-        patch_state.window_landed_ticks_by_window[window_spec.window_id] = landed_at_ticks
+            _finalize_landed_feedback(max(feedback_arrived_at_ticks, drop_ready_ticks))
+            return
 
-        magic_wait_ticks = self._resolve_window_barriers(
-            patch_state=patch_state,
-            window_spec=window_spec,
-            last_round=last_round,
-            landed_ticks=landed_at_ticks,
-            barrier_span=barrier_span,
+        patch = patch_state.patch
+        span_start, span_end = (
+            barrier_span
+            if barrier_span is not None
+            else (window_spec.commit_start, window_spec.commit_end)
         )
-
-        if release_retention and self.executor.consume_pin_holder(
-            patch_state, window_spec.window_id
-        ):
-            holder_tier = (
-                retention_holder_tier
-                if retention_holder_tier is not None
-                else system.hierarchy.entry_tier
+        has_barrier = any(
+            span_start <= barrier_round < span_end for barrier_round in patch.t_barrier_rounds
+        )
+        feedback_kind = "t_barrier_feedforward" if has_barrier else "pauli_flip"
+        target_patches = (patch_id, *patch.entangled_with) if patch.entangled_with else (patch_id,)
+        async_feedback_handler = getattr(system.controller, "send_feedback_async", None)
+        if not callable(async_feedback_handler):
+            pulse_gen = getattr(system.controller, "pulse_gen", None)
+            async_feedback_handler = getattr(pulse_gen, "issue_feedback_async", None)
+        if callable(async_feedback_handler):
+            invoke_send_feedback_async(
+                async_feedback_handler,
+                feedback_arrived_at_ticks,
+                _finalize_landed_feedback,
+                patch_id=patch_id,
+                flips=flips,
+                feedback_kind=feedback_kind,
+                target_patches=target_patches,
             )
-            self.release_retention(
-                patch_state,
-                window_spec.window_id,
-                round_keys,
-                holder_tier=holder_tier,
-                now_ticks=landed_at_ticks,
-            )
+            return
 
-        if not (feedback_dropped or dropped):
-            # Signal an uncongested window completion for AIMD escalation policies.
-            system.hierarchy.notify_congestion(None)
-
-        complete_at_ticks = landed_at_ticks + magic_wait_ticks
-        readout_latency_ticks = patch_state.readout_latency_ticks_by_round[last_round]
-        total_link_latency_ticks = (
-            patch_state.uplink_latency_ticks_by_round[last_round] + total_link_ticks
+        landed_at_ticks = invoke_send_feedback(
+            system.controller,
+            feedback_arrived_at_ticks,
+            patch_id=patch_id,
+            flips=flips,
+            feedback_kind=feedback_kind,
+            target_patches=target_patches,
         )
-        buffer_latency_ticks = patch_state.buffer_latency_ticks_by_round[last_round]
-        breakdown = LatencyBreakdown(
-            readout_us=ticks_to_us(readout_latency_ticks),
-            link_us=ticks_to_us(total_link_latency_ticks),
-            queue_us=ticks_to_us(total_queue_ticks + buffer_latency_ticks + dependency_wait_ticks),
-            decode_us=ticks_to_us(total_decode_ticks),
-            feedback_us=ticks_to_us(feedback_latency_ticks),
-            stall_us=ticks_to_us(magic_wait_ticks),
-        )
-        is_deadline_miss = deadline_ticks is not None and complete_at_ticks > deadline_ticks
-        if is_deadline_miss:
-            self.metrics.current_deadline_miss_run_windows += 1
-            if (
-                self.metrics.current_deadline_miss_run_windows
-                > self.metrics.max_deadline_miss_run_windows
-            ):
-                self.metrics.max_deadline_miss_run_windows = (
-                    self.metrics.current_deadline_miss_run_windows
-                )
-        else:
-            self.metrics.current_deadline_miss_run_windows = 0
-        self.executor.record_window_metrics(
-            patch_state, window_spec.window_id, breakdown, is_deadline_miss
-        )
-        if complete_at_ticks > self.metrics.max_ticks:
-            self.metrics.max_ticks = complete_at_ticks
-
-        if system.observers:
-            system._emit(
-                "window_complete",
-                landed_at_ticks,
-                {
-                    "shot": self.shot_index,
-                    "patch": patch_id,
-                    "stream_id": patch_id,
-                    "window_id": window_spec.window_id,
-                    "layer": window_spec.kind,
-                    "deps": window_spec.depends_on,
-                    "tier": final_tier,
-                    "final_tier": final_tier,
-                    "latency_us": breakdown.total_us,
-                    "dropped": feedback_dropped or dropped,
-                },
-            )
+        _finalize_landed_feedback(landed_at_ticks)
 
     def finish_window_feedback(
         self,
@@ -1268,24 +1410,19 @@ class ShotRunner:
         """Apply catalog-level round burst errors so detector and observable parity stays exact."""
         system = self.system
         patch = patch_state.patch
-        zone = system.qpu.get_zone(patch.zone_name)
-        if zone.burst_prob <= 0.0 or float(system.qpu._rng.random()) >= zone.burst_prob:
-            return
-        system.qpu.burst_rounds_injected += 1
         round_faults = (
             patch.catalog._faults_by_round_min[round_index]
             if isinstance(patch.catalog, FaultCatalog)
             and 0 <= round_index < len(patch.catalog._faults_by_round_min)
             else ()
         )
-        if not round_faults:
+        sample_bursts = getattr(system.qpu, "sample_round_burst_faults", None)
+        if callable(sample_bursts):
+            fired_indices = sample_bursts(round_faults, zone_name=patch.zone_name)
+        else:
+            fired_indices = ()
+        if not fired_indices:
             return
-        multiplier = max(0.0, float(zone.burst_error_multiplier))
-        probabilities = np.array(
-            [min(0.45, fault.probability * multiplier) for fault in round_faults],
-            dtype=np.float64,
-        )
-        fired_indices = np.flatnonzero(system.qpu._rng.random(len(round_faults)) < probabilities)
         for fault_offset in fired_indices:
             fault_mechanism = round_faults[int(fault_offset)]
             for detector_id in fault_mechanism.detectors:
@@ -1307,6 +1444,7 @@ class ShotRunner:
         packet: Any,
         round_detectors: np.ndarray,
         round_detector_indices: tuple[int, ...],
+        release_credit: bool = True,
     ) -> None:
         """Admit a round delivered over uplink into retention buffer, stall if full, or launch."""
         system = self.system
@@ -1356,7 +1494,8 @@ class ShotRunner:
                     return
                 dropped_round = True
 
-        _release_link_credit(system.uplink, buffer_ready_at_ticks)
+        if release_credit:
+            _release_link_credit(system.uplink, buffer_ready_at_ticks)
         self._record_round_arrival(
             patch_state,
             round_index,
@@ -1430,36 +1569,132 @@ class ShotRunner:
                 leakage_flags=packet.leakage_flags,
                 soft_iq=packet.soft_iq,
                 is_final_round=packet.is_final_round,
+                metadata=getattr(packet, "metadata", None),
             )
-        packet, transfer_item, controller_ready_at_ticks = system.controller.ingest_round(
-            packet, emitted_at_ticks
-        )
 
-        def _deliver_uplink(
-            _item: TransferItem, uplink_arrived_at_ticks: int, link_dropped: bool
+        def _after_controller(
+            processed_packet: Any,
+            transfer_item: TransferItem | Sequence[TransferItem] | None,
+            controller_ready_at_ticks: int,
         ) -> None:
-            self._admit_uplink_round(
-                patch_state,
+            current_entry = (
                 round_index,
-                emitted_at_ticks=emitted_at_ticks,
-                controller_ready_at_ticks=controller_ready_at_ticks,
-                uplink_arrived_at_ticks=uplink_arrived_at_ticks,
-                link_dropped=link_dropped,
-                packet=packet,
-                round_detectors=round_detectors,
-                round_detector_indices=round_detector_indices,
+                emitted_at_ticks,
+                processed_packet,
+                round_detectors,
+                round_detector_indices,
             )
+            if transfer_item is None:
+                if processed_packet.is_final_round:
+                    raise ValueError(
+                        "Controller.ingest_round returned item=None on final round without "
+                        "flushing pending packed rounds."
+                    )
+                patch_state.pending_packed_rounds.append(current_entry)
+                return
 
-        if system.uplink is None:
-            _deliver_uplink(transfer_item, controller_ready_at_ticks, False)
+            if patch_state.pending_packed_rounds:
+                entries_to_admit = [*patch_state.pending_packed_rounds, current_entry]
+                patch_state.pending_packed_rounds.clear()
+            else:
+                entries_to_admit = [current_entry]
+
+            def _admit_entries(uplink_arrived_at_ticks: int, link_dropped: bool) -> None:
+                last_offset = len(entries_to_admit) - 1
+                for entry_offset, (
+                    entry_round,
+                    entry_emitted_ticks,
+                    entry_packet,
+                    entry_detectors,
+                    entry_detector_indices,
+                ) in enumerate(entries_to_admit):
+                    self._admit_uplink_round(
+                        patch_state,
+                        entry_round,
+                        emitted_at_ticks=entry_emitted_ticks,
+                        controller_ready_at_ticks=controller_ready_at_ticks,
+                        uplink_arrived_at_ticks=uplink_arrived_at_ticks,
+                        link_dropped=link_dropped,
+                        packet=entry_packet,
+                        round_detectors=entry_detectors,
+                        round_detector_indices=entry_detector_indices,
+                        release_credit=(entry_offset == last_offset),
+                    )
+
+            if isinstance(transfer_item, Sequence) and not isinstance(transfer_item, (str, bytes)):
+                fragments = list(transfer_item)
+                if not fragments:
+                    _admit_entries(controller_ready_at_ticks, False)
+                    return
+                if system.uplink is None:
+                    _admit_entries(controller_ready_at_ticks, False)
+                    return
+                remaining_fragments = [len(fragments)]
+                max_arrived_ticks = [controller_ready_at_ticks]
+                any_fragment_dropped = [False]
+
+                def _on_fragment(
+                    _frag_item: TransferItem, frag_arrived_at_ticks: int, frag_dropped: bool
+                ) -> None:
+                    if frag_arrived_at_ticks > max_arrived_ticks[0]:
+                        max_arrived_ticks[0] = frag_arrived_at_ticks
+                    if frag_dropped:
+                        any_fragment_dropped[0] = True
+                    remaining_fragments[0] -= 1
+                    if remaining_fragments[0] > 0:
+                        _release_link_credit(system.uplink, frag_arrived_at_ticks)
+                    else:
+                        _admit_entries(max_arrived_ticks[0], any_fragment_dropped[0])
+
+                for fragment in fragments:
+                    system.uplink.send(fragment, controller_ready_at_ticks, _on_fragment)
+                return
+
+            if system.uplink is None:
+                _admit_entries(controller_ready_at_ticks, False)
+            else:
+                system.uplink.send(
+                    transfer_item,
+                    controller_ready_at_ticks,
+                    lambda _item, arrived_ticks, dropped: _admit_entries(arrived_ticks, dropped),
+                )
+
+        if hasattr(system.controller, "ingest_round_async"):
+            system.controller.ingest_round_async(packet, emitted_at_ticks, _after_controller)
         else:
-            system.uplink.send(transfer_item, controller_ready_at_ticks, _deliver_uplink)
+            processed_packet, transfer_item, controller_ready_at_ticks = (
+                system.controller.ingest_round(packet, emitted_at_ticks)
+            )
+            _after_controller(processed_packet, transfer_item, controller_ready_at_ticks)
 
     def _schedule_next_qpu_round(self, patch_state: PatchRunState) -> None:
         patch = patch_state.patch
         round_index = patch_state.next_round_index
         if round_index >= patch.total_rounds:
             return
+        if (
+            hasattr(self.system.qpu, "next_round_tick")
+            and round_index > patch_state.dynamic_scheduled_round
+        ):
+            base_tick = (
+                int(patch.start_offset_ticks)
+                if round_index == 0
+                else max(self.engine.now, int(patch_state.round_timestamps_ticks[round_index - 1]))
+            )
+            next_round_tick_callable = self.system.qpu.next_round_tick
+            try:
+                scheduled_tick = int(
+                    next_round_tick_callable(
+                        round_index,
+                        base_tick,
+                        zone_name=patch.zone_name,
+                        patch_id=patch.patch_id,
+                    )
+                )
+            except TypeError:
+                scheduled_tick = int(next_round_tick_callable(round_index, base_tick))
+            patch_state.round_timestamps_ticks[round_index] = scheduled_tick
+            patch_state.dynamic_scheduled_round = round_index
         qpu_ticks = max(self.engine.now, int(patch_state.round_timestamps_ticks[round_index]))
         generation = patch_state.qpu_round_generation
         self.engine.schedule_at(
@@ -1580,10 +1815,12 @@ class ShotRunner:
                     self.metrics.failed = True
                     self.metrics.patch_failed.add(patch.patch_id)
                     break
-            if (
-                self.system.barrier_violation_policy == "logical_error"
-                and patch.patch_id in self.shot_frame._violated_patches
-            ):
+            patch_violated = (
+                bool(self.shot_frame.is_patch_violated(patch.patch_id))
+                if hasattr(self.shot_frame, "is_patch_violated")
+                else patch.patch_id in getattr(self.shot_frame, "_violated_patches", ())
+            )
+            if self.system.barrier_violation_policy == "logical_error" and patch_violated:
                 self.metrics.failed = True
                 self.metrics.patch_failed.add(patch.patch_id)
 
@@ -1628,8 +1865,11 @@ class ShotRunner:
             self._record_barrier_reactions(patch_state)
 
         self._score_logical_observables()
-        self.metrics.barrier_violation_count = self.shot_frame.stats.barrier_violations
-        self.metrics.pauli_frame_stats = self.shot_frame.stats
+        frame_stats = getattr(self.shot_frame, "stats", None)
+        if frame_stats is None:
+            frame_stats = PauliFrameStats()
+        self.metrics.barrier_violation_count = frame_stats.barrier_violations
+        self.metrics.pauli_frame_stats = frame_stats
         if isinstance(self.executor, SpeculativeExecutor):
             speculation_totals = SpeculationTotals()
             for patch_state in self.patch_states.values():

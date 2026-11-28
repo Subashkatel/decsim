@@ -217,7 +217,7 @@ class SpeculativeExecutor(SlidingExecutor):
     ) -> None:
         runner = self.runner
         patch_id = patch_state.patch.patch_id
-        rollback_penalty_ticks = runner.shot_frame.rollback_penalty_ticks
+        rollback_penalty_ticks = int(getattr(runner.shot_frame, "rollback_penalty_ticks", 0))
         if rollback_penalty_ticks > 0:
             runner.metrics.stall_ticks += rollback_penalty_ticks
             runner.metrics.patch_stall_ticks_by_patch[patch_id] = (

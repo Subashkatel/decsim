@@ -11,7 +11,10 @@ Implements:
 from __future__ import annotations
 
 import dataclasses
+import functools
+import inspect
 import math
+from typing import Any
 
 import numpy as np
 
@@ -25,6 +28,76 @@ class MagicStateOutcome:
     output_error_rate: float
     accepted: bool
     attempts: int = 1
+    error_injected: bool | None = None
+    complementary_gap: float | None = None
+    source_id: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+@functools.lru_cache(maxsize=128)
+def _factory_accepted_kwargs(func: Any) -> tuple[frozenset[str], bool]:
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return frozenset(), False
+    names: set[str] = set()
+    has_var_kw = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            names.add(param.name)
+    return frozenset(names), has_var_kw
+
+
+def invoke_request_state(
+    factory: Any,
+    now: int,
+    *,
+    patch_id: Any = None,
+    patch_ids: tuple[Any, ...] | None = None,
+    zone_name: str | None = None,
+    target_error_rate: float | None = None,
+    decoder_lag_ticks: int = 0,
+    barrier_round: int | None = None,
+    window_id: int | None = None,
+    distance: int | None = None,
+) -> MagicStateOutcome:
+    """Invoke `factory.request_state` passing only kwargs accepted by its signature."""
+    fn = factory.request_state
+    key_fn = getattr(fn, "__func__", fn)
+    accepted, has_var_kw = _factory_accepted_kwargs(key_fn)
+    optional_names = {
+        "patch_id",
+        "patch_ids",
+        "zone_name",
+        "target_error_rate",
+        "decoder_lag_ticks",
+        "barrier_round",
+        "context",
+    }
+    if not has_var_kw and not (accepted & optional_names):
+        return fn(now)
+    kwargs: dict[str, Any] = {
+        "patch_id": patch_id,
+        "patch_ids": patch_ids,
+        "zone_name": zone_name,
+        "target_error_rate": target_error_rate,
+        "decoder_lag_ticks": decoder_lag_ticks,
+        "barrier_round": barrier_round,
+    }
+    if has_var_kw or "context" in accepted:
+        kwargs["context"] = {
+            "barrier_round": barrier_round,
+            "window_id": window_id,
+            "distance": distance,
+        }
+    if has_var_kw:
+        return fn(now, **kwargs)
+    return fn(now, **{k: v for k, v in kwargs.items() if k in accepted})
 
 
 class InfiniteFactory:
@@ -37,6 +110,11 @@ class InfiniteFactory:
     def reset_stats(self) -> None:
         """Reset cumulative consumption counter."""
         self.states_consumed = 0
+
+    def peek_available(self, now: int, *, zone_name: str | None = None) -> int | None:
+        """Return `None` indicating unbounded immediate availability."""
+        del now, zone_name
+        return None
 
     def request_state(self, now: int) -> MagicStateOutcome:
         """Return a ready magic state immediately at `now`."""
@@ -89,6 +167,11 @@ class Distillation15To1:
         """Reset per-shot distillation clock & buffer level between shots."""
         self._last_prod_tick = 0
         self.ready_states = self._initial_states
+
+    def peek_available(self, now: int, *, zone_name: str | None = None) -> int:
+        """Return currently buffered ready states (non-blocking `CheckMagic` probe)."""
+        del now, zone_name
+        return int(self.ready_states)
 
     def reset_stats(self) -> None:
         """Reset distillation RNG, buffer level, and cumulative counters."""

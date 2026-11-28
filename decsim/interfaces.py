@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -126,6 +126,8 @@ class TransferItem:
     priority: int = 0
     ecn_capable: bool = True
     payload: Any = None
+    direction: str = ""
+    metadata: dict[str, Any] | None = None
 
     @property
     def total_bits(self) -> int:
@@ -197,6 +199,7 @@ class SyndromePacket:
     leakage_flags: tuple[int, ...] = ()
     soft_iq: np.ndarray | None = None
     is_final_round: bool = False
+    metadata: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.size_bits == 0 and self.detectors is not None:
@@ -476,4 +479,194 @@ class Observer(Protocol):
 
     def on_event(self, kind: str, tick: int, data: dict[str, Any]) -> None:
         """Handle one timestamped simulation event."""
+        ...
+
+
+@runtime_checkable
+class PauliFrameProtocol(Protocol):
+    """Pauli-frame register bank & non-Clifford barrier tracker.
+
+    Optional hooks: `on_logical_op(gate, patches, now, *, metadata=None) -> int`,
+    `resolve_measurement(patch_id, basis, raw_bit, now) -> int`,
+    `rollback_penalty_ticks: int`, `stats: PauliFrameStats`.
+    """
+
+    def spawn_for_shot(self, num_observables: int) -> PauliFrameProtocol:
+        """Create a fresh per-shot Pauli-frame instance for `num_observables`."""
+        ...
+
+    def commit(
+        self,
+        patch_id: object,
+        window_id: Hashable,
+        flips: Sequence[int],
+        now: int,
+        *,
+        provisional: bool = False,
+    ) -> int:
+        """Apply logical `flips` for `(patch_id, window_id)` and return ready tick."""
+        ...
+
+    def apply_repair_delta(
+        self,
+        patch_id: object,
+        window_id: Hashable,
+        delta: Sequence[int],
+        now: int,
+    ) -> tuple[int, bool]:
+        """Apply an explicit XOR `delta` repair; return `(ready_tick, violated_barrier)`."""
+        ...
+
+    def reset_window(self, patch_id: object, window_id: Hashable) -> None:
+        """Undo previously committed flips for a squashed speculative window."""
+        ...
+
+    def cross_non_clifford_barrier(
+        self,
+        patch_id: object,
+        up_to_window_id: int,
+        *,
+        window_ids: Sequence[int] | None = None,
+        stall_ticks: int = 0,
+    ) -> bool:
+        """Record a non-Clifford T-gate barrier on `patch_id`."""
+        ...
+
+    def get_frame(self, patch_id: object) -> tuple[int, ...]:
+        """Return current accumulated Pauli-frame parity tuple for `patch_id`."""
+        ...
+
+    def is_patch_violated(self, patch_id: object) -> bool:
+        """Return True iff `patch_id` suffered a non-Clifford barrier violation."""
+        ...
+
+
+@runtime_checkable
+class DigitizerProtocol(Protocol):
+    """Readout ADC + IQ discriminator stage (optional: `reset_for_shot`, `reset_stats`)."""
+
+    def process(self, packet: SyndromePacket, now: int) -> tuple[SyndromePacket, int]:
+        """Process one round packet and return `(updated_packet, ready_tick)`."""
+        ...
+
+
+@runtime_checkable
+class EventFormerProtocol(Protocol):
+    """Detection-event former (optional: `reset` / `reset_for_shot`, `reset_stats`)."""
+
+    def form(self, packet: SyndromePacket, now: int) -> tuple[SyndromePacket, int]:
+        """Form detection events for `packet` and return `(updated_packet, ready_tick)`."""
+        ...
+
+
+@runtime_checkable
+class RoundPackerProtocol(Protocol):
+    """Syndrome packet framer (optional: `reset_for_shot`, `reset_stats`)."""
+
+    def pack(
+        self,
+        packet: SyndromePacket,
+        now: int,
+        *,
+        deadline_ticks: int | None = None,
+    ) -> tuple[TransferItem | Sequence[TransferItem] | None, int]:
+        """Frame `packet` into 0, 1, or many `TransferItem`s and return `(items, ready_tick)`."""
+        ...
+
+
+@runtime_checkable
+class PulseGeneratorProtocol(Protocol):
+    """Feed-forward pulse generator (optional: `issue_feedback_async`, `attach_engine`)."""
+
+    def issue_feedback(self, now: int) -> int:
+        """Charge pulse generation delay and return QPU arrival tick."""
+        ...
+
+
+@runtime_checkable
+class ControllerProtocol(Protocol):
+    """QPU-to-decoder readout & feed-forward controller.
+
+    Optional hooks: `ingest_round_async(packet, now, on_ready)`,
+    `send_feedback_async(now, on_landed, **context)`, `attach_engine(engine)`,
+    `reset_for_shot()`, `reset_stats()`, `supports_timing_batch: bool`.
+    """
+
+    def ingest_round(
+        self,
+        packet: SyndromePacket,
+        now: int,
+        *,
+        deadline_ticks: int | None = None,
+    ) -> tuple[SyndromePacket, TransferItem | Sequence[TransferItem] | None, int]:
+        """Ingest one QPU round and return `(packet, item_or_items_or_none, ready_tick)`."""
+        ...
+
+    def send_feedback(self, now: int) -> int:
+        """Send a feed-forward correction pulse back to the QPU and return landed tick."""
+        ...
+
+
+@runtime_checkable
+class MagicStateFactoryProtocol(Protocol):
+    """Magic-state distillation or cultivation factory.
+
+    Optional hooks: `peek_available(now, *, zone_name=None) -> int | None`,
+    `reset_for_shot()`, `reset_stats()`, `attach_engine(engine)`.
+    """
+
+    def request_state(self, now: int) -> Any:
+        """Request one magic state at `now` and return a `MagicStateOutcome`-like object."""
+        ...
+
+
+@runtime_checkable
+class QPUProtocol(Protocol):
+    """Quantum hardware timing, packet emission, and stall-noise model.
+
+    Optional hooks: `magic_factory`, `next_round_tick(round_idx, now)`,
+    `sample_round_burst_faults(round_faults, *, zone_name=None)`,
+    `build_erasure_overlay(erasure_flags, num_edges)`, `sample_magic_error(outcome)`,
+    `evidence_by_component()`, `reset_for_shot()`, `reset_stats()`,
+    `supports_timing_batch: bool`.
+    """
+
+    def round_timestamps(
+        self,
+        num_rounds: int,
+        *,
+        zone_name: str | None = None,
+        start_tick: int = 0,
+    ) -> Sequence[int]:
+        """Return completion timestamps for `num_rounds` stabilizer rounds."""
+        ...
+
+    def nominal_round_ticks(self, zone_name: str | None = None) -> int:
+        """Return nominal single-round duration in ticks for `zone_name`."""
+        ...
+
+    def emit_round_packet(
+        self,
+        *,
+        block_id: Any,
+        round_idx: int,
+        t_ready_ticks: int,
+        detectors: np.ndarray,
+        zone_name: str | None = None,
+        is_final_round: bool = False,
+        skip_burst: bool = False,
+    ) -> SyndromePacket:
+        """Emit one round's `SyndromePacket`."""
+        ...
+
+    def apply_stall(
+        self,
+        stall_ticks: int,
+        *,
+        zone_name: str | None = None,
+        distance: int | None = None,
+        physical_error_rate: float | None = None,
+        noise_model: str | None = None,
+    ) -> bool:
+        """Record a QPU barrier/buffer stall; return True if idling noise flips the frame."""
         ...

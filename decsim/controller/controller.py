@@ -13,12 +13,97 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
+import inspect
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 
-from decsim.engine import ns_to_ticks
+from decsim.engine import Engine, ns_to_ticks
 from decsim.interfaces import SyndromePacket, TransferItem
+
+
+@functools.lru_cache(maxsize=128)
+def _accepted_kwargs(func: Any) -> tuple[frozenset[str], bool]:
+    """Return `(accepted_kwarg_names, has_var_keyword)` for a callable."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return frozenset(), False
+    names: set[str] = set()
+    has_var_kw = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            names.add(param.name)
+    return frozenset(names), has_var_kw
+
+
+def invoke_send_feedback(
+    controller: Any,
+    now: int,
+    *,
+    patch_id: Any = None,
+    flips: tuple[int, ...] = (),
+    feedback_kind: str = "pauli_flip",
+    payload: Any = None,
+    target_patches: tuple[Any, ...] | None = None,
+) -> int:
+    """Invoke `controller.send_feedback` passing only kwargs accepted by its signature."""
+    fn = controller.send_feedback
+    key_fn = getattr(fn, "__func__", fn)
+    accepted, has_var_kw = _accepted_kwargs(key_fn)
+    if not has_var_kw and not (
+        accepted & {"patch_id", "flips", "feedback_kind", "payload", "target_patches"}
+    ):
+        return int(fn(now))
+    all_kwargs = {
+        "patch_id": patch_id,
+        "flips": flips,
+        "feedback_kind": feedback_kind,
+        "payload": payload,
+        "target_patches": target_patches,
+    }
+    if has_var_kw:
+        return int(fn(now, **all_kwargs))
+    return int(fn(now, **{k: v for k, v in all_kwargs.items() if k in accepted}))
+
+
+def invoke_send_feedback_async(
+    fn: Callable[..., Any],
+    now: int,
+    on_landed: Callable[[int], None],
+    *,
+    patch_id: Any = None,
+    flips: tuple[int, ...] = (),
+    feedback_kind: str = "pauli_flip",
+    payload: Any = None,
+    target_patches: tuple[Any, ...] | None = None,
+) -> None:
+    """Invoke async feedback hook passing only kwargs accepted by its signature."""
+    key_fn = getattr(fn, "__func__", fn)
+    accepted, has_var_kw = _accepted_kwargs(key_fn)
+    if not has_var_kw and not (
+        accepted & {"patch_id", "flips", "feedback_kind", "payload", "target_patches"}
+    ):
+        fn(now, on_landed)
+        return
+    all_kwargs = {
+        "patch_id": patch_id,
+        "flips": flips,
+        "feedback_kind": feedback_kind,
+        "payload": payload,
+        "target_patches": target_patches,
+    }
+    if has_var_kw:
+        fn(now, on_landed, **all_kwargs)
+    else:
+        fn(now, on_landed, **{k: v for k, v in all_kwargs.items() if k in accepted})
 
 
 @dataclasses.dataclass
@@ -44,6 +129,7 @@ class Digitizer:
             leakage_flags=packet.leakage_flags,
             soft_iq=packet.soft_iq,
             is_final_round=packet.is_final_round,
+            metadata=packet.metadata,
         )
         return out, ready
 
@@ -87,6 +173,7 @@ class EventFormer:
                 leakage_flags=packet.leakage_flags,
                 soft_iq=packet.soft_iq,
                 is_final_round=packet.is_final_round,
+                metadata=packet.metadata,
             )
             return out, ready
 
@@ -113,6 +200,7 @@ class EventFormer:
             leakage_flags=packet.leakage_flags,
             soft_iq=packet.soft_iq,
             is_final_round=packet.is_final_round,
+            metadata=packet.metadata,
         )
         return out, ready
 
@@ -149,6 +237,8 @@ class RoundPacker:
             header_bits=self.header_bits,
             deadline_ticks=deadline_ticks,
             payload=packet,
+            direction="uplink",
+            metadata=packet.metadata,
         )
         return item, ready
 
@@ -187,10 +277,18 @@ class Controller:
     @property
     def readout_pipeline_ticks(self) -> int:
         """Total deterministic readout path latency through the controller."""
-        total = self.digitizer.adc_latency_ticks + self.packer.pack_latency_ticks
+        total = int(getattr(self.digitizer, "adc_latency_ticks", 0)) + int(
+            getattr(self.packer, "pack_latency_ticks", 0)
+        )
         if self.event_former_in_controller:
-            total += self.event_former.xor_latency_ticks
+            total += int(getattr(self.event_former, "xor_latency_ticks", 0))
         return total
+
+    def attach_engine(self, engine: Engine) -> None:
+        """Forward discrete-event `Engine` binding to any sub-block supporting it."""
+        for sub in (self.digitizer, self.event_former, self.packer, self.pulse_gen):
+            if hasattr(sub, "attach_engine"):
+                sub.attach_engine(engine)
 
     def ingest_round(
         self,
@@ -198,7 +296,7 @@ class Controller:
         now: int,
         *,
         deadline_ticks: int | None = None,
-    ) -> tuple[SyndromePacket, TransferItem, int]:
+    ) -> tuple[SyndromePacket, TransferItem | Sequence[TransferItem] | None, int]:
         """Process one QPU round through ADC -> [EventFormer] -> Packer."""
         pkt, t = self.digitizer.process(packet, now)
         if self.event_former_in_controller:
@@ -210,15 +308,31 @@ class Controller:
         """Send a feed-forward correction pulse back to the QPU."""
         return self.pulse_gen.issue_feedback(now)
 
+    def reset_for_shot(self) -> None:
+        """Reset all stateful controller sub-blocks between shots."""
+        for sub in (self.digitizer, self.event_former, self.packer, self.pulse_gen):
+            if hasattr(sub, "reset_for_shot"):
+                sub.reset_for_shot()
+            elif hasattr(sub, "reset"):
+                sub.reset()
+
     def reset(self) -> None:
-        """Reset stateful controller sub-blocks between shots."""
-        self.event_former.reset()
+        """Backward-compatible alias for `reset_for_shot()`."""
+        self.reset_for_shot()
 
     def reset_stats(self) -> None:
         """Reset cumulative controller counters at the start of a new run."""
-        self.reset()
-        self.digitizer.packets_digitized = 0
-        self.event_former.events_formed = 0
-        self.event_former.history_evictions = 0
-        self.packer._seq = 0
-        self.pulse_gen.pulses_emitted = 0
+        self.reset_for_shot()
+        for sub in (self.digitizer, self.event_former, self.packer, self.pulse_gen):
+            if hasattr(sub, "reset_stats"):
+                sub.reset_stats()
+        if hasattr(self.digitizer, "packets_digitized"):
+            self.digitizer.packets_digitized = 0
+        if hasattr(self.event_former, "events_formed"):
+            self.event_former.events_formed = 0
+        if hasattr(self.event_former, "history_evictions"):
+            self.event_former.history_evictions = 0
+        if hasattr(self.packer, "_seq"):
+            self.packer._seq = 0
+        if hasattr(self.pulse_gen, "pulses_emitted"):
+            self.pulse_gen.pulses_emitted = 0

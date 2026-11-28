@@ -98,6 +98,44 @@ class PauliFrame:
         self.stats.total_rollback_ticks += self.rollback_penalty_ticks
         return ready + self.rollback_penalty_ticks
 
+    def spawn_for_shot(self, num_observables: int) -> PauliFrame:
+        """Construct a fresh per-shot PauliFrame with identical hardware parameters."""
+        return PauliFrame(
+            num_observables=max(1, int(num_observables)),
+            write_ports=len(self._port_free),
+            clock=self.clock,
+            write_cycles=self.write_cycles,
+            rollback_penalty_ticks=self.rollback_penalty_ticks,
+        )
+
+    def is_patch_violated(self, patch_id: object) -> bool:
+        """Return True iff `patch_id` experienced a non-Clifford barrier violation."""
+        return patch_id in self._violated_patches
+
+    def on_logical_op(
+        self,
+        gate: str,
+        patches: Sequence[object],
+        now: int,
+        *,
+        metadata: dict[str, object] | None = None,
+    ) -> int:
+        """Optional hook for multi-patch Clifford frame conjugation (returns ready tick)."""
+        del gate, patches, metadata
+        return now
+
+    def resolve_measurement(
+        self,
+        patch_id: object,
+        basis: str,
+        raw_bit: int,
+        now: int,
+    ) -> int:
+        """Resolve a logical measurement outcome against the current Pauli frame."""
+        del basis, now
+        frame = self.get_frame(patch_id)
+        return (int(raw_bit) ^ (frame[0] if frame else 0)) & 1
+
     def get_frame(self, patch_id: object) -> tuple[int, ...]:
         """Return current accumulated Pauli frame parity tuple for `patch_id`."""
         vec = self._frames.get(patch_id)
@@ -113,8 +151,11 @@ class PauliFrame:
         now: int,
         *,
         provisional: bool = False,
+        confidence: float | None = None,
+        metadata: dict[str, object] | None = None,
     ) -> int:
         """Apply logical `flips` for `(patch_id, window_id)` to the Pauli frame."""
+        del confidence, metadata
         ready = self._claim_write_port(now)
         key = (patch_id, window_id)
         prev = self._window_flips.get(key)
@@ -150,11 +191,15 @@ class PauliFrame:
     def apply_repair_delta(
         self,
         patch_id: object,
-        window_id: int,
+        window_id: Hashable,
         delta: Sequence[int],
         now: int,
+        *,
+        confidence: float | None = None,
+        metadata: dict[str, object] | None = None,
     ) -> tuple[int, bool]:
         """Apply an explicit XOR `delta` repair; return `(ready_tick, violated_barrier)`."""
+        del confidence, metadata
         ready = self._claim_write_port(now)
         key = (patch_id, window_id)
         prev = self._window_flips.get(key)
@@ -178,7 +223,7 @@ class PauliFrame:
                 self.stats.commuted_repairs += 1
         return ready, violated
 
-    def reset_window(self, patch_id: object, window_id: int) -> None:
+    def reset_window(self, patch_id: object, window_id: Hashable) -> None:
         """Undo any previously committed flips for a squashed speculative window."""
         key = (patch_id, window_id)
         prev = self._window_flips.pop(key, None)
@@ -195,8 +240,9 @@ class PauliFrame:
         *,
         window_ids: Sequence[int] | None = None,
         stall_ticks: int = 0,
+        patch_ids: Sequence[object] | None = None,
     ) -> bool:
-        """Record a non-Clifford T-gate barrier on `patch_id`.
+        """Record a non-Clifford T-gate barrier on `patch_id` (or subset `patch_ids`).
 
         When `window_ids` is supplied (e.g. non-monotonic `ParallelWindow` IDs),
         marks those exact window IDs as barrier-crossed; otherwise marks
@@ -208,11 +254,13 @@ class PauliFrame:
             if window_ids is not None
             else tuple(range(up_to_window_id + 1))
         )
-        crossed = self._crossed_barrier_windows.setdefault(patch_id, set())
-        crossed.update(targets)
+        pids = tuple(patch_ids) if patch_ids is not None else (patch_id,)
+        for pid in pids:
+            crossed = self._crossed_barrier_windows.setdefault(pid, set())
+            crossed.update(targets)
         if stall_ticks > 0:
             self.stats.barrier_stalls += 1
             self.stats.total_barrier_stall_ticks += stall_ticks
         if not targets:
             return True
-        return all((patch_id, wid) in self._finalized for wid in targets)
+        return all((pid, wid) in self._finalized for pid in pids for wid in targets)

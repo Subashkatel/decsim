@@ -40,9 +40,12 @@ from decsim.hierarchy import (
     TierEdge,
 )
 from decsim.interfaces import (
+    ControllerProtocol,
     IntegrationScope,
     LinkModel,
     Observer,
+    PauliFrameProtocol,
+    QPUProtocol,
     SyndromeBufferProtocol,
     TierContract,
     WindowManagerProtocol,
@@ -91,14 +94,14 @@ class System:
         self,
         *,
         hierarchy: DecodeHierarchy,
-        qpu: QPU | None = None,
-        controller: Controller | None = None,
+        qpu: QPUProtocol | None = None,
+        controller: ControllerProtocol | None = None,
         window_manager: WindowManagerProtocol | None = None,
         syndrome_buffer: SyndromeBufferProtocol | None = None,
-        retention: RoundRetention | None = None,
+        retention: Any = None,
         uplink: LinkModel | None = None,
         feedback_link: LinkModel | None = None,
-        pauli_frame: PauliFrame | None = None,
+        pauli_frame: PauliFrameProtocol | None = None,
         deadline_us: float | None = None,
         barrier_mode: str = "stall",
         barrier_violation_policy: Literal[
@@ -310,7 +313,23 @@ class System:
             if lnk is None or id(lnk) in seen_links:
                 continue
             seen_links.add(id(lnk))
-            if hasattr(lnk, "energy_pj_by_stage"):
+            if hasattr(lnk, "telemetry_by_stage"):
+                stage_data = lnk.telemetry_by_stage()
+                for st, metrics in stage_data.items():
+                    dyn_mw = float(metrics.get("energy_pj", 0.0)) * 1e-9 / horizon_s
+                    stat_mw = float(metrics.get("static_mw", 0.0))
+                    if stat_mw > 0.0:
+                        stage_mw[st] = stage_mw.get(st, 0.0) + stat_mw
+                    tot_lnk_mw = stat_mw + dyn_mw
+                    if tot_lnk_mw > 0.0:
+                        link_stage_mw[st] = link_stage_mw.get(st, 0.0) + tot_lnk_mw
+                        active_stage_mw[st] = active_stage_mw.get(st, 0.0) + tot_lnk_mw
+                    if "budget_mw" in metrics and metrics["budget_mw"] is not None:
+                        bmw = float(metrics["budget_mw"])
+                        stage_budgets[st] = (
+                            min(stage_budgets[st], bmw) if st in stage_budgets else bmw
+                        )
+            elif hasattr(lnk, "energy_pj_by_stage"):
                 e_map, b_map = lnk.energy_pj_by_stage()
                 for st, e_pj in e_map.items():
                     # 1 pJ / 1 s = 1e-12 W = 1e-9 mW
@@ -359,9 +378,12 @@ class System:
 
         self._window_model_cache.clear()
         self.hierarchy.reset_run_stats()
-        self.retention.reset_stats()
-        self.qpu.reset_stats()
-        self.controller.reset_stats()
+        if hasattr(self.retention, "reset_stats"):
+            self.retention.reset_stats()
+        if hasattr(self.qpu, "reset_stats"):
+            self.qpu.reset_stats()
+        if hasattr(self.controller, "reset_stats"):
+            self.controller.reset_stats()
         if self.uplink is not None and hasattr(self.uplink, "reset_stats"):
             self.uplink.reset_stats()
         if self.feedback_link is not None and hasattr(self.feedback_link, "reset_stats"):
@@ -629,9 +651,15 @@ class System:
         total_patch_rounds = 0
         eff_logical_cycles = 0.0
         for patch in workload.patches:
-            p_round_us = ticks_to_us(
-                self.qpu.get_zone(patch.zone_name).round_clock.round_duration_ticks(0)
-            )
+            if hasattr(self.qpu, "nominal_round_ticks"):
+                p_round_us = ticks_to_us(self.qpu.nominal_round_ticks(patch.zone_name))
+            elif hasattr(self.qpu, "get_zone"):
+                p_round_us = ticks_to_us(
+                    self.qpu.get_zone(patch.zone_name).round_clock.round_duration_ticks(0)
+                )
+            else:
+                ts_sample = self.qpu.round_timestamps(1, zone_name=patch.zone_name)
+                p_round_us = ticks_to_us(int(ts_sample[0])) if ts_sample else 1.0
             p_cycle_s = max(1e-9, p_round_us * 1e-6 * max(1, patch.distance))
             peak_qlops += 1.0 / p_cycle_s
             p_nominal_s = patch.total_rounds * p_round_us * 1e-6
@@ -671,9 +699,14 @@ class System:
         keeps_up = not is_diverging
 
         comp_ev: dict[str, Any] = {}
-        for z_name, z_obj in self.qpu.zones.items():
-            if hasattr(z_obj, "evidence"):
-                comp_ev[f"qpu:zone:{z_name}"] = z_obj.evidence
+        if hasattr(self.qpu, "evidence_by_component"):
+            comp_ev.update(self.qpu.evidence_by_component())
+        elif hasattr(self.qpu, "zones") and isinstance(self.qpu.zones, dict):
+            for z_name, z_obj in self.qpu.zones.items():
+                if hasattr(z_obj, "evidence"):
+                    comp_ev[f"qpu:zone:{z_name}"] = z_obj.evidence
+        elif hasattr(self.qpu, "evidence"):
+            comp_ev["qpu"] = self.qpu.evidence
         if self.uplink is not None and hasattr(self.uplink, "evidence"):
             comp_ev["link:uplink"] = self.uplink.evidence
         if self.feedback_link is not None and hasattr(self.feedback_link, "evidence"):
@@ -743,9 +776,11 @@ class System:
             extra_payload["barrier_reaction_hist"] = barrier_rxn_hist
         extra_payload["non_converged_total"] = sum(tr.non_converged for tr in tier_reports.values())
         extra_payload["retention"] = {
-            "per_stream_overflows": self.retention.per_stream_overflows,
-            "overflow_events_per_stream": dict(self.retention.overflow_events_per_stream),
-            "peak_units_per_stream": dict(self.retention.peak_units_per_stream),
+            "per_stream_overflows": int(getattr(self.retention, "per_stream_overflows", 0)),
+            "overflow_events_per_stream": dict(
+                getattr(self.retention, "overflow_events_per_stream", {})
+            ),
+            "peak_units_per_stream": dict(getattr(self.retention, "peak_units_per_stream", {})),
         }
 
         report = ShotReport(

@@ -206,6 +206,13 @@ class PatchRunState:
     uplink_latency_ticks_by_round: dict[int, int] = dataclasses.field(default_factory=dict)
     buffer_latency_ticks_by_round: dict[int, int] = dataclasses.field(default_factory=dict)
     erased_detectors_by_round: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    leakage_detectors_by_round: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    soft_iq_by_round: dict[int, np.ndarray] = dataclasses.field(default_factory=dict)
+    round_metadata_by_round: dict[int, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    pending_packed_rounds: list[tuple[int, int, Any, np.ndarray, tuple[int, ...]]] = (
+        dataclasses.field(default_factory=list)
+    )
+    dynamic_scheduled_round: int = -1
     buffer_key_by_round: dict[int, Any] = dataclasses.field(default_factory=dict)
     launched_windows: set[int] = dataclasses.field(default_factory=set)
     committed_windows: set[int] = dataclasses.field(default_factory=set)

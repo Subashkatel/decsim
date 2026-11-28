@@ -34,9 +34,11 @@ class ParallelExecutor(SlidingExecutor):
             # bounded by already-committed flanking Layer-A windows.
             start_round, end_round = window_spec.commit_start, window_spec.commit_end
             commit_start, commit_end = window_spec.commit_start, window_spec.commit_end
-        elif escalation_slice is not None and escalation_slice.scope_name == "redo_window":
-            start_round, end_round = escalation_slice.start_round, escalation_slice.end_round
-            commit_start, commit_end = escalation_slice.commit_start, escalation_slice.commit_end
+        elif escalation_slice is not None and escalation_slice.scope_name not in ("double_window",):
+            start_round = max(0, escalation_slice.start_round)
+            end_round = min(patch.total_rounds, escalation_slice.end_round)
+            commit_start = max(start_round, escalation_slice.commit_start)
+            commit_end = min(end_round, escalation_slice.commit_end)
         elif count_redecode:
             seam_spec = parallel_window.build_seam_redecode(
                 window_spec, patch.total_rounds, new_window_id=window_spec.window_id

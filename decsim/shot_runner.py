@@ -299,6 +299,28 @@ class ShotRunner:
             patch_state.ready_candidates_set.add(window_id)
             patch_state.ready_candidates.append(window_id)
 
+    def invalidate_window(self, patch_id: str, window_id: int) -> bool:
+        """Rollback committed/launched state for `(patch_id, window_id)` and re-enqueue it.
+
+        Enables external speculative verifiers (e.g. spatial corner-adjacent recovery)
+        to invalidate and re-decode any window across patches without touching core.
+        """
+        patch_state = self.patch_states.get(patch_id)
+        if patch_state is None or window_id not in patch_state.plans_by_window_id:
+            return False
+        self.commit_stage.reset_window(patch_id, window_id)
+        patch_state.launched_windows.discard(window_id)
+        patch_state.committed_windows.discard(window_id)
+        patch_state.notified_dependency_windows.discard(window_id)
+        patch_state.frame_ready_ticks_by_window.pop(window_id, None)
+        patch_state.window_landed_ticks_by_window.pop(window_id, None)
+        if patch_state.held_escalations:
+            patch_state.held_escalations = [
+                entry for entry in patch_state.held_escalations if entry[4] != window_id
+            ]
+        self.enqueue_candidate(patch_state, window_id)
+        return True
+
     def notify_dependency_ready(self, patch_state: PatchRunState, window_id: int) -> None:
         """Notify all windows depending on `window_id` that it is launch-ready."""
         patch_state.notified_dependency_windows.add(window_id)
@@ -685,6 +707,11 @@ class ShotRunner:
             for round_index in range(window_spec.start_round, window_spec.end_round)
             if round_index in patch_state.buffer_key_by_round
         ]
+        if round_keys and hasattr(self.system.syndrome_buffer, "read"):
+            read_ready_ticks = int(self.system.syndrome_buffer.read(round_keys, arrival_ticks))
+            if read_ready_ticks > arrival_ticks:
+                arrival_ticks = read_ready_ticks
+                dependency_wait_ticks = max(0, arrival_ticks - round_ready_ticks)
         if not is_rollback:
             self.pin_retention(
                 patch_state,

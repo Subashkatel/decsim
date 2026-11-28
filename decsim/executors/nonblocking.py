@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from decsim.dem.model import WindowErrorModel
+from decsim.escalation.scopes import invoke_build_slice
 from decsim.executors.base import (
     WindowExecutor,
     _detectors_with_seam,
@@ -237,6 +238,7 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         else:
             nonblocking_state.active_ripple_depth = 0
         nonblocking_state.finalized_window_cursor += 1
+        nonblocking_state.entry_job_by_window.pop(window_id, None)
         # Unblock window + 1 if it waited behind a non-converged entry decode.
         runner.notify_dependency_ready(patch_state, window_id)
         runner.try_launch_ready_windows(patch_state)
@@ -374,50 +376,111 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         window_id = window_spec.window_id
         _, _, _, deadline_ticks = nonblocking_state.timing_context_by_window[window_id]
         sent_at_ticks = runner.engine.now
+        patch = patch_state.patch
+        escalation_start = window_spec.start_round
+        escalation_end = window_spec.end_round
+        escalation_commit_start = window_spec.commit_start
+        escalation_commit_end = window_spec.commit_end
+        if edge.scope is not None:
+            entry_record = nonblocking_state.entry_record_by_window.get(window_id)
+            entry_job = nonblocking_state.entry_job_by_window.get(window_id)
+            escalation_slice = invoke_build_slice(
+                edge.scope,
+                start_round=window_spec.start_round,
+                end_round=window_spec.end_round,
+                commit_start=window_spec.commit_start,
+                commit_end=window_spec.commit_end,
+                total_rounds=patch.total_rounds,
+                job=entry_job,
+                result=entry_record.result if entry_record is not None else None,
+            )
+            if escalation_slice.detector_indices is not None:
+                raise NotImplementedError(
+                    "NonBlockingSlidingExecutor does not slice arbitrary spatial "
+                    "EscalationSlice.detector_indices; use a custom WindowManager.make_executor."
+                )
+            escalation_start = max(0, escalation_slice.start_round)
+            escalation_end = min(patch.total_rounds, escalation_slice.end_round)
+            if window_spec.start_round == window_spec.commit_start > 0:
+                escalation_start = max(escalation_start, window_spec.commit_start)
+            escalation_commit_start = max(escalation_start, escalation_slice.commit_start)
+            escalation_commit_end = min(escalation_end, escalation_slice.commit_end)
 
-        escalation_window_model = self._window_model_for(patch_state, window_spec)
-        escalation_job = runner.build_escalation_job(
-            patch_state,
-            window_id,
-            escalation_window_model,
-            _detectors_with_seam(patch_state.raw_detectors, input_seam),
-            start_round=window_spec.start_round,
-            end_round=window_spec.end_round,
-            arrival_ticks=sent_at_ticks,
-            deadline_ticks=deadline_ticks,
-        )
-
-        generation = 0
-        if speculative:
-            generation = nonblocking_state.escalation_generation_by_window.get(window_id, 0) + 1
-            nonblocking_state.escalation_generation_by_window[window_id] = generation
-            nonblocking_state.speculative_escalations_launched += 1
-            nonblocking_state.speculative_escalation_windows.add(window_id)
-            nonblocking_state.escalation_input_seam_by_window[window_id] = input_seam
-            if edge.link is not None:
-                nonblocking_state.windows_in_escalation_transit.add(window_id)
-        else:
-            nonblocking_state.is_head_reconciliation_inflight = True
-
-        _send_via_edge_link(
-            runner,
-            edge,
-            patch_state.patch.patch_id,
-            window_id,
-            escalation_job,
-            sent_at_ticks,
-            lambda arrived_at_ticks, link_dropped: self._submit_escalation_after_link(
+        def _launch_escalation_with_rounds(dispatch_at_ticks: int) -> None:
+            if (
+                escalation_start == window_spec.start_round
+                and escalation_end == window_spec.end_round
+                and escalation_commit_start == window_spec.commit_start
+                and escalation_commit_end == window_spec.commit_end
+            ):
+                escalation_window_model = self._window_model_for(patch_state, window_spec)
+            else:
+                pin_past = escalation_start > 0 and escalation_start == escalation_commit_start
+                escalation_window_model = runner.system._get_window_model(
+                    patch,
+                    escalation_start,
+                    escalation_end,
+                    escalation_commit_start,
+                    escalation_commit_end,
+                    pin_past_face=pin_past,
+                )
+            escalation_job = runner.build_escalation_job(
                 patch_state,
-                window_spec,
-                escalation_job,
+                window_id,
                 escalation_window_model,
-                sent_at_ticks=sent_at_ticks,
-                arrived_at_ticks=arrived_at_ticks,
-                link_dropped=link_dropped,
-                speculative=speculative,
-                generation=generation,
-            ),
-        )
+                _detectors_with_seam(patch_state.raw_detectors, input_seam),
+                start_round=escalation_start,
+                end_round=escalation_end,
+                arrival_ticks=dispatch_at_ticks,
+                deadline_ticks=deadline_ticks,
+            )
+
+            generation = 0
+            if speculative:
+                generation = nonblocking_state.escalation_generation_by_window.get(window_id, 0) + 1
+                nonblocking_state.escalation_generation_by_window[window_id] = generation
+                nonblocking_state.speculative_escalations_launched += 1
+                nonblocking_state.speculative_escalation_windows.add(window_id)
+                nonblocking_state.escalation_input_seam_by_window[window_id] = input_seam
+                if edge.link is not None:
+                    nonblocking_state.windows_in_escalation_transit.add(window_id)
+            else:
+                nonblocking_state.is_head_reconciliation_inflight = True
+
+            _send_via_edge_link(
+                runner,
+                edge,
+                patch.patch_id,
+                window_id,
+                escalation_job,
+                dispatch_at_ticks,
+                lambda arrived_at_ticks, link_dropped: self._submit_escalation_after_link(
+                    patch_state,
+                    window_spec,
+                    escalation_job,
+                    escalation_window_model,
+                    sent_at_ticks=dispatch_at_ticks,
+                    arrived_at_ticks=arrived_at_ticks,
+                    link_dropped=link_dropped,
+                    speculative=speculative,
+                    generation=generation,
+                ),
+            )
+
+        if not runner.rounds_ready(patch_state, escalation_start, escalation_end):
+            if not speculative:
+                nonblocking_state.is_head_reconciliation_inflight = True
+            patch_state.held_escalations.append(
+                (
+                    escalation_start,
+                    escalation_end,
+                    sent_at_ticks,
+                    _launch_escalation_with_rounds,
+                    window_id,
+                )
+            )
+            return
+        _launch_escalation_with_rounds(sent_at_ticks)
 
     def _complete_head_escalation(
         self,
@@ -923,6 +986,9 @@ class NonBlockingSlidingExecutor(WindowExecutor):
             )
             if not entry_record.result.converged or entry_record.result.timed_out:
                 will_escalate = True
+        nonblocking_state = patch_state.non_blocking
+        assert nonblocking_state is not None
+        nonblocking_state.entry_job_by_window[window_id] = job
         self._record_entry_completion(
             patch_state,
             window_spec,

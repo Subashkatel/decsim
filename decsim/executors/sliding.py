@@ -53,6 +53,8 @@ class SlidingExecutor(WindowExecutor):
     def _build_window_model_and_detectors(
         self, patch_state: PatchRunState, window_spec: WindowSpec
     ) -> tuple[WindowErrorModel, np.ndarray]:
+        if window_spec.window_model is not None:
+            return window_spec.window_model, patch_state.residual_detectors
         pin_past = (
             window_spec.start_round > 0
             and window_spec.start_round == window_spec.commit_start
@@ -171,6 +173,12 @@ class SlidingExecutor(WindowExecutor):
         patch = patch_state.patch
 
         def _slice_builder(escalation_slice: EscalationSlice) -> DecodeJob:
+            if escalation_slice.detector_indices is not None:
+                raise NotImplementedError(
+                    "Default 1D SlidingExecutor does not slice arbitrary spatial "
+                    "EscalationSlice.detector_indices; supply a custom WindowManager.make_executor "
+                    "or custom WindowErrorModel per WindowSpec for spatial sub-volumes."
+                )
             start_round, end_round, commit_start, commit_end = self._resolve_slice_bounds(
                 patch, window_spec, escalation_slice, count_redecode=True
             )

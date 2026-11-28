@@ -85,14 +85,13 @@ def _extract_result_seam(
     if dropped or decode_result.timed_out or not decode_result.converged:
         return {"left": frozenset(), "right": frozenset()}
     if decode_result.seam_flips is not None:
-        return {
-            "left": frozenset(
-                int(detector_id) for detector_id in decode_result.seam_flips.get("left", ())
-            ),
-            "right": frozenset(
-                int(detector_id) for detector_id in decode_result.seam_flips.get("right", ())
-            ),
+        extracted_seams = {
+            str(face_name): frozenset(int(detector_id) for detector_id in detector_ids)
+            for face_name, detector_ids in decode_result.seam_flips.items()
         }
+        extracted_seams.setdefault("left", frozenset())
+        extracted_seams.setdefault("right", frozenset())
+        return extracted_seams
     if decode_result.physical_edges is not None:
         return window_model.extract_seam_flips(decode_result.physical_edges)
     return {"left": frozenset(), "right": frozenset()}

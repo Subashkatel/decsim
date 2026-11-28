@@ -110,6 +110,8 @@ class WindowErrorModel:
     left_seam_detector_ids: tuple[int, ...] = ()
     right_seam_detector_ids: tuple[int, ...] = ()
     detector_coordinates: np.ndarray | None = None
+    boundary_kind: str = "standard"
+    metadata: dict[str, object] | None = dataclasses.field(default=None, repr=False, compare=False)
     _half_ticks_cache: dict[float, np.ndarray] = dataclasses.field(
         default_factory=dict, repr=False, compare=False
     )

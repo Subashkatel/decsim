@@ -12,9 +12,60 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
+import inspect
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
+
+
+@functools.lru_cache(maxsize=128)
+def _scope_accepted_kwargs(func: Any) -> tuple[frozenset[str], bool]:
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return frozenset(), False
+    names: set[str] = set()
+    has_var_kw = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            names.add(param.name)
+    return frozenset(names), has_var_kw
+
+
+def invoke_build_slice(
+    scope: Any,
+    *,
+    start_round: int,
+    end_round: int,
+    commit_start: int,
+    commit_end: int,
+    total_rounds: int,
+    job: Any = None,
+    result: Any = None,
+) -> EscalationSlice:
+    """Invoke `scope.build_slice`, forwarding `job`/`result` only if accepted."""
+    fn = scope.build_slice
+    key_fn = getattr(fn, "__func__", fn)
+    accepted, has_var_kw = _scope_accepted_kwargs(key_fn)
+    kwargs: dict[str, Any] = {
+        "start_round": start_round,
+        "end_round": end_round,
+        "commit_start": commit_start,
+        "commit_end": commit_end,
+        "total_rounds": total_rounds,
+    }
+    if has_var_kw or "job" in accepted:
+        kwargs["job"] = job
+    if has_var_kw or "result" in accepted:
+        kwargs["result"] = result
+    return fn(**kwargs)
 
 
 @dataclasses.dataclass(frozen=True)

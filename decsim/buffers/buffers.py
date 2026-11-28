@@ -128,6 +128,10 @@ class SyndromeBuffer:
         """Current stored unit count (excluding unconsumed reservations)."""
         return len(self._entries)
 
+    def depth(self) -> int:
+        """Return current stored unit count (alias of `occupancy_units`)."""
+        return len(self._entries)
+
     @property
     def occupancy_bits(self) -> int:
         """Current stored bit count."""

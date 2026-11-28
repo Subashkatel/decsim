@@ -161,6 +161,9 @@ class BufferBench:
                 # Check dequeue-time AQM (e.g. CoDel drop mode) in chronological eng.now!
                 if hasattr(self.buffer, "dequeue_check"):
                     dropped, read_ready = self.buffer.dequeue_check(k, eng.now)
+                elif hasattr(self.buffer, "read"):
+                    dropped = False
+                    read_ready = int(self.buffer.read((k,), eng.now))
                 else:
                     dropped, read_ready = False, eng.now
                 if dropped:

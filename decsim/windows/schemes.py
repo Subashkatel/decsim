@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Sequence
-from typing import Literal
+from typing import Any, Literal
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WindowSpec:
-    """Geometry and dependency metadata for one decode window."""
+    """Geometry and dependency metadata for one decode window (1D temporal or 3D spatial)."""
 
     window_id: int
     start_round: int
@@ -33,6 +33,12 @@ class WindowSpec:
     kind: str = "sliding"
     depends_on: tuple[int, ...] = ()
     is_final: bool = False
+    region_id: str | None = None
+    detector_indices: tuple[int, ...] | None = None
+    window_model: Any = dataclasses.field(default=None, repr=False, compare=False, hash=False)
+    metadata: dict[str, Any] | None = dataclasses.field(
+        default=None, repr=False, compare=False, hash=False
+    )
 
     @property
     def num_rounds(self) -> int:

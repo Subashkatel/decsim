@@ -20,6 +20,9 @@ from decsim.workloads.workloads import PatchStream
 def _buffer_occupancy_units(syndrome_buffer: Any) -> int:
     if hasattr(syndrome_buffer, "occupancy_units"):
         return int(syndrome_buffer.occupancy_units)
+    depth_callable = getattr(syndrome_buffer, "depth", None)
+    if callable(depth_callable):
+        return int(depth_callable())
     store = getattr(syndrome_buffer, "store", None)
     if store is not None:
         return len(store)
@@ -154,6 +157,7 @@ class NonBlockingSlidingPatchState:
     replay_queue_ticks_by_window: dict[int, int] = dataclasses.field(default_factory=dict)
     replay_decode_ticks_by_window: dict[int, int] = dataclasses.field(default_factory=dict)
     offloaded_holder_tier_by_window: dict[int, str] = dataclasses.field(default_factory=dict)
+    entry_job_by_window: dict[int, Any] = dataclasses.field(default_factory=dict)
     escalation_job_id_by_window: dict[int, int] = dataclasses.field(default_factory=dict)
     windows_in_escalation_transit: set[int] = dataclasses.field(default_factory=set)
     escalation_generation_by_window: dict[int, int] = dataclasses.field(default_factory=dict)

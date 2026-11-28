@@ -142,6 +142,9 @@ class AsyncJobMeta:
     in_batch: bool = False
     engine: Engine | None = None
     unit_index: int = -1
+    extra_unit_indices: tuple[int, ...] = ()
+    allocated_units: int = 1
+    queued_job: QueueJob | None = None
     slice_start_tick: int = 0
     slice_run_ticks: int = 0
     done_event: Event | None = None
@@ -697,6 +700,8 @@ class DecoderPool:
                 return job_id
             effective_ready_ticks = buffer_ready_ticks
 
+        requested_units = max(1, int(job.metadata.get("units_requested", 1)))
+        minimum_units = max(1, min(requested_units, int(job.metadata.get("min_units", 1))))
         queued_job = QueueJob(
             job_id=job_id,
             stream_id=job.stream_id,
@@ -707,6 +712,8 @@ class DecoderPool:
             is_critical=job.is_critical,
             is_multi_patch=job.is_multi_patch,
             speculation_depth=job.speculation_depth,
+            units_requested=requested_units,
+            min_units=minimum_units,
             payload=job,
         )
         metadata = AsyncJobMeta(
@@ -716,6 +723,7 @@ class DecoderPool:
             link_ticks=link_ticks,
             on_complete=on_complete,
             engine=engine,
+            queued_job=queued_job,
         )
         self._async_meta[job_id] = metadata
 
@@ -1137,7 +1145,14 @@ class DecoderPool:
             metadata.slice_start_tick = engine.now + read_wait_ticks
             metadata.slice_run_ticks = run_ticks
             metadata.total_service += run_ticks
-            self.total_busy_ticks += run_ticks
+            self.total_busy_ticks += run_ticks * metadata.allocated_units
+
+            def _release_metadata_units(bound_meta: AsyncJobMeta, primary_unit: int) -> None:
+                bound_meta.unit_index = -1
+                self._release_unit(primary_unit)
+                for extra_unit in bound_meta.extra_unit_indices:
+                    self._release_unit(extra_unit)
+                bound_meta.extra_unit_indices = ()
 
             def _on_slice_done(
                 bound_unit_index: int = unit_index,
@@ -1149,13 +1164,19 @@ class DecoderPool:
                 if bound_metadata.unit_index != bound_unit_index:
                     return
                 if bound_metadata.cancelled:
+                    for extra_unit in bound_metadata.extra_unit_indices:
+                        self._release_unit(extra_unit)
+                    bound_metadata.extra_unit_indices = ()
                     self._finish_cancelled_running(
                         bound_metadata,
                         bound_queued_job.job_id,
                         bound_unit_index,
                         engine.now,
-                        add_wasted_ticks=bound_metadata.total_service,
+                        add_wasted_ticks=bound_metadata.total_service
+                        * bound_metadata.allocated_units,
                     )
+                    if hasattr(self.scheduler, "on_job_complete"):
+                        self.scheduler.on_job_complete(bound_queued_job, engine.now)
                     return
                 if is_preemptive and remaining_after_ticks > 0:
                     bound_metadata.remaining = remaining_after_ticks
@@ -1180,23 +1201,27 @@ class DecoderPool:
                     bound_metadata.slice_start_tick = engine.now
                     bound_metadata.slice_run_ticks = preempt_overhead_ticks
                     bound_metadata.total_service += preempt_overhead_ticks
-                    self.total_busy_ticks += preempt_overhead_ticks
+                    self.total_busy_ticks += preempt_overhead_ticks * bound_metadata.allocated_units
 
                     def _after_yield() -> None:
                         bound_metadata.done_event = None
                         if bound_metadata.unit_index != bound_unit_index:
                             return
                         if bound_metadata.cancelled:
+                            for extra_unit in bound_metadata.extra_unit_indices:
+                                self._release_unit(extra_unit)
+                            bound_metadata.extra_unit_indices = ()
                             self._finish_cancelled_running(
                                 bound_metadata,
                                 bound_queued_job.job_id,
                                 bound_unit_index,
                                 engine.now,
-                                add_wasted_ticks=bound_metadata.total_service,
+                                add_wasted_ticks=(
+                                    bound_metadata.total_service * bound_metadata.allocated_units
+                                ),
                             )
                             return
-                        bound_metadata.unit_index = -1
-                        self._release_unit(bound_unit_index)
+                        _release_metadata_units(bound_metadata, bound_unit_index)
                         self._decrement_stream_inflight(bound_queued_job.stream_id)
                         bound_metadata.enqueued = True
                         self._queued_count += 1
@@ -1216,8 +1241,7 @@ class DecoderPool:
                         _after_yield()
                     return
 
-                bound_metadata.unit_index = -1
-                self._release_unit(bound_unit_index)
+                _release_metadata_units(bound_metadata, bound_unit_index)
                 self._decrement_stream_inflight(bound_queued_job.stream_id)
                 finish_ticks = engine.now
                 self._async_meta.pop(bound_queued_job.job_id, None)
@@ -1244,6 +1268,8 @@ class DecoderPool:
                     result=bound_metadata.result,
                     server_id=bound_unit_index,
                 )
+                if hasattr(self.scheduler, "on_job_complete"):
+                    self.scheduler.on_job_complete(bound_queued_job, finish_ticks)
                 bound_metadata.on_complete(execution_record)
                 self._dispatch_async(engine)
 
@@ -1254,7 +1280,10 @@ class DecoderPool:
             )
 
         work_stealing_scheduler: Any = self.scheduler
+        has_context_scheduler = hasattr(self.scheduler, "pop_next_with_context")
         while self._busy_count < self.num_units:
+            free_units = self.num_units - self._busy_count
+            dispatch_delay_ticks = 0
             if is_work_stealing:
                 idle_unit_index = self._peek_free_unit()
                 if idle_unit_index is None:
@@ -1265,21 +1294,64 @@ class DecoderPool:
             else:
                 if not self._ready_queue:
                     break
-                if self.max_concurrent_per_stream is not None:
+                needs_filtering = self.max_concurrent_per_stream is not None or any(
+                    candidate.min_units > free_units for candidate in self._ready_queue
+                )
+                if needs_filtering:
                     concurrency_limit = self.max_concurrent_per_stream
                     eligible_jobs = [
                         candidate_job
                         for candidate_job in self._ready_queue
                         if candidate_job.job_id in self._async_meta
-                        and self._stream_inflight.get(candidate_job.stream_id, 0)
-                        < concurrency_limit
+                        and candidate_job.min_units <= free_units
+                        and (
+                            concurrency_limit is None
+                            or self._stream_inflight.get(candidate_job.stream_id, 0)
+                            < concurrency_limit
+                        )
                     ]
                     if not eligible_jobs:
                         break
-                    queued_job = self.scheduler.pop_next(eligible_jobs, engine.now)
+                    if has_context_scheduler:
+                        running_jobs = [
+                            meta.queued_job
+                            for meta in self._async_meta.values()
+                            if meta.unit_index >= 0 and meta.queued_job is not None
+                        ]
+                        queued_job, dispatch_delay_ticks = (
+                            work_stealing_scheduler.pop_next_with_context(
+                                eligible_jobs,
+                                engine.now,
+                                running_jobs=running_jobs,
+                                free_units=free_units,
+                                total_units=self.num_units,
+                            )
+                        )
+                    else:
+                        queued_job = self.scheduler.pop_next(eligible_jobs, engine.now)
+                    if queued_job is None:
+                        break
                     self._ready_queue.remove(queued_job)
                 else:
-                    queued_job = self.scheduler.pop_next(self._ready_queue, engine.now)
+                    if has_context_scheduler:
+                        running_jobs = [
+                            meta.queued_job
+                            for meta in self._async_meta.values()
+                            if meta.unit_index >= 0 and meta.queued_job is not None
+                        ]
+                        queued_job, dispatch_delay_ticks = (
+                            work_stealing_scheduler.pop_next_with_context(
+                                self._ready_queue,
+                                engine.now,
+                                running_jobs=running_jobs,
+                                free_units=free_units,
+                                total_units=self.num_units,
+                            )
+                        )
+                    else:
+                        queued_job = self.scheduler.pop_next(self._ready_queue, engine.now)
+                    if queued_job is None:
+                        break
 
             metadata = self._async_meta.get(queued_job.job_id)
             if metadata is None or metadata.cancelled:
@@ -1288,6 +1360,14 @@ class DecoderPool:
             if metadata.enqueued:
                 metadata.enqueued = False
                 self._queued_count = max(0, self._queued_count - 1)
+
+            allocated_units = max(1, min(queued_job.units_requested, free_units))
+            metadata.allocated_units = allocated_units
+            if allocated_units > 1 or has_context_scheduler:
+                metadata.job.metadata["allocated_units"] = allocated_units
+                metadata.job.metadata["dispatch_ticks"] = engine.now + max(
+                    0, int(dispatch_delay_ticks)
+                )
 
             if metadata.result is None:
                 read_ready_ticks = engine.now
@@ -1309,7 +1389,9 @@ class DecoderPool:
                         self._drain_stalled_async(engine)
                         continue
                 result = self._compute_result(metadata.job)
-                read_wait_ticks = max(0, read_ready_ticks - engine.now)
+                read_wait_ticks = max(0, read_ready_ticks - engine.now) + max(
+                    0, int(dispatch_delay_ticks)
+                )
                 metadata.result = result
                 metadata.remaining = result.service_ticks
                 metadata.pending_read_wait = read_wait_ticks
@@ -1318,6 +1400,13 @@ class DecoderPool:
             acquired_unit_index = self._acquire_free_unit()
             assert acquired_unit_index is not None
             unit_index: int = acquired_unit_index
+            if allocated_units > 1:
+                extra_units: list[int] = []
+                for _ in range(allocated_units - 1):
+                    extra_unit = self._acquire_free_unit()
+                    assert extra_unit is not None
+                    extra_units.append(extra_unit)
+                metadata.extra_unit_indices = tuple(extra_units)
             _launch_slice(unit_index, queued_job, metadata)
 
     # ------------------------------------------------------------------

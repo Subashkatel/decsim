@@ -163,6 +163,8 @@ class QueueJob:
     is_multi_patch: bool = False
     speculation_depth: int = 0
     priority: int = 0
+    units_requested: int = 1
+    min_units: int = 1
     payload: Any = None
 
 
@@ -452,10 +454,15 @@ class EscalationPolicy(Protocol):
 
 @runtime_checkable
 class Scheduler(Protocol):
-    """9. Ready-queue dispatch policy for a shared decoder pool."""
+    """9. Ready-queue dispatch policy for a shared decoder pool.
 
-    def pop_next(self, queue: list[QueueJob], now: int) -> QueueJob:
-        """Select, remove, and return the next job to dispatch from `queue`."""
+    Optional hooks: `pop_next_with_context(queue, now, *, running_jobs, free_units,
+    total_units) -> tuple[QueueJob | None, int]`, `on_job_complete(job, now)`,
+    `next_quantum_ticks(remaining_ticks, job)`, `on_preempt(job)`.
+    """
+
+    def pop_next(self, queue: list[QueueJob], now: int) -> QueueJob | None:
+        """Select, remove, and return the next job from `queue`, or `None` to pause dispatch."""
         ...
 
 
@@ -669,4 +676,55 @@ class QPUProtocol(Protocol):
         noise_model: str | None = None,
     ) -> bool:
         """Record a QPU barrier/buffer stall; return True if idling noise flips the frame."""
+        ...
+
+
+@runtime_checkable
+class EscalationScopeProtocol(Protocol):
+    """Escalation slice geometry builder for inter-tier handoffs.
+
+    Implementations may optionally accept `job: DecodeJob | None = None` and
+    `result: DecodeResult | None = None` kwargs for defect- or confidence-adaptive scopes.
+    """
+
+    def build_slice(
+        self,
+        *,
+        start_round: int,
+        end_round: int,
+        commit_start: int,
+        commit_end: int,
+        total_rounds: int,
+    ) -> Any:
+        """Return an `EscalationSlice` for the escalated window."""
+        ...
+
+
+@runtime_checkable
+class RoundRetentionProtocol(Protocol):
+    """Retains syndrome rounds across multi-tier pinning and releases them when landed."""
+
+    def ingest(self, unit: BufferUnit, now: int) -> tuple[bool, int]:
+        """Admit a round into retention storage; return `(admitted, ready_tick)`."""
+        ...
+
+    def pin(
+        self,
+        keys: Sequence[tuple[Any, ...]],
+        *,
+        holder_tier: str,
+        window_id: int,
+    ) -> None:
+        """Add a reference hold on `keys` for `(holder_tier, window_id)`."""
+        ...
+
+    def release(
+        self,
+        keys: Sequence[tuple[Any, ...]],
+        *,
+        holder_tier: str,
+        window_id: int,
+        now: int,
+    ) -> int:
+        """Release holds for `(holder_tier, window_id)` and return freed unit count."""
         ...

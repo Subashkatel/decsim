@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from decsim.engine import Engine
 from decsim.escalation.policies import FixedThreshold, KeepTable
-from decsim.escalation.scopes import ClusterHaloScope, EscalationSlice
+from decsim.escalation.scopes import ClusterHaloScope, EscalationSlice, invoke_build_slice
 from decsim.interfaces import (
     DecodeJob,
     DecodeResult,
@@ -64,9 +64,29 @@ class TierEdge:
     dst: str
     contract: TierContract = TierContract.ALL_OR_FALLBACK
     policy: EscalationPolicy | None = None
-    scope: Any = None  # RedoWindow | DoubleWindow | ClusterHaloScope
+    scope: Any = None  # RedoWindow | DoubleWindow | ClusterHaloScope | custom EscalationScope
     link: LinkModel | None = None
     race_group: str | None = None
+    max_retries: int = 0
+    race_policy: Literal["first", "min_weight"] = "first"
+    race_combiner: Callable[[Sequence[Any]], Any] | None = None
+    compare_ticks: int = 0
+
+
+def _result_solution_weight(result: DecodeResult, job: DecodeJob) -> float:
+    """Return comparable solution weight for `race_policy='min_weight'` selection."""
+    if result.confidence is not None and result.confidence.decoded_weight is not None:
+        return float(result.confidence.decoded_weight)
+    if (
+        result.physical_edges is not None
+        and job.window_model is not None
+        and hasattr(job.window_model, "weights")
+        and result.physical_edges.shape == job.window_model.weights.shape
+    ):
+        return float(np.dot(result.physical_edges.astype(np.float64), job.window_model.weights))
+    if result.physical_edges is not None:
+        return float(np.count_nonzero(result.physical_edges))
+    return float(result.service_ticks)
 
 
 @dataclasses.dataclass(slots=True)
@@ -77,6 +97,12 @@ class _RaceState:
     resolved: bool = False
     had_drop: bool = False
     submitted: list[tuple[TierEdge, int]] = dataclasses.field(default_factory=list)
+    wait_for_all: bool = False
+    compare_ticks: int = 0
+    race_combiner: Callable[[Sequence[Any]], Any] | None = None
+    candidates: list[tuple[TierEdge, bool, TierExecutionRecord, int, int, DecodeJob]] = (
+        dataclasses.field(default_factory=list)
+    )
 
 
 class _AsyncWindowTraversal:
@@ -86,6 +112,7 @@ class _AsyncWindowTraversal:
         "arrival_ticks",
         "await_slice",
         "decode_ticks",
+        "edge_retry_counts",
         "engine",
         "escalated_tiers",
         "hierarchy",
@@ -134,6 +161,7 @@ class _AsyncWindowTraversal:
         self.queue_ticks = 0
         self.decode_ticks = 0
         self.provisional_result: DecodeResult | None = None
+        self.edge_retry_counts: dict[int, int] = {}
 
     def start(self) -> None:
         """Submit the entry-tier decode job to begin asynchronous DAG traversal."""
@@ -211,13 +239,19 @@ class _AsyncWindowTraversal:
             else:
                 self.hierarchy.notify_congestion(None)
 
-        triggered_pairs = (
+        raw_triggered_pairs = (
             []
             if current_record.dropped
             else self.hierarchy._triggered_edges_with_probe(
                 current_tier, current_job, current_result, current_record.finish_ticks
             )
         )
+        triggered_pairs = [
+            (edge_item, was_probed_item)
+            for edge_item, was_probed_item in raw_triggered_pairs
+            if edge_item.src != edge_item.dst
+            or self.edge_retry_counts.get(id(edge_item), 0) < edge_item.max_retries
+        ]
         will_escalate = bool(triggered_pairs)
         if is_entry and self.on_provisional is not None:
             self.on_provisional(current_record, will_escalate)
@@ -245,7 +279,30 @@ class _AsyncWindowTraversal:
             if first_group is not None
             else [triggered_pairs[0]]
         )
-        race_state = _RaceState(remaining=len(racers))
+        for edge_item, _ in racers:
+            if edge_item.src == edge_item.dst:
+                self.edge_retry_counts[id(edge_item)] = (
+                    self.edge_retry_counts.get(id(edge_item), 0) + 1
+                )
+        wait_for_all = len(racers) > 1 and any(
+            edge_item.race_policy == "min_weight" or edge_item.race_combiner is not None
+            for edge_item, _ in racers
+        )
+        race_combiner = next(
+            (
+                edge_item.race_combiner
+                for edge_item, _ in racers
+                if edge_item.race_combiner is not None
+            ),
+            None,
+        )
+        compare_ticks = max((int(edge_item.compare_ticks) for edge_item, _ in racers), default=0)
+        race_state = _RaceState(
+            remaining=len(racers),
+            wait_for_all=wait_for_all,
+            compare_ticks=compare_ticks,
+            race_combiner=race_combiner,
+        )
 
         for edge, was_probed in racers:
             escalation_slice: EscalationSlice | None = None
@@ -257,12 +314,15 @@ class _AsyncWindowTraversal:
                 window_start, window_end, commit_start, commit_end, total_rounds = (
                     self.window_bounds
                 )
-                escalation_slice = edge.scope.build_slice(
+                escalation_slice = invoke_build_slice(
+                    edge.scope,
                     start_round=window_start,
                     end_round=window_end,
                     commit_start=commit_start,
                     commit_end=commit_end,
                     total_rounds=total_rounds,
+                    job=current_job,
+                    result=current_result,
                 )
 
             escalation_ticks = current_record.finish_ticks
@@ -476,11 +536,84 @@ class _AsyncWindowTraversal:
             flow_name=f"{edge.src}->{edge.dst}",
             extra_payload={"contract": edge.contract.value},
         )
-        if (
+        converged_candidate = (
             not downstream_record.dropped
             and downstream_record.result.converged
             and not downstream_record.result.timed_out
-        ):
+        )
+        if race_state.wait_for_all:
+            if converged_candidate:
+                race_state.candidates.append(
+                    (
+                        edge,
+                        was_probed,
+                        downstream_record,
+                        link_latency_ticks,
+                        hold_wait_ticks,
+                        downstream_job,
+                    )
+                )
+            if race_state.remaining > 0:
+                return
+            if not race_state.candidates:
+                self.link_ticks += link_latency_ticks
+                self.queue_ticks += downstream_record.queue_wait_ticks + hold_wait_ticks
+                self.decode_ticks += downstream_record.service_ticks
+                self._finish(
+                    current_tier,
+                    current_job,
+                    current_result,
+                    downstream_record.finish_ticks,
+                    dropped=race_state.had_drop,
+                )
+                return
+            if race_state.race_combiner is not None:
+                winner_tuple = race_state.race_combiner(race_state.candidates)
+            else:
+                winner_tuple = min(
+                    race_state.candidates,
+                    key=lambda item: (
+                        _result_solution_weight(item[2].result, item[5]),
+                        item[2].finish_ticks,
+                    ),
+                )
+            win_edge, win_probed, win_record, win_link, win_hold, win_job = winner_tuple
+            compare_delay = max(0, race_state.compare_ticks)
+            if compare_delay > 0:
+                compared_record = dataclasses.replace(
+                    win_record,
+                    finish_ticks=max(downstream_record.finish_ticks, win_record.finish_ticks)
+                    + compare_delay,
+                    service_ticks=win_record.service_ticks + compare_delay,
+                )
+                self.engine.schedule_in(
+                    compare_delay,
+                    lambda: self._accept_winning_racer(
+                        current_result=current_result,
+                        edge=win_edge,
+                        downstream_record=compared_record,
+                        link_latency_ticks=win_link,
+                        hold_wait_ticks=win_hold,
+                        downstream_job=win_job,
+                        was_probed=win_probed,
+                        race_state=race_state,
+                    ),
+                    label=f"race_compare:{win_edge.dst}:{win_job.window_id}",
+                )
+            else:
+                self._accept_winning_racer(
+                    current_result=current_result,
+                    edge=win_edge,
+                    downstream_record=win_record,
+                    link_latency_ticks=win_link,
+                    hold_wait_ticks=win_hold,
+                    downstream_job=win_job,
+                    was_probed=win_probed,
+                    race_state=race_state,
+                )
+            return
+
+        if converged_candidate:
             self._accept_winning_racer(
                 current_result=current_result,
                 edge=edge,
@@ -678,6 +811,8 @@ class DecodeHierarchy:
         def _depth_first_search(node: str) -> None:
             visit_state_by_tier[node] = 1
             for edge in self._outgoing_edges_by_tier[node]:
+                if edge.src == edge.dst and edge.max_retries > 0:
+                    continue
                 visit_state = visit_state_by_tier[edge.dst]
                 if visit_state == 1:
                     raise ValueError(
@@ -832,12 +967,15 @@ class DecodeHierarchy:
             else:
                 assert window_bounds is not None and edge.scope is not None
                 window_start, window_end, commit_start, commit_end, total_rounds = window_bounds
-                escalation_slice = edge.scope.build_slice(
+                escalation_slice = invoke_build_slice(
+                    edge.scope,
                     start_round=window_start,
                     end_round=window_end,
                     commit_start=commit_start,
                     commit_end=commit_end,
                     total_rounds=total_rounds,
+                    job=upstream_job,
+                    result=upstream_result,
                 )
             next_job = slice_builder(escalation_slice)
 
@@ -1067,10 +1205,17 @@ class DecodeHierarchy:
                 dropped=True,
             )
 
+        edge_retry_counts: dict[int, int] = {}
         while True:
-            triggered = self._triggered_edges(
+            raw_triggered = self._triggered_edges(
                 current_tier, current_job, current_result, finish_ticks
             )
+            triggered = [
+                edge_item
+                for edge_item in raw_triggered
+                if edge_item.src != edge_item.dst
+                or edge_retry_counts.get(id(edge_item), 0) < edge_item.max_retries
+            ]
             if not triggered:
                 break
 
@@ -1083,6 +1228,9 @@ class DecodeHierarchy:
                 if first_group is not None
                 else [triggered[0]]
             )
+            for edge_item in racers:
+                if edge_item.src == edge_item.dst:
+                    edge_retry_counts[id(edge_item)] = edge_retry_counts.get(id(edge_item), 0) + 1
 
             candidates: list[tuple[TierEdge, TierExecutionRecord, int, DecodeJob]] = []
             for edge in racers:
@@ -1127,24 +1275,60 @@ class DecodeHierarchy:
             if not candidates:
                 break
 
+            use_min_weight = len(racers) > 1 and any(
+                edge_item.race_policy == "min_weight" for edge_item in racers
+            )
+            race_combiner = next(
+                (
+                    edge_item.race_combiner
+                    for edge_item in racers
+                    if edge_item.race_combiner is not None
+                ),
+                None,
+            )
+            compare_delay = max((int(edge_item.compare_ticks) for edge_item in racers), default=0)
+
             def _race_key(
                 item: tuple[TierEdge, TierExecutionRecord, int, DecodeJob],
-            ) -> tuple[int, int, float]:
-                _, candidate_record, _, _ = item
+                *,
+                include_weight: bool = use_min_weight,
+            ) -> tuple[int, float, int, float]:
+                _, candidate_record, _, candidate_job = item
                 confidence_score = (
                     candidate_record.result.confidence.score
                     if isinstance(candidate_record.result.confidence, SoftConfidence)
                     else 0.0
                 )
+                weight_term = (
+                    _result_solution_weight(candidate_record.result, candidate_job)
+                    if include_weight
+                    else 0.0
+                )
                 return (
                     0 if candidate_record.result.converged else 1,
+                    weight_term,
                     candidate_record.finish_ticks,
                     -confidence_score,
                 )
 
-            winning_edge, winning_record, winning_link_ticks, winning_job = min(
-                candidates, key=_race_key
-            )
+            if race_combiner is not None and len(candidates) > 1:
+                chosen_result = race_combiner([item[1].result for item in candidates])
+                winning_edge, winning_record, winning_link_ticks, winning_job = min(
+                    candidates, key=_race_key
+                )
+                if chosen_result is not winning_record.result:
+                    winning_record = dataclasses.replace(winning_record, result=chosen_result)
+            else:
+                winning_edge, winning_record, winning_link_ticks, winning_job = min(
+                    candidates, key=_race_key
+                )
+            if (use_min_weight or race_combiner is not None) and compare_delay > 0:
+                max_finish = max(item[1].finish_ticks for item in candidates)
+                winning_record = dataclasses.replace(
+                    winning_record,
+                    finish_ticks=max_finish + compare_delay,
+                    service_ticks=winning_record.service_ticks + compare_delay,
+                )
             combined_result = self._combine_results(
                 winning_edge.contract, current_result, winning_record.result
             )

@@ -29,7 +29,7 @@ from decsim.confidence.signals import ClusterGap, ComplementaryGap
 from decsim.controller.controller import Controller
 from decsim.decoders.backends import PyMatchingDecoder, UnionFindDecoder
 from decsim.decoders.lazy import LazyDecoder
-from decsim.dem.model import WindowErrorModel
+from decsim.dem.model import WindowErrorModel, compute_stim_chunk_shots
 from decsim.engine import Engine, ticks_to_us, us_to_ticks
 from decsim.escalation.policies import FixedThreshold
 from decsim.escalation.scopes import DoubleWindow
@@ -50,12 +50,11 @@ from decsim.links.presets import BacklineRoCE, CryoSerDes
 from decsim.observe.metrics import (
     LatencyBreakdown,
     ShotReport,
+    StreamingLatencyAccumulator,
+    StreamingScalarAccumulator,
     ThermalSummary,
     audit_evidence,
-    compute_ccdf_quantiles,
-    compute_latency_histogram,
-    compute_latency_summary,
-    summarize_reaction_times,
+    histogram_bin_key,
     wilson_ci,
 )
 from decsim.pauli_frame.frame import PauliFrame
@@ -369,7 +368,12 @@ class System:
         if hasattr(self.window_manager, "reset_stats"):
             self.window_manager.reset_stats()
 
-        patch_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # Prepare per-patch samplers / precomputed views (chunked bit-packed Stim avoids OOM)
+        precomp_views: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        stim_samplers: dict[str, tuple[Any, int, int]] = {}
+        empty_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        det_counts: list[int] = []
+        obs_counts: list[int] = []
         for idx, patch in enumerate(workload.patches):
             if precomputed_samples is not None and patch.patch_id in precomputed_samples:
                 dets, obs = precomputed_samples[patch.patch_id]
@@ -378,24 +382,39 @@ class System:
                         f"precomputed_samples[{patch.patch_id!r}] has {len(dets)} shots, "
                         f"need >= {shots}"
                     )
-                patch_samples[patch.patch_id] = (
-                    np.asarray(dets[:shots], dtype=np.uint8),
-                    np.asarray(obs[:shots], dtype=np.uint8),
+                det_arr = np.asarray(dets)
+                obs_arr = np.asarray(obs)
+                det_u8 = (
+                    det_arr.view(np.uint8)
+                    if det_arr.dtype == np.bool_
+                    else np.asarray(det_arr, dtype=np.uint8)
                 )
+                obs_u8 = (
+                    obs_arr.view(np.uint8)
+                    if obs_arr.dtype == np.bool_
+                    else np.asarray(obs_arr, dtype=np.uint8)
+                )
+                precomp_views[patch.patch_id] = (det_u8, obs_u8)
+                det_counts.append(0)
+                obs_counts.append(0)
             elif patch.circuit is None:
                 n_obs = max(1, int(patch.catalog.num_observables))
-                patch_samples[patch.patch_id] = (
-                    np.zeros((shots, 0), dtype=np.uint8),
-                    np.zeros((shots, n_obs), dtype=np.uint8),
+                empty_samples[patch.patch_id] = (
+                    np.zeros((1, 0), dtype=np.uint8),
+                    np.zeros((1, n_obs), dtype=np.uint8),
                 )
+                det_counts.append(0)
+                obs_counts.append(0)
             else:
                 patch_seed = int(np.random.SeedSequence([int(seed), idx]).generate_state(1)[0])
                 sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
-                dets, obs = sampler.sample(shots=shots, separate_observables=True)
-                patch_samples[patch.patch_id] = (
-                    dets.astype(np.uint8, copy=False),
-                    obs.astype(np.uint8, copy=False),
-                )
+                n_det = patch.circuit.num_detectors
+                n_obs = patch.circuit.num_observables
+                stim_samplers[patch.patch_id] = (sampler, n_det, n_obs)
+                det_counts.append(n_det)
+                obs_counts.append(n_obs)
+
+        chunk_shots = compute_stim_chunk_shots(det_counts, obs_counts, shots)
 
         logical_errors = 0
         patch_errors: dict[str, int] = {p.patch_id: 0 for p in workload.patches}
@@ -406,14 +425,23 @@ class System:
         round_drops = 0
         window_drops = 0
         total_barrier_violations = 0
-        latencies_us: list[float] = []
-        breakdowns: list[LatencyBreakdown] = []
+        latency_acc = StreamingLatencyAccumulator(exact_cap=200_000)
         total_horizon_ticks = 0
         total_stall_ticks = 0
         peak_buf_units = 0
-        shot_slopes: list[float] = []
-        shot_q_deltas: list[float] = []
+        slope_sum = 0.0
+        slope_comp = 0.0
+        q_delta_sum = 0.0
+        q_delta_comp = 0.0
+        slope_count = 0
         max_windows_per_shot = 0
+        max_backlog_run_windows = 0
+        max_deadline_miss_run_windows = 0
+        barrier_backlog_sum_ticks = 0
+        barrier_backlog_max_ticks = 0
+        barrier_backlog_count = 0
+        barrier_queue_depth_max = 0
+        shot_ler_by_latency_bin: dict[str, list[int]] = {}
         pf_prov = 0
         pf_final = 0
         pf_rep = 0
@@ -429,76 +457,146 @@ class System:
 
         is_speculative = isinstance(self.window_manager, SpeculativeWindow)
         is_non_blocking = isinstance(self.window_manager, NonBlockingSlidingWindow)
-        barrier_reaction_us: list[float] = []
+        barrier_rxn_acc = StreamingScalarAccumulator(exact_cap=50_000)
+        terminal_rxn_acc = StreamingScalarAccumulator(exact_cap=50_000)
         spec_totals = SpeculationTotals()
         nb_totals = NonBlockingSlidingTotals()
 
-        for shot_idx in range(shots):
-            bd_start = len(breakdowns)
-            st = ShotRunner(
-                system=self,
-                workload=workload,
-                patch_samples=patch_samples,
-                shot_index=shot_idx,
-                global_shot_index=shot_offset + shot_idx,
-                latencies_us=latencies_us,
-                breakdowns=breakdowns,
-            ).run()
-            n_bd = len(breakdowns) - bd_start
-            if n_bd > max_windows_per_shot:
-                max_windows_per_shot = n_bd
-            if n_bd >= 3:
-                q_arr = np.fromiter(
-                    (breakdowns[i].queue_us for i in range(bd_start, len(breakdowns))),
-                    dtype=np.float64,
-                    count=n_bd,
-                )
-                idx_mean = 0.5 * (n_bd - 1)
-                q_mean = float(q_arr.mean())
-                var_x = (n_bd * n_bd - 1) / 12.0
-                slope = float(
-                    np.dot(np.arange(n_bd, dtype=np.float64) - idx_mean, q_arr - q_mean)
-                ) / (n_bd * var_x)
-                half = n_bd // 2
-                shot_slopes.append(slope)
-                shot_q_deltas.append(float(q_arr[-half:].mean() - q_arr[:half].mean()))
-            if st.failed:
-                logical_errors += 1
-            for pid_f in st.patch_failed:
-                patch_errors[pid_f] = patch_errors.get(pid_f, 0) + 1
-            for pid_s, st_t in st.patch_stall_ticks_by_patch.items():
-                patch_stall_ticks[pid_s] = patch_stall_ticks.get(pid_s, 0) + st_t
-            total_windows += st.window_count
-            total_rounds_emitted += st.rounds_emitted_count
-            deadline_misses += st.deadline_miss_count
-            round_drops += st.round_drop_count
-            window_drops += st.window_drop_count
-            total_stall_ticks += st.stall_ticks
-            total_barrier_violations += st.barrier_violation_count
-            if st.barrier_reaction_us:
-                barrier_reaction_us.extend(st.barrier_reaction_us)
-            if st.peak_buffer_units > peak_buf_units:
-                peak_buf_units = st.peak_buffer_units
-            total_horizon_ticks += max(1, st.max_ticks)
+        for chunk_start in range(0, shots, chunk_shots):
+            chunk_len = min(chunk_shots, shots - chunk_start)
+            packed_chunk: dict[str, tuple[np.ndarray, np.ndarray, int, int]] = {}
+            for pid, (sampler, n_det, n_obs) in stim_samplers.items():
+                dp, op = sampler.sample(shots=chunk_len, separate_observables=True, bit_packed=True)
+                packed_chunk[pid] = (dp, op, n_det, n_obs)
 
-            pfs = st.pauli_frame_stats
-            pf_prov += pfs.provisional_commits
-            pf_final += pfs.final_commits
-            pf_rep += pfs.repair_deltas
-            pf_comm += pfs.commuted_repairs
-            pf_bchk += pfs.barrier_checks
-            pf_bstall += pfs.barrier_stalls
-            pf_bviol += pfs.barrier_violations
-            pf_bstall_t += pfs.total_barrier_stall_ticks
-            pf_rb_t += pfs.total_rollback_ticks
-            pf_wp_t += pfs.total_write_port_wait_ticks
+            for local_idx in range(chunk_len):
+                shot_idx = chunk_start + local_idx
+                shot_patch_samples: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+                for patch in workload.patches:
+                    pid = patch.patch_id
+                    if pid in packed_chunk:
+                        dp, op, n_det, n_obs = packed_chunk[pid]
+                        det_row = np.unpackbits(dp[local_idx], bitorder="little")[:n_det]
+                        obs_row = np.unpackbits(op[local_idx], bitorder="little")[:n_obs]
+                        shot_patch_samples[pid] = (det_row[np.newaxis, :], obs_row[np.newaxis, :])
+                    elif pid in precomp_views:
+                        det_u8, obs_u8 = precomp_views[pid]
+                        shot_patch_samples[pid] = (
+                            det_u8[shot_idx : shot_idx + 1],
+                            obs_u8[shot_idx : shot_idx + 1],
+                        )
+                    else:
+                        shot_patch_samples[pid] = empty_samples[pid]
 
-            if st.speculation is not None:
-                is_speculative = True
-                spec_totals.merge_from(st.speculation)
-            if st.non_blocking is not None:
-                is_non_blocking = True
-                nb_totals.merge_from(st.non_blocking)
+                shot_latencies: list[float] = []
+                shot_breakdowns: list[LatencyBreakdown] = []
+                st = ShotRunner(
+                    system=self,
+                    workload=workload,
+                    patch_samples=shot_patch_samples,
+                    shot_index=shot_idx,
+                    sample_index=0,
+                    global_shot_index=shot_offset + shot_idx,
+                    latencies_us=shot_latencies,
+                    breakdowns=shot_breakdowns,
+                ).run()
+                latency_acc.add_shot(shot_latencies, shot_breakdowns)
+
+                n_bd = len(shot_breakdowns)
+                if n_bd > max_windows_per_shot:
+                    max_windows_per_shot = n_bd
+                cur_q_run = 0
+                for bd in shot_breakdowns:
+                    if bd.queue_us > 0.0:
+                        cur_q_run += 1
+                        if cur_q_run > max_backlog_run_windows:
+                            max_backlog_run_windows = cur_q_run
+                    else:
+                        cur_q_run = 0
+                if n_bd >= 3:
+                    q_arr = np.fromiter(
+                        (bd.queue_us for bd in shot_breakdowns),
+                        dtype=np.float64,
+                        count=n_bd,
+                    )
+                    idx_mean = 0.5 * (n_bd - 1)
+                    q_mean = float(q_arr.mean())
+                    var_x = (n_bd * n_bd - 1) / 12.0
+                    slope = float(
+                        np.dot(np.arange(n_bd, dtype=np.float64) - idx_mean, q_arr - q_mean)
+                    ) / (n_bd * var_x)
+                    half = n_bd // 2
+                    t_slope = slope_sum + slope
+                    if abs(slope_sum) >= abs(slope):
+                        slope_comp += (slope_sum - t_slope) + slope
+                    else:
+                        slope_comp += (slope - t_slope) + slope_sum
+                    slope_sum = t_slope
+                    q_delta = float(q_arr[-half:].mean() - q_arr[:half].mean())
+                    t_q = q_delta_sum + q_delta
+                    if abs(q_delta_sum) >= abs(q_delta):
+                        q_delta_comp += (q_delta_sum - t_q) + q_delta
+                    else:
+                        q_delta_comp += (q_delta - t_q) + q_delta_sum
+                    q_delta_sum = t_q
+                    slope_count += 1
+                if shot_latencies:
+                    shot_max_lat = max(shot_latencies)
+                    lat_key = histogram_bin_key(shot_max_lat)
+                    if lat_key is not None:
+                        bucket = shot_ler_by_latency_bin.get(lat_key)
+                        if bucket is None:
+                            shot_ler_by_latency_bin[lat_key] = [1, int(st.failed)]
+                        else:
+                            bucket[0] += 1
+                            bucket[1] += int(st.failed)
+                if st.max_deadline_miss_run_windows > max_deadline_miss_run_windows:
+                    max_deadline_miss_run_windows = st.max_deadline_miss_run_windows
+                barrier_backlog_sum_ticks += st.barrier_backlog_sum_ticks
+                barrier_backlog_count += st.barrier_backlog_count
+                if st.barrier_backlog_max_ticks > barrier_backlog_max_ticks:
+                    barrier_backlog_max_ticks = st.barrier_backlog_max_ticks
+                if st.barrier_queue_depth_max > barrier_queue_depth_max:
+                    barrier_queue_depth_max = st.barrier_queue_depth_max
+                terminal_rxn_acc.add(ticks_to_us(max(0, st.max_ticks - st.final_qpu_round_ticks)))
+
+                if st.failed:
+                    logical_errors += 1
+                for pid_f in st.patch_failed:
+                    patch_errors[pid_f] = patch_errors.get(pid_f, 0) + 1
+                for pid_s, st_t in st.patch_stall_ticks_by_patch.items():
+                    patch_stall_ticks[pid_s] = patch_stall_ticks.get(pid_s, 0) + st_t
+                total_windows += st.window_count
+                total_rounds_emitted += st.rounds_emitted_count
+                deadline_misses += st.deadline_miss_count
+                round_drops += st.round_drop_count
+                window_drops += st.window_drop_count
+                total_stall_ticks += st.stall_ticks
+                total_barrier_violations += st.barrier_violation_count
+                if st.barrier_reaction_us:
+                    barrier_rxn_acc.extend(st.barrier_reaction_us)
+                if st.peak_buffer_units > peak_buf_units:
+                    peak_buf_units = st.peak_buffer_units
+                total_horizon_ticks += max(1, st.max_ticks)
+
+                pfs = st.pauli_frame_stats
+                pf_prov += pfs.provisional_commits
+                pf_final += pfs.final_commits
+                pf_rep += pfs.repair_deltas
+                pf_comm += pfs.commuted_repairs
+                pf_bchk += pfs.barrier_checks
+                pf_bstall += pfs.barrier_stalls
+                pf_bviol += pfs.barrier_violations
+                pf_bstall_t += pfs.total_barrier_stall_ticks
+                pf_rb_t += pfs.total_rollback_ticks
+                pf_wp_t += pfs.total_write_port_wait_ticks
+
+                if st.speculation is not None:
+                    is_speculative = True
+                    spec_totals.merge_from(st.speculation)
+                if st.non_blocking is not None:
+                    is_non_blocking = True
+                    nb_totals.merge_from(st.non_blocking)
 
         ler = logical_errors / shots
         ci_lo, ci_hi = wilson_ci(logical_errors, shots)
@@ -523,9 +621,7 @@ class System:
                 / workload.num_patches
             )
 
-        mean_us, p50_us, p99_us, p999_us, max_us, overall_bd, p99_bd = compute_latency_summary(
-            latencies_us, breakdowns
-        )
+        mean_us, p50_us, p99_us, p999_us, max_us, overall_bd, p99_bd = latency_acc.summarize()
 
         peak_qlops = 0.0
         max_patch_wall_s = 0.0
@@ -566,8 +662,8 @@ class System:
             ),
             default=0.0,
         )
-        backlog_slope = float(sum(shot_slopes) / len(shot_slopes)) if shot_slopes else 0.0
-        mean_q_delta = float(sum(shot_q_deltas) / len(shot_q_deltas)) if shot_q_deltas else 0.0
+        backlog_slope = float((slope_sum + slope_comp) / slope_count) if slope_count else 0.0
+        mean_q_delta = float((q_delta_sum + q_delta_comp) / slope_count) if slope_count else 0.0
         is_diverging = (
             max_windows_per_shot >= 3 and backlog_slope > 0.05 and mean_q_delta > 0.1
         ) or (max_windows_per_shot >= 2 and offered_load >= 1.0)
@@ -586,8 +682,25 @@ class System:
                 comp_ev[f"link:{edge.src}->{edge.dst}"] = edge.link.evidence
 
         extra_payload: dict[str, Any] = {
-            "ccdf": compute_ccdf_quantiles(latencies_us),
-            "latency_hist": compute_latency_histogram(latencies_us),
+            "ccdf": latency_acc.ccdf_quantiles(),
+            "latency_hist": latency_acc.histogram(),
+            "latency_min_us": latency_acc.min_latency_us(),
+            "shot_ler_by_latency_bin": shot_ler_by_latency_bin,
+            "amortized_round_us": (shot_wall_s * 1e6) / max(1, total_patch_rounds),
+            "backlog_telemetry": {
+                "max_backlog_run_windows": max_backlog_run_windows,
+                "max_deadline_miss_run_windows": max_deadline_miss_run_windows,
+                "barrier_backlog_count": barrier_backlog_count,
+                "barrier_backlog_mean_us": (
+                    ticks_to_us(barrier_backlog_sum_ticks) / barrier_backlog_count
+                    if barrier_backlog_count > 0
+                    else 0.0
+                ),
+                "barrier_backlog_max_us": ticks_to_us(barrier_backlog_max_ticks),
+                "barrier_queue_depth_max": barrier_queue_depth_max,
+            },
+            "terminal_reaction_summary": terminal_rxn_acc.summary(),
+            "terminal_reaction_hist": terminal_rxn_acc.histogram(),
             "per_patch_ler": per_patch_ler,
             "per_patch_rounds": {p.patch_id: p.total_rounds for p in workload.patches},
             "offered_load": offered_load,
@@ -620,8 +733,13 @@ class System:
             }
         if is_non_blocking:
             extra_payload["non_blocking_sliding"] = dataclasses.asdict(nb_totals)
-        extra_payload["barrier_reaction_us"] = barrier_reaction_us
-        extra_payload["barrier_reaction_summary"] = summarize_reaction_times(barrier_reaction_us)
+        extra_payload["barrier_reaction_us"] = (
+            list(barrier_rxn_acc.exact_samples) if not barrier_rxn_acc.spilled else []
+        )
+        extra_payload["barrier_reaction_summary"] = barrier_rxn_acc.summary()
+        barrier_rxn_hist = barrier_rxn_acc.histogram()
+        if barrier_rxn_hist:
+            extra_payload["barrier_reaction_hist"] = barrier_rxn_hist
         extra_payload["non_converged_total"] = sum(tr.non_converged for tr in tier_reports.values())
         extra_payload["retention"] = {
             "per_stream_overflows": self.retention.per_stream_overflows,

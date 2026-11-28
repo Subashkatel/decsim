@@ -74,16 +74,20 @@ class ShotRunner:
         global_shot_index: int,
         latencies_us: list[float],
         breakdowns: list[LatencyBreakdown],
+        sample_index: int | None = None,
     ) -> None:
         """Initialize one shot runner (`patch_samples[patch_id]` is `(detectors, observables)`).
 
-        `shot_index` indexes into the current batch's `patch_samples` arrays, while
-        `global_shot_index` is the cumulative shot counter across streaming batches.
+        `shot_index` is the monotonic shot index within the current `System.run()` call,
+        `sample_index` indexes into the current sample chunk's `patch_samples` arrays
+        (defaults to `shot_index`), and `global_shot_index` is the cumulative shot counter
+        across streaming batches.
         """
         self.system = system
         self.workload = workload
         self.patch_samples = patch_samples
         self.shot_index = shot_index
+        self.sample_index = shot_index if sample_index is None else sample_index
         self.global_shot_index = global_shot_index
         self.latencies_us = latencies_us
         self.breakdowns = breakdowns
@@ -142,7 +146,7 @@ class ShotRunner:
 
         for patch in self.workload.patches:
             detectors_matrix, _ = self.patch_samples[patch.patch_id]
-            shot_detectors = detectors_matrix[self.shot_index]
+            shot_detectors = detectors_matrix[self.sample_index]
             raw_timestamps = system.qpu.round_timestamps(
                 patch.total_rounds, zone_name=patch.zone_name
             )
@@ -851,6 +855,14 @@ class ShotRunner:
                 patch_state.last_barrier_resolved_ticks,
             )
             decode_stall_ticks = max(0, cursor_ticks - barrier_due_ticks)
+            self.metrics.barrier_backlog_sum_ticks += decode_stall_ticks
+            self.metrics.barrier_backlog_count += 1
+            if decode_stall_ticks > self.metrics.barrier_backlog_max_ticks:
+                self.metrics.barrier_backlog_max_ticks = decode_stall_ticks
+            for tier_pool in system.hierarchy.pools.values():
+                queued_depth = int(getattr(tier_pool, "_queued_count", 0))
+                if queued_depth > self.metrics.barrier_queue_depth_max:
+                    self.metrics.barrier_queue_depth_max = queued_depth
             if decode_stall_ticks > 0:
                 self._charge_qpu_stall(patch_state, decode_stall_ticks)
             magic_outcome = system.qpu.magic_factory.request_state(cursor_ticks)
@@ -963,6 +975,17 @@ class ShotRunner:
             stall_us=ticks_to_us(magic_wait_ticks),
         )
         is_deadline_miss = deadline_ticks is not None and complete_at_ticks > deadline_ticks
+        if is_deadline_miss:
+            self.metrics.current_deadline_miss_run_windows += 1
+            if (
+                self.metrics.current_deadline_miss_run_windows
+                > self.metrics.max_deadline_miss_run_windows
+            ):
+                self.metrics.max_deadline_miss_run_windows = (
+                    self.metrics.current_deadline_miss_run_windows
+                )
+        else:
+            self.metrics.current_deadline_miss_run_windows = 0
         self.executor.record_window_metrics(
             patch_state, window_spec.window_id, breakdown, is_deadline_miss
         )
@@ -1429,8 +1452,15 @@ class ShotRunner:
     def _score_logical_observables(self) -> None:
         for patch in self.workload.patches:
             patch_state = self.patch_states[patch.patch_id]
+            if patch.total_rounds > 0:
+                last_round_index = patch.total_rounds - 1
+                last_round_tick = patch_state.actual_round_ticks_by_round.get(
+                    last_round_index, patch_state.round_timestamps_ticks[last_round_index]
+                )
+                if last_round_tick > self.metrics.final_qpu_round_ticks:
+                    self.metrics.final_qpu_round_ticks = last_round_tick
             _, observables_matrix = self.patch_samples[patch.patch_id]
-            true_observables = observables_matrix[self.shot_index]
+            true_observables = observables_matrix[self.sample_index]
             predicted_frame = self.shot_frame.get_frame(patch.patch_id)
             for observable_index in range(true_observables.size):
                 predicted_bit = (

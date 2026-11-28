@@ -24,7 +24,7 @@ import stim
 from decsim.interfaces import EdgeWeightOverlay
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=4)
 def _rebuild_fault_catalog(
     circuit_str: str,
     decompose_errors: bool,
@@ -39,7 +39,30 @@ def _rebuild_fault_catalog(
     )
 
 
-@dataclasses.dataclass(frozen=True)
+def compute_stim_chunk_shots(
+    num_detectors_per_patch: Sequence[int],
+    num_observables_per_patch: Sequence[int],
+    shots: int,
+    *,
+    max_chunk_bytes: int = 64 * 1024 * 1024,
+    max_chunk_shots: int = 256,
+) -> int:
+    """Return deterministic byte-budgeted chunk size for bit-packed Stim sampling."""
+    if shots <= 0:
+        return 1
+    packed_bytes_per_shot = sum(
+        ((int(detectors) + 7) // 8) + ((int(observables) + 7) // 8)
+        for detectors, observables in zip(
+            num_detectors_per_patch, num_observables_per_patch, strict=True
+        )
+    )
+    if packed_bytes_per_shot <= 0:
+        return min(shots, max_chunk_shots)
+    budget_shots = max(1, max_chunk_bytes // packed_bytes_per_shot)
+    return min(shots, max_chunk_shots, budget_shots)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class FaultMechanism:
     """One decomposed error mechanism in a circuit or window."""
 

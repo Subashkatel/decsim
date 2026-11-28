@@ -27,7 +27,7 @@ from decsim.interfaces import (
     ThermalDomain,
     TimingModel,
 )
-from decsim.observe.metrics import TierReport
+from decsim.observe.metrics import StreamingScalarAccumulator, TierReport
 from decsim.schedulers.policies import FifoScheduler
 
 
@@ -293,7 +293,8 @@ class DecoderPool:
         self.total_busy_ticks: int = 0
         self.wasted_speculative_jobs: int = 0
         self.wasted_speculative_busy_ticks: int = 0
-        self.service_samples_us: list[float] = []
+        self._service_accumulator = StreamingScalarAccumulator(exact_cap=200_000)
+        self.service_samples_us: list[float] = self._service_accumulator.exact_samples
         self._observed_evidence: EvidenceTag | None = None
 
     def _peek_free_unit(self) -> int | None:
@@ -387,7 +388,8 @@ class DecoderPool:
         self.total_busy_ticks = 0
         self.wasted_speculative_jobs = 0
         self.wasted_speculative_busy_ticks = 0
-        self.service_samples_us.clear()
+        self._service_accumulator.clear()
+        self.service_samples_us = self._service_accumulator.exact_samples
         self._observed_evidence = None
         if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
             self.buffer.reset_stats()
@@ -856,7 +858,7 @@ class DecoderPool:
         self.jobs_executed += 1
         if not final_result.converged:
             self.non_converged += 1
-        self.service_samples_us.append(ticks_to_us(service_ticks))
+        self._service_accumulator.add(ticks_to_us(service_ticks))
         return TierExecutionRecord(
             tier_name=self.name,
             job_id=job_id,
@@ -1379,10 +1381,7 @@ class DecoderPool:
 
     def build_report(self, total_horizon_ticks: int) -> TierReport:
         """Summarize C4 metrics for this tier."""
-        mean_us = float(np.mean(self.service_samples_us)) if self.service_samples_us else 0.0
-        p99_us = (
-            float(np.percentile(self.service_samples_us, 99)) if self.service_samples_us else 0.0
-        )
+        mean_microseconds, p99_microseconds = self._service_accumulator.mean_and_p99()
         denominator = max(1, total_horizon_ticks * self.num_units)
         utilization = min(1.0, self.total_busy_ticks / denominator)
         total_mw = self.footprint.total_mw * self.num_units if self.footprint is not None else 0.0
@@ -1409,8 +1408,8 @@ class DecoderPool:
             timeouts=self.timeouts,
             buffer_drops=self.buffer_drops,
             non_converged=self.non_converged,
-            mean_service_us=mean_us,
-            p99_service_us=p99_us,
+            mean_service_us=mean_microseconds,
+            p99_service_us=p99_microseconds,
             utilization=utilization,
             thermal_stage=thermal_stage,
             total_mw=total_mw,

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import stim
 
-from decsim.dem.model import FaultCatalog
+from decsim.dem.model import FaultCatalog, compute_stim_chunk_shots
 from decsim.workloads.workloads import PatchStream, Workload
 
 
@@ -63,18 +63,42 @@ def export_trace_bundle(
 
         patch_seed = int(np.random.SeedSequence([seed, idx]).generate_state(1)[0])
         sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
-        dets, obs = sampler.sample(shots=shots, separate_observables=True)
+        chunk_shots = compute_stim_chunk_shots(
+            [p.circuit.num_detectors if p.circuit is not None else 0 for p in workload.patches],
+            [p.circuit.num_observables if p.circuit is not None else 0 for p in workload.patches],
+            shots,
+        )
+        n_det = patch.circuit.num_detectors
+        n_obs = patch.circuit.num_observables
+        if shots <= chunk_shots:
+            dets_packed, obs_packed = sampler.sample(
+                shots=shots, separate_observables=True, bit_packed=True
+            )
+            dets = np.unpackbits(dets_packed, axis=1, bitorder="little")[:, :n_det]
+            obs = np.unpackbits(obs_packed, axis=1, bitorder="little")[:, :n_obs]
+        else:
+            det_parts: list[np.ndarray] = []
+            obs_parts: list[np.ndarray] = []
+            remaining = shots
+            while remaining > 0:
+                take = min(chunk_shots, remaining)
+                dp, op = sampler.sample(shots=take, separate_observables=True, bit_packed=True)
+                det_parts.append(np.unpackbits(dp, axis=1, bitorder="little")[:, :n_det])
+                obs_parts.append(np.unpackbits(op, axis=1, bitorder="little")[:, :n_obs])
+                remaining -= take
+            dets = np.concatenate(det_parts, axis=0)
+            obs = np.concatenate(obs_parts, axis=0)
         stim.write_shot_data_file(
             data=dets.astype(np.bool_),
             path=str(dets_path),
             format=fmt,
-            num_detectors=patch.circuit.num_detectors,
+            num_detectors=n_det,
         )
         stim.write_shot_data_file(
             data=obs.astype(np.bool_),
             path=str(obs_path),
             format=fmt,
-            num_observables=patch.circuit.num_observables,
+            num_observables=n_obs,
         )
         patch_entries.append(
             {

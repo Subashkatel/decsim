@@ -310,6 +310,13 @@ class ShotMetrics:
     speculation: SpeculationTotals | None = None
     non_blocking: NonBlockingSlidingTotals | None = None
     barrier_reaction_us: list[float] = dataclasses.field(default_factory=list)
+    max_deadline_miss_run_windows: int = 0
+    current_deadline_miss_run_windows: int = 0
+    barrier_backlog_sum_ticks: int = 0
+    barrier_backlog_max_ticks: int = 0
+    barrier_backlog_count: int = 0
+    barrier_queue_depth_max: int = 0
+    final_qpu_round_ticks: int = 0
 
 
 __all__ = [

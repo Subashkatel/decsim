@@ -403,12 +403,134 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         for k in ("max_ripple_depth", "max_unreconciled_gap"):
             nb_out[k] = max(int(r.extra["non_blocking_sliding"].get(k, 0)) for r in reports)
         extra_out["non_blocking_sliding"] = nb_out
-    if all(isinstance(r.extra.get("barrier_reaction_us"), list) for r in reports):
+    if all("latency_min_us" in r.extra for r in reports):
+        extra_out["latency_min_us"] = min(float(r.extra["latency_min_us"]) for r in reports)
+    if all(isinstance(r.extra.get("shot_ler_by_latency_bin"), dict) for r in reports):
+        merged_ler_bins: dict[str, list[int]] = {}
+        for r in reports:
+            for k, pair in r.extra["shot_ler_by_latency_bin"].items():
+                slot = merged_ler_bins.get(k)
+                if slot is None:
+                    merged_ler_bins[k] = [int(pair[0]), int(pair[1])]
+                else:
+                    slot[0] += int(pair[0])
+                    slot[1] += int(pair[1])
+        extra_out["shot_ler_by_latency_bin"] = merged_ler_bins
+    if all(isinstance(r.extra.get("backlog_telemetry"), dict) for r in reports):
+        b_cnt = sum(
+            int(r.extra["backlog_telemetry"].get("barrier_backlog_count", 0)) for r in reports
+        )
+        b_sum_us = sum(
+            float(r.extra["backlog_telemetry"].get("barrier_backlog_mean_us", 0.0))
+            * int(r.extra["backlog_telemetry"].get("barrier_backlog_count", 0))
+            for r in reports
+        )
+        extra_out["backlog_telemetry"] = {
+            "max_backlog_run_windows": max(
+                int(r.extra["backlog_telemetry"].get("max_backlog_run_windows", 0)) for r in reports
+            ),
+            "max_deadline_miss_run_windows": max(
+                int(r.extra["backlog_telemetry"].get("max_deadline_miss_run_windows", 0))
+                for r in reports
+            ),
+            "barrier_backlog_count": b_cnt,
+            "barrier_backlog_mean_us": (b_sum_us / b_cnt) if b_cnt > 0 else 0.0,
+            "barrier_backlog_max_us": max(
+                float(r.extra["backlog_telemetry"].get("barrier_backlog_max_us", 0.0))
+                for r in reports
+            ),
+            "barrier_queue_depth_max": max(
+                int(r.extra["backlog_telemetry"].get("barrier_queue_depth_max", 0)) for r in reports
+            ),
+        }
+    if all("amortized_round_us" in r.extra for r in reports):
+        extra_out["amortized_round_us"] = sum(
+            float(r.extra["amortized_round_us"]) * r.num_shots for r in reports
+        ) / max(1, total_shots)
+    term_hists = [
+        r.extra["terminal_reaction_hist"]
+        for r in reports
+        if isinstance(r.extra.get("terminal_reaction_hist"), dict)
+    ]
+    if len(term_hists) == len(reports) and any(term_hists):
+        merged_term_hist = merge_latency_histograms(term_hists)
+        extra_out["terminal_reaction_hist"] = merged_term_hist
+        t_cnt = sum(
+            float(r.extra.get("terminal_reaction_summary", {}).get("count", 0.0)) for r in reports
+        )
+        t_mean = sum(
+            float(r.extra.get("terminal_reaction_summary", {}).get("mean_us", 0.0))
+            * float(r.extra.get("terminal_reaction_summary", {}).get("count", 0.0))
+            for r in reports
+        ) / max(1.0, t_cnt)
+        t_max = max(
+            float(r.extra.get("terminal_reaction_summary", {}).get("max_us", 0.0)) for r in reports
+        )
+        tp50, tp95, tp99, tp999 = quantiles_from_histogram(
+            merged_term_hist, (50.0, 95.0, 99.0, 99.9)
+        )
+        extra_out["terminal_reaction_summary"] = {
+            "count": t_cnt,
+            "mean_us": t_mean,
+            "p50_us": float(tp50),
+            "p95_us": float(tp95),
+            "p99_us": float(tp99),
+            "p999_us": float(tp999),
+            "max_us": t_max,
+        }
+    rxn_hists = [
+        r.extra["barrier_reaction_hist"]
+        for r in reports
+        if isinstance(r.extra.get("barrier_reaction_hist"), dict)
+    ]
+    raw_rxn_total = sum(
+        len(r.extra["barrier_reaction_us"])
+        for r in reports
+        if isinstance(r.extra.get("barrier_reaction_us"), list)
+    )
+    if (
+        all(isinstance(r.extra.get("barrier_reaction_us"), list) for r in reports)
+        and raw_rxn_total <= 50_000
+        and not any(
+            int(r.extra.get("barrier_reaction_summary", {}).get("count", 0))
+            > len(r.extra["barrier_reaction_us"])
+            for r in reports
+        )
+    ):
         merged_rxn: list[float] = []
         for r in reports:
             merged_rxn.extend(float(v) for v in r.extra["barrier_reaction_us"])
         extra_out["barrier_reaction_us"] = merged_rxn
         extra_out["barrier_reaction_summary"] = summarize_reaction_times(merged_rxn)
+        if rxn_hists:
+            extra_out["barrier_reaction_hist"] = merge_latency_histograms(rxn_hists)
+    elif rxn_hists:
+        merged_rxn_hist = merge_latency_histograms(rxn_hists)
+        extra_out["barrier_reaction_us"] = []
+        extra_out["barrier_reaction_hist"] = merged_rxn_hist
+        r_cnt = sum(
+            float(r.extra.get("barrier_reaction_summary", {}).get("count", 0.0)) for r in reports
+        )
+        r_mean = sum(
+            float(r.extra.get("barrier_reaction_summary", {}).get("mean_us", 0.0))
+            * float(r.extra.get("barrier_reaction_summary", {}).get("count", 0.0))
+            for r in reports
+        ) / max(1.0, r_cnt)
+        r_max = max(
+            float(r.extra.get("barrier_reaction_summary", {}).get("max_us", 0.0)) for r in reports
+        )
+        rp50, rp95, rp99, rp999 = quantiles_from_histogram(
+            merged_rxn_hist, (50.0, 95.0, 99.0, 99.9)
+        )
+        extra_out["barrier_reaction_summary"] = {
+            "count": r_cnt,
+            "mean_us": r_mean,
+            "p50_us": float(rp50),
+            "p95_us": float(rp95),
+            "p99_us": float(rp99),
+            "p999_us": float(rp999),
+            "max_us": r_max,
+        }
     extra_out["non_converged_total"] = sum(tr.non_converged for tr in merged_tiers.values())
 
     agg = ShotReport(

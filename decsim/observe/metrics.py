@@ -398,19 +398,24 @@ _HIST_LOG_BASE = math.log(_HIST_BASE)
 _HIST_MIN_US = 1e-6
 
 
+def histogram_bin_key(value_us: float) -> str | None:
+    """Return sparse 0.5% log-histogram bin key for a finite latency value, or None."""
+    fx = float(value_us)
+    if not math.isfinite(fx):
+        return None
+    if fx <= 0.0:
+        return "zero"
+    b = int(math.floor(math.log(max(fx, _HIST_MIN_US)) / _HIST_LOG_BASE))
+    return str(b)
+
+
 def compute_latency_histogram(samples_us: Sequence[float]) -> dict[str, int]:
     """Encode latency samples into a sparse 0.5%-relative-width log histogram for exact merging."""
     bins: dict[str, int] = {}
     for x in samples_us:
-        fx = float(x)
-        if not math.isfinite(fx):
-            continue
-        if fx <= 0.0:
-            key = "zero"
-        else:
-            b = int(math.floor(math.log(max(fx, _HIST_MIN_US)) / _HIST_LOG_BASE))
-            key = str(b)
-        bins[key] = bins.get(key, 0) + 1
+        key = histogram_bin_key(x)
+        if key is not None:
+            bins[key] = bins.get(key, 0) + 1
     return bins
 
 
@@ -541,6 +546,267 @@ def compute_latency_summary(
     ]
     p99_bd = _avg_bd(tail_items if tail_items else finite_bds[-1:])
     return (mean_v, p50_v, p99_v, p999_v, max_v, overall_bd, p99_bd)
+
+
+class StreamingScalarAccumulator:
+    """Bounded O(1)-memory scalar latency accumulator (exact below `exact_cap`)."""
+
+    def __init__(self, *, exact_cap: int = 200_000) -> None:
+        self.exact_cap = int(exact_cap)
+        self.exact_samples: list[float] = []
+        self.spilled: bool = False
+        self.count: int = 0
+        self.sum_us: float = 0.0
+        self.min_us: float = math.inf
+        self.max_us: float = -math.inf
+        self.hist: dict[str, int] = {}
+
+    def clear(self) -> None:
+        """Reset all samples and histogram state."""
+        self.exact_samples.clear()
+        self.spilled = False
+        self.count = 0
+        self.sum_us = 0.0
+        self.min_us = math.inf
+        self.max_us = -math.inf
+        self.hist.clear()
+
+    def _record_binned(self, value_us: float) -> None:
+        key = histogram_bin_key(value_us)
+        if key is None:
+            return
+        fx = float(value_us)
+        self.count += 1
+        self.sum_us += fx
+        if fx < self.min_us:
+            self.min_us = fx
+        if fx > self.max_us:
+            self.max_us = fx
+        self.hist[key] = self.hist.get(key, 0) + 1
+
+    def _spill_exact(self) -> None:
+        if self.spilled:
+            return
+        for sample in self.exact_samples:
+            self._record_binned(sample)
+        self.exact_samples.clear()
+        self.spilled = True
+
+    def add(self, value_us: float) -> None:
+        """Append one scalar sample, spilling to O(1) log-histogram past `exact_cap`."""
+        fx = float(value_us)
+        if not self.spilled:
+            if len(self.exact_samples) < self.exact_cap:
+                self.exact_samples.append(fx)
+                return
+            self._spill_exact()
+        self._record_binned(fx)
+
+    def extend(self, values_us: Sequence[float]) -> None:
+        """Append a sequence of scalar samples."""
+        for val in values_us:
+            self.add(val)
+
+    def mean_and_p99(self) -> tuple[float, float]:
+        """Return `(mean_us, p99_us)` exactly below cap or from 0.5% log-histogram above cap."""
+        if not self.spilled:
+            if not self.exact_samples:
+                return 0.0, 0.0
+            arr = np.asarray(self.exact_samples, dtype=np.float64)
+            finite = arr[np.isfinite(arr)]
+            if finite.size == 0:
+                return 0.0, 0.0
+            return float(np.mean(finite)), float(np.percentile(finite, 99))
+        if self.count == 0:
+            return 0.0, 0.0
+        p99 = quantiles_from_histogram(self.hist, (99.0,))[0]
+        return self.sum_us / self.count, float(p99)
+
+    def histogram(self) -> dict[str, int]:
+        """Return sparse 0.5% log-histogram covering all finite samples."""
+        if not self.spilled:
+            return compute_latency_histogram(self.exact_samples)
+        return dict(self.hist)
+
+    def summary(self) -> dict[str, float]:
+        """Return reaction-time summary dict matching `summarize_reaction_times`."""
+        if not self.spilled:
+            return summarize_reaction_times(self.exact_samples)
+        if self.count == 0:
+            return {
+                "count": 0.0,
+                "mean_us": 0.0,
+                "p50_us": 0.0,
+                "p95_us": 0.0,
+                "p99_us": 0.0,
+                "p999_us": 0.0,
+                "max_us": 0.0,
+            }
+        p50, p95, p99, p999 = quantiles_from_histogram(self.hist, (50.0, 95.0, 99.0, 99.9))
+        return {
+            "count": float(self.count),
+            "mean_us": float(self.sum_us / self.count),
+            "p50_us": float(p50),
+            "p95_us": float(p95),
+            "p99_us": float(p99),
+            "p999_us": float(p999),
+            "max_us": float(self.max_us),
+        }
+
+
+class StreamingLatencyAccumulator:
+    """Bounded O(1)-memory latency + Eq. 1 breakdown accumulator (exact below `exact_cap`).
+
+    Below `exact_cap` windows, retains exact lists so all summary metrics, CCDF,
+    and `p99_breakdown` are 0-ULP identical to `compute_latency_summary`. Above
+    `exact_cap`, spills into exact `min`/`sum`/`max`, 0.5% log-histogram, and
+    per-bin 6-component breakdown sums (zero RNG, ~100 KB O(1), safe on constant
+    latencies).
+    """
+
+    def __init__(self, *, exact_cap: int = 200_000) -> None:
+        self.exact_cap = int(exact_cap)
+        self.exact_latencies: list[float] = []
+        self.exact_breakdowns: list[LatencyBreakdown] = []
+        self.spilled: bool = False
+        self.count: int = 0
+        self.sum_us: float = 0.0
+        self.min_us: float = math.inf
+        self.max_us: float = -math.inf
+        self.hist: dict[str, int] = {}
+        self.total_bd_sums: list[float] = [0.0] * 6
+        self.bin_bd_sums: dict[str, list[float]] = {}
+
+    def _record_binned(self, value_us: float, breakdown: LatencyBreakdown) -> None:
+        key = histogram_bin_key(value_us)
+        if key is None:
+            return
+        fx = float(value_us)
+        self.count += 1
+        self.sum_us += fx
+        if fx < self.min_us:
+            self.min_us = fx
+        if fx > self.max_us:
+            self.max_us = fx
+        self.hist[key] = self.hist.get(key, 0) + 1
+        comps = (
+            breakdown.readout_us,
+            breakdown.link_us,
+            breakdown.queue_us,
+            breakdown.decode_us,
+            breakdown.feedback_us,
+            breakdown.stall_us,
+        )
+        for i in range(6):
+            self.total_bd_sums[i] += comps[i]
+        slot = self.bin_bd_sums.get(key)
+        if slot is None:
+            self.bin_bd_sums[key] = list(comps)
+        else:
+            for i in range(6):
+                slot[i] += comps[i]
+
+    def _spill_exact(self) -> None:
+        if self.spilled:
+            return
+        for val, bd in zip(self.exact_latencies, self.exact_breakdowns, strict=True):
+            self._record_binned(val, bd)
+        self.exact_latencies.clear()
+        self.exact_breakdowns.clear()
+        self.spilled = True
+
+    def add_shot(
+        self, latencies_us: Sequence[float], breakdowns: Sequence[LatencyBreakdown]
+    ) -> None:
+        """Fold one shot's window latencies and breakdowns into the accumulator."""
+        if not latencies_us:
+            return
+        if not self.spilled and len(self.exact_latencies) + len(latencies_us) <= self.exact_cap:
+            self.exact_latencies.extend(latencies_us)
+            self.exact_breakdowns.extend(breakdowns)
+            return
+        if not self.spilled:
+            self._spill_exact()
+        for val, bd in zip(latencies_us, breakdowns, strict=True):
+            self._record_binned(val, bd)
+
+    def min_latency_us(self) -> float:
+        """Return exact minimum finite window latency in microseconds (0.0 if empty)."""
+        if not self.spilled:
+            finite = [float(v) for v in self.exact_latencies if math.isfinite(float(v))]
+            return min(finite) if finite else 0.0
+        return float(self.min_us) if self.count > 0 else 0.0
+
+    def histogram(self) -> dict[str, int]:
+        """Return sparse 0.5% log-histogram."""
+        if not self.spilled:
+            return compute_latency_histogram(self.exact_latencies)
+        return dict(self.hist)
+
+    def ccdf_quantiles(self) -> dict[str, float]:
+        """Return log-spaced CCDF quantiles (exact below cap, histogram above cap)."""
+        if not self.spilled:
+            return compute_ccdf_quantiles(self.exact_latencies)
+        if self.count == 0:
+            return {}
+        pcts = (50.0, 75.0, 90.0, 95.0, 98.0, 99.0, 99.5, 99.9, 99.95, 99.99)
+        vals = quantiles_from_histogram(self.hist, pcts)
+        out = {f"{p:g}": float(v) for p, v in zip(pcts, vals, strict=True)}
+        out["100"] = float(self.max_us)
+        return out
+
+    def summarize(
+        self,
+    ) -> tuple[float, float, float, float, float, LatencyBreakdown, LatencyBreakdown]:
+        """Return `(mean, p50, p99, p999, max, overall_bd, p99_bd)`."""
+        if not self.spilled:
+            return compute_latency_summary(self.exact_latencies, self.exact_breakdowns)
+        if self.count == 0:
+            zero = LatencyBreakdown()
+            return (0.0, 0.0, 0.0, 0.0, 0.0, zero, zero)
+        mean_v = float(self.sum_us / self.count)
+        p50_v, p99_v, p999_v = quantiles_from_histogram(self.hist, (50.0, 99.0, 99.9))
+        max_v = float(self.max_us)
+        n = float(self.count)
+        overall_bd = LatencyBreakdown(
+            readout_us=self.total_bd_sums[0] / n,
+            link_us=self.total_bd_sums[1] / n,
+            queue_us=self.total_bd_sums[2] / n,
+            decode_us=self.total_bd_sums[3] / n,
+            feedback_us=self.total_bd_sums[4] / n,
+            stall_us=self.total_bd_sums[5] / n,
+        )
+        # Exact bin-weighted conditional p99 breakdown across all bins >= p99 rank bin
+        ordered_keys = sorted(
+            self.hist.keys(),
+            key=lambda k: -(10**9) if k == "zero" else int(k),
+        )
+        target_rank = int(math.floor(0.99 * (self.count - 1)))
+        cum = 0
+        p99_key_idx = len(ordered_keys) - 1
+        for idx, key in enumerate(ordered_keys):
+            cum += self.hist[key]
+            if cum > target_rank:
+                p99_key_idx = idx
+                break
+        tail_count = 0
+        tail_sums = [0.0] * 6
+        for key in ordered_keys[p99_key_idx:]:
+            tail_count += self.hist[key]
+            slot = self.bin_bd_sums.get(key)
+            if slot is not None:
+                for i in range(6):
+                    tail_sums[i] += slot[i]
+        tc = float(max(1, tail_count))
+        p99_bd = LatencyBreakdown(
+            readout_us=tail_sums[0] / tc,
+            link_us=tail_sums[1] / tc,
+            queue_us=tail_sums[2] / tc,
+            decode_us=tail_sums[3] / tc,
+            feedback_us=tail_sums[4] / tc,
+            stall_us=tail_sums[5] / tc,
+        )
+        return (mean_v, float(p50_v), float(p99_v), float(p999_v), max_v, overall_bd, p99_bd)
 
 
 def compare_to_baseline(

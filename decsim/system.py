@@ -466,7 +466,7 @@ class System:
                 barrier_reaction_us.extend(st.barrier_reaction_us)
             if st.peak_buffer_units > peak_buf_units:
                 peak_buf_units = st.peak_buffer_units
-            total_horizon_ticks += max(1, st.max_tick)
+            total_horizon_ticks += max(1, st.max_ticks)
 
             pfs = st.pauli_frame_stats
             pf_prov += pfs.provisional_commits

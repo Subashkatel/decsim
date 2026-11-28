@@ -237,10 +237,10 @@ class WindowExecutor(ABC):
             (edge.dst for edge in system.hierarchy.edges if edge.src == entry_tier), "shadow"
         )
         self.runner.pin_retention(
-            patch_state, window_id, round_keys, holder_tier=holder_tier, now=now_ticks
+            patch_state, window_id, round_keys, holder_tier=holder_tier, now_ticks=now_ticks
         )
         self.runner.release_retention(
-            patch_state, window_id, round_keys, holder_tier=entry_tier, now=now_ticks
+            patch_state, window_id, round_keys, holder_tier=entry_tier, now_ticks=now_ticks
         )
         return holder_tier
 

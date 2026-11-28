@@ -75,6 +75,11 @@ class ShotRunner:
         latencies_us: list[float],
         breakdowns: list[LatencyBreakdown],
     ) -> None:
+        """Initialize one shot runner (`patch_samples[patch_id]` is `(detectors, observables)`).
+
+        `shot_index` indexes into the current batch's `patch_samples` arrays, while
+        `global_shot_index` is the cumulative shot counter across streaming batches.
+        """
         self.system = system
         self.workload = workload
         self.patch_samples = patch_samples
@@ -136,7 +141,8 @@ class ShotRunner:
             system.window_manager.reset_for_shot()
 
         for patch in self.workload.patches:
-            shot_detectors = self.patch_samples[patch.patch_id][0][self.shot_index]
+            detectors_matrix, _ = self.patch_samples[patch.patch_id]
+            shot_detectors = detectors_matrix[self.shot_index]
             raw_timestamps = system.qpu.round_timestamps(
                 patch.total_rounds, zone_name=patch.zone_name
             )
@@ -148,6 +154,9 @@ class ShotRunner:
             )
             plans = self.executor.init_patch_plans(patch)
             observable_width = max(1, patch.catalog.num_observables)
+            # `residual_detectors` is mutated in-place by sequential/parallel/speculative
+            # executors when propagating committed seams; `NonBlockingSlidingExecutor` keeps
+            # `raw_detectors` immutable and overlays per-window seams explicitly.
             patch_state = PatchRunState(
                 patch=patch,
                 raw_detectors=shot_detectors.copy(),
@@ -212,7 +221,7 @@ class ShotRunner:
 
     def _index_plan_spec(self, patch_state: PatchRunState, window_spec: WindowSpec) -> None:
         end_round_key = max(0, window_spec.end_round - 1)
-        patch_state.pending_windows_by_end_round.setdefault(end_round_key, []).append(
+        patch_state.pending_windows_by_waiting_round.setdefault(end_round_key, []).append(
             window_spec.window_id
         )
         for dependency_window_id in window_spec.depends_on:
@@ -239,7 +248,7 @@ class ShotRunner:
 
     def notify_dependency_ready(self, patch_state: PatchRunState, window_id: int) -> None:
         """Notify all windows depending on `window_id` that it is launch-ready."""
-        patch_state.notified_committed_windows.add(window_id)
+        patch_state.notified_dependency_windows.add(window_id)
         for dependent_window_id in patch_state.pending_windows_by_dependency.get(window_id, ()):
             self.enqueue_candidate(patch_state, dependent_window_id)
 
@@ -250,7 +259,7 @@ class ShotRunner:
         while (max_contiguous + 1) in landed:
             max_contiguous += 1
         patch_state.max_contiguous_landed_round = max_contiguous
-        for window_id in patch_state.pending_windows_by_end_round.get(round_index, ()):
+        for window_id in patch_state.pending_windows_by_waiting_round.get(round_index, ()):
             self.enqueue_candidate(patch_state, window_id)
 
     @staticmethod
@@ -293,14 +302,14 @@ class ShotRunner:
         keys: list[Any],
         *,
         holder_tier: str,
-        now: int,
+        now_ticks: int,
     ) -> None:
         """Pin `keys` under `(holder_tier, window_id)` and emit a balanced `retention_pin` event."""
         if not keys:
             return
         self.system.retention.pin(keys, holder_tier=holder_tier, window_id=window_id)
         self._emit_retention_event(
-            "retention_pin", patch_state, window_id, holder_tier, len(keys), now
+            "retention_pin", patch_state, window_id, holder_tier, len(keys), now_ticks
         )
 
     def release_retention(
@@ -310,15 +319,17 @@ class ShotRunner:
         keys: list[Any],
         *,
         holder_tier: str,
-        now: int,
+        now_ticks: int,
     ) -> None:
         """Release `keys` from `(holder_tier, window_id)` and emit a balanced `retention_unpin`."""
         if not keys:
             return
         self.flush_arrived_timing_rounds(patch_state)
-        self.system.retention.release(keys, holder_tier=holder_tier, window_id=window_id, now=now)
+        self.system.retention.release(
+            keys, holder_tier=holder_tier, window_id=window_id, now=now_ticks
+        )
         self._emit_retention_event(
-            "retention_unpin", patch_state, window_id, holder_tier, len(keys), now
+            "retention_unpin", patch_state, window_id, holder_tier, len(keys), now_ticks
         )
         self._drain_stalled_rounds()
 
@@ -371,7 +382,7 @@ class ShotRunner:
         )
 
     def try_release_held_escalations(self, patch_state: PatchRunState) -> None:
-        """Resume any escalated slices whose required syndrome rounds have landed."""
+        """Resume deferred escalation slices (used by widening scopes such as `DoubleWindow`)."""
         held = patch_state.held_escalations
         if not held:
             return
@@ -421,16 +432,16 @@ class ShotRunner:
         round_index: int,
         unit_key: Any,
         *,
-        actual_ticks: int,
-        controller_ticks: int,
-        link_ticks: int,
-        buffer_ticks: int,
+        emitted_at_ticks: int,
+        controller_ready_at_ticks: int,
+        uplink_arrived_at_ticks: int,
+        buffer_ready_at_ticks: int,
         round_detector_indices: tuple[int, ...],
         original_round_detectors: np.ndarray,
         packet: Any,
         dropped_round: bool,
     ) -> None:
-        """Record round admission or drop into `patch_state` and update peak buffer occupancy."""
+        """Record round admission or drop using absolute stage timestamps (`*_at_ticks`)."""
         system = self.system
         if dropped_round:
             self.metrics.round_drop_count += 1
@@ -442,14 +453,16 @@ class ShotRunner:
                 patch_state, round_detector_indices, original_round_detectors, packet.detectors
             )
             patch_state.buffer_key_by_round[round_index] = unit_key
-        patch_state.round_ready_ticks_by_round[round_index] = buffer_ticks
+        patch_state.round_ready_ticks_by_round[round_index] = buffer_ready_at_ticks
         patch_state.readout_latency_ticks_by_round[round_index] = max(
-            0, controller_ticks - actual_ticks
+            0, controller_ready_at_ticks - emitted_at_ticks
         )
         patch_state.uplink_latency_ticks_by_round[round_index] = max(
-            0, link_ticks - controller_ticks
+            0, uplink_arrived_at_ticks - controller_ready_at_ticks
         )
-        patch_state.buffer_latency_ticks_by_round[round_index] = max(0, buffer_ticks - link_ticks)
+        patch_state.buffer_latency_ticks_by_round[round_index] = max(
+            0, buffer_ready_at_ticks - uplink_arrived_at_ticks
+        )
         patch_state.erased_detectors_by_round[round_index] = (
             ()
             if dropped_round
@@ -462,7 +475,7 @@ class ShotRunner:
         if system.observers:
             system._emit(
                 "counter:buffer_occupancy",
-                buffer_ticks,
+                buffer_ready_at_ticks,
                 {"shot": self.shot_index, "units": occupancy_units},
             )
 
@@ -477,16 +490,16 @@ class ShotRunner:
             if not _buffer_has_room(system.syndrome_buffer, entry.unit.size_bits):
                 remaining.append(entry)
                 continue
-            admitted, buffer_ticks = system.retention.ingest(entry.unit, self.engine.now)
+            admitted, buffer_ready_at_ticks = system.retention.ingest(entry.unit, self.engine.now)
             patch_state = self.patch_states[entry.patch_id]
             self._record_round_arrival(
                 patch_state,
                 entry.round_index,
                 entry.unit_key,
-                actual_ticks=entry.actual_ticks,
-                controller_ticks=entry.controller_ticks,
-                link_ticks=entry.link_ticks,
-                buffer_ticks=buffer_ticks if admitted else self.engine.now,
+                emitted_at_ticks=entry.emitted_at_ticks,
+                controller_ready_at_ticks=entry.controller_ready_at_ticks,
+                uplink_arrived_at_ticks=entry.uplink_arrived_at_ticks,
+                buffer_ready_at_ticks=buffer_ready_at_ticks if admitted else self.engine.now,
                 round_detector_indices=entry.round_detector_indices,
                 original_round_detectors=entry.original_round_detectors,
                 packet=entry.packet,
@@ -507,9 +520,12 @@ class ShotRunner:
                         for future_round in range(patch_state.next_round_index, len(timestamps)):
                             timestamps[future_round] += buffer_stall_ticks
                     if patch_state.next_round_index < patch_state.patch.total_rounds:
+                        # Bump generation token so superseded QPU callbacks become no-ops.
                         patch_state.qpu_round_generation += 1
                         self._schedule_next_qpu_round(patch_state)
-            _release_link_credit(system.uplink, buffer_ticks if admitted else self.engine.now)
+            _release_link_credit(
+                system.uplink, buffer_ready_at_ticks if admitted else self.engine.now
+            )
             if entry.patch_id not in seen_woke_ids:
                 seen_woke_ids.add(entry.patch_id)
                 woke_patches.append(patch_state)
@@ -604,7 +620,7 @@ class ShotRunner:
                 window_spec.window_id,
                 round_keys,
                 holder_tier=self.system.hierarchy.entry_tier,
-                now=arrival_ticks,
+                now_ticks=arrival_ticks,
             )
         patch_deadline_ticks = (
             us_to_ticks(patch_state.patch.deadline_us)
@@ -728,9 +744,9 @@ class ShotRunner:
         """Dispatch every planned window whose rounds and dependencies are satisfied."""
         if patch_state.indexed_plan_count < len(patch_state.plans):
             self._sync_plan_index(patch_state)
-        if len(patch_state.committed_windows) > len(patch_state.notified_committed_windows):
+        if not patch_state.committed_windows.issubset(patch_state.notified_dependency_windows):
             for committed_window_id in (
-                patch_state.committed_windows - patch_state.notified_committed_windows
+                patch_state.committed_windows - patch_state.notified_dependency_windows
             ):
                 self.notify_dependency_ready(patch_state, committed_window_id)
         self.executor.on_patch_progress(patch_state)
@@ -757,7 +773,7 @@ class ShotRunner:
                 landed = patch_state.landed_rounds
                 for missing_round in range(window_spec.start_round, window_spec.end_round):
                     if missing_round not in landed:
-                        patch_state.pending_windows_by_end_round.setdefault(
+                        patch_state.pending_windows_by_waiting_round.setdefault(
                             missing_round, []
                         ).append(window_id)
                         break
@@ -825,6 +841,8 @@ class ShotRunner:
         )
         cursor_ticks = landed_ticks
         for barrier_round in barriers_in_window:
+            # A barrier cannot resolve before the window's final lookahead round
+            # (`last_needed_ticks`) has been emitted by the QPU or earlier barriers finished.
             barrier_due_ticks = max(
                 patch_state.actual_round_ticks_by_round.get(
                     barrier_round, patch_state.round_timestamps_ticks[barrier_round]
@@ -864,7 +882,7 @@ class ShotRunner:
         window_spec: WindowSpec,
         flips: tuple[int, ...],
         finish_ticks: int,
-        feedback_link_ticks: int,
+        feedback_arrived_at_ticks: int,
         feedback_dropped: bool,
         total_link_ticks: int,
         total_queue_ticks: int,
@@ -883,7 +901,7 @@ class ShotRunner:
         """Complete feedback landing, barrier resolution, pin release, and window telemetry."""
         system = self.system
         patch_id = patch_state.patch.patch_id
-        _release_link_credit(system.feedback_link, feedback_link_ticks)
+        _release_link_credit(system.feedback_link, feedback_arrived_at_ticks)
         if self.executor.is_stale_feedback(patch_state, window_spec.window_id, generation):
             return
         if feedback_dropped:
@@ -893,20 +911,20 @@ class ShotRunner:
                 patch_id,
                 window_spec.window_id,
                 zeros,
-                feedback_link_ticks,
+                feedback_arrived_at_ticks,
                 provisional=False,
             )
-            landed_ticks = max(feedback_link_ticks, drop_ready_ticks)
+            landed_at_ticks = max(feedback_arrived_at_ticks, drop_ready_ticks)
         else:
-            landed_ticks = system.controller.send_feedback(feedback_link_ticks)
-        feedback_ticks = max(0, landed_ticks - finish_ticks)
-        patch_state.window_landed_ticks_by_window[window_spec.window_id] = landed_ticks
+            landed_at_ticks = system.controller.send_feedback(feedback_arrived_at_ticks)
+        feedback_latency_ticks = max(0, landed_at_ticks - finish_ticks)
+        patch_state.window_landed_ticks_by_window[window_spec.window_id] = landed_at_ticks
 
         magic_wait_ticks = self._resolve_window_barriers(
             patch_state=patch_state,
             window_spec=window_spec,
             last_round=last_round,
-            landed_ticks=landed_ticks,
+            landed_ticks=landed_at_ticks,
             barrier_span=barrier_span,
         )
 
@@ -923,35 +941,38 @@ class ShotRunner:
                 window_spec.window_id,
                 round_keys,
                 holder_tier=holder_tier,
-                now=landed_ticks,
+                now_ticks=landed_at_ticks,
             )
 
         if not (feedback_dropped or dropped):
+            # Signal an uncongested window completion for AIMD escalation policies.
             system.hierarchy.notify_congestion(None)
 
-        complete_ticks = landed_ticks + magic_wait_ticks
-        readout_ticks = patch_state.readout_latency_ticks_by_round[last_round]
-        link_ticks = patch_state.uplink_latency_ticks_by_round[last_round] + total_link_ticks
-        buffer_ticks = patch_state.buffer_latency_ticks_by_round[last_round]
+        complete_at_ticks = landed_at_ticks + magic_wait_ticks
+        readout_latency_ticks = patch_state.readout_latency_ticks_by_round[last_round]
+        total_link_latency_ticks = (
+            patch_state.uplink_latency_ticks_by_round[last_round] + total_link_ticks
+        )
+        buffer_latency_ticks = patch_state.buffer_latency_ticks_by_round[last_round]
         breakdown = LatencyBreakdown(
-            readout_us=ticks_to_us(readout_ticks),
-            link_us=ticks_to_us(link_ticks),
-            queue_us=ticks_to_us(total_queue_ticks + buffer_ticks + dependency_wait_ticks),
+            readout_us=ticks_to_us(readout_latency_ticks),
+            link_us=ticks_to_us(total_link_latency_ticks),
+            queue_us=ticks_to_us(total_queue_ticks + buffer_latency_ticks + dependency_wait_ticks),
             decode_us=ticks_to_us(total_decode_ticks),
-            feedback_us=ticks_to_us(feedback_ticks),
+            feedback_us=ticks_to_us(feedback_latency_ticks),
             stall_us=ticks_to_us(magic_wait_ticks),
         )
-        is_deadline_miss = deadline_ticks is not None and complete_ticks > deadline_ticks
+        is_deadline_miss = deadline_ticks is not None and complete_at_ticks > deadline_ticks
         self.executor.record_window_metrics(
             patch_state, window_spec.window_id, breakdown, is_deadline_miss
         )
-        if complete_ticks > self.metrics.max_tick:
-            self.metrics.max_tick = complete_ticks
+        if complete_at_ticks > self.metrics.max_ticks:
+            self.metrics.max_ticks = complete_at_ticks
 
         if system.observers:
             system._emit(
                 "window_complete",
-                landed_ticks,
+                landed_at_ticks,
                 {
                     "shot": self.shot_index,
                     "patch": patch_id,
@@ -1000,13 +1021,15 @@ class ShotRunner:
             header_bits=32,
         )
 
-        def _deliver(_item: TransferItem, link_ticks: int, feedback_dropped: bool) -> None:
+        def _deliver(
+            _item: TransferItem, feedback_arrived_at_ticks: int, feedback_dropped: bool
+        ) -> None:
             self._apply_delivered_feedback(
                 patch_state=patch_state,
                 window_spec=window_spec,
                 flips=flips,
                 finish_ticks=finish_ticks,
-                feedback_link_ticks=link_ticks,
+                feedback_arrived_at_ticks=feedback_arrived_at_ticks,
                 feedback_dropped=feedback_dropped,
                 total_link_ticks=total_link_ticks,
                 total_queue_ticks=total_queue_ticks,
@@ -1158,9 +1181,9 @@ class ShotRunner:
         patch_state: PatchRunState,
         round_index: int,
         *,
-        actual_ticks: int,
-        controller_ticks: int,
-        link_ticks: int,
+        emitted_at_ticks: int,
+        controller_ready_at_ticks: int,
+        uplink_arrived_at_ticks: int,
         link_dropped: bool,
         packet: Any,
         round_detectors: np.ndarray,
@@ -1171,15 +1194,15 @@ class ShotRunner:
         patch_id = patch_state.patch.patch_id
         unit_key = (self.shot_index, patch_id, round_index)
         dropped_round = link_dropped
-        buffer_ticks = link_ticks
+        buffer_ready_at_ticks = uplink_arrived_at_ticks
         if not link_dropped:
             unit = BufferUnit(
                 unit_key=unit_key,
                 stream_id=patch_id,
                 size_bits=max(1, packet.size_bits),
-                arrival_ticks=link_ticks,
+                arrival_ticks=uplink_arrived_at_ticks,
             )
-            admitted, buffer_ticks = system.retention.ingest(unit, link_ticks)
+            admitted, buffer_ready_at_ticks = system.retention.ingest(unit, uplink_arrived_at_ticks)
             new_signals = (
                 system.syndrome_buffer.consume_signals()
                 if hasattr(system.syndrome_buffer, "consume_signals")
@@ -1199,9 +1222,9 @@ class ShotRunner:
                             round_index=round_index,
                             unit_key=unit_key,
                             unit=unit,
-                            actual_ticks=actual_ticks,
-                            controller_ticks=controller_ticks,
-                            link_ticks=link_ticks,
+                            emitted_at_ticks=emitted_at_ticks,
+                            controller_ready_at_ticks=controller_ready_at_ticks,
+                            uplink_arrived_at_ticks=uplink_arrived_at_ticks,
                             packet=packet,
                             original_round_detectors=round_detectors,
                             round_detector_indices=round_detector_indices,
@@ -1214,15 +1237,15 @@ class ShotRunner:
                     return
                 dropped_round = True
 
-        _release_link_credit(system.uplink, buffer_ticks)
+        _release_link_credit(system.uplink, buffer_ready_at_ticks)
         self._record_round_arrival(
             patch_state,
             round_index,
             unit_key,
-            actual_ticks=actual_ticks,
-            controller_ticks=controller_ticks,
-            link_ticks=link_ticks,
-            buffer_ticks=buffer_ticks,
+            emitted_at_ticks=emitted_at_ticks,
+            controller_ready_at_ticks=controller_ready_at_ticks,
+            uplink_arrived_at_ticks=uplink_arrived_at_ticks,
+            buffer_ready_at_ticks=buffer_ready_at_ticks,
             round_detector_indices=round_detector_indices,
             original_round_detectors=round_detectors,
             packet=packet,
@@ -1242,8 +1265,8 @@ class ShotRunner:
         system = self.system
         patch = patch_state.patch
         patch_id = patch.patch_id
-        actual_ticks = self.engine.now
-        patch_state.actual_round_ticks_by_round[round_index] = actual_ticks
+        emitted_at_ticks = self.engine.now
+        patch_state.actual_round_ticks_by_round[round_index] = emitted_at_ticks
         patch_state.next_round_index = round_index + 1
         self.metrics.rounds_emitted_count += 1
 
@@ -1271,7 +1294,7 @@ class ShotRunner:
         packet = system.qpu.emit_round_packet(
             block_id=patch_id,
             round_idx=round_index,
-            t_ready_ticks=actual_ticks,
+            t_ready_ticks=emitted_at_ticks,
             detectors=round_detectors,
             zone_name=patch.zone_name,
             is_final_round=(round_index == patch.total_rounds - 1),
@@ -1289,17 +1312,19 @@ class ShotRunner:
                 soft_iq=packet.soft_iq,
                 is_final_round=packet.is_final_round,
             )
-        packet, transfer_item, controller_ticks = system.controller.ingest_round(
-            packet, actual_ticks
+        packet, transfer_item, controller_ready_at_ticks = system.controller.ingest_round(
+            packet, emitted_at_ticks
         )
 
-        def _deliver_uplink(_item: TransferItem, link_ticks: int, link_dropped: bool) -> None:
+        def _deliver_uplink(
+            _item: TransferItem, uplink_arrived_at_ticks: int, link_dropped: bool
+        ) -> None:
             self._admit_uplink_round(
                 patch_state,
                 round_index,
-                actual_ticks=actual_ticks,
-                controller_ticks=controller_ticks,
-                link_ticks=link_ticks,
+                emitted_at_ticks=emitted_at_ticks,
+                controller_ready_at_ticks=controller_ready_at_ticks,
+                uplink_arrived_at_ticks=uplink_arrived_at_ticks,
                 link_dropped=link_dropped,
                 packet=packet,
                 round_detectors=round_detectors,
@@ -1307,9 +1332,9 @@ class ShotRunner:
             )
 
         if system.uplink is None:
-            _deliver_uplink(transfer_item, controller_ticks, False)
+            _deliver_uplink(transfer_item, controller_ready_at_ticks, False)
         else:
-            system.uplink.send(transfer_item, controller_ticks, _deliver_uplink)
+            system.uplink.send(transfer_item, controller_ready_at_ticks, _deliver_uplink)
 
     def _schedule_next_qpu_round(self, patch_state: PatchRunState) -> None:
         patch = patch_state.patch
@@ -1386,6 +1411,7 @@ class ShotRunner:
             reaction_microseconds = ticks_to_us(final_commit_ticks - barrier_qpu_ticks)
             self.metrics.barrier_reaction_us.append(reaction_microseconds)
             if self.system.observers:
+                # Serialized observer schema keys (`t_tg`, `t_final`, `reaction_us`) are frozen.
                 self.system._emit(
                     "t_gate_reaction",
                     final_commit_ticks,
@@ -1403,7 +1429,8 @@ class ShotRunner:
     def _score_logical_observables(self) -> None:
         for patch in self.workload.patches:
             patch_state = self.patch_states[patch.patch_id]
-            true_observables = self.patch_samples[patch.patch_id][1][self.shot_index]
+            _, observables_matrix = self.patch_samples[patch.patch_id]
+            true_observables = observables_matrix[self.shot_index]
             predicted_frame = self.shot_frame.get_frame(patch.patch_id)
             for observable_index in range(true_observables.size):
                 predicted_bit = (

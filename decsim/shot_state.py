@@ -70,9 +70,9 @@ class StalledRound:
     round_index: int
     unit_key: tuple[Any, ...]
     unit: BufferUnit
-    actual_ticks: int
-    controller_ticks: int
-    link_ticks: int
+    emitted_at_ticks: int
+    controller_ready_at_ticks: int
+    uplink_arrived_at_ticks: int
     packet: Any
     original_round_detectors: np.ndarray
     round_detector_indices: tuple[int, ...]
@@ -164,7 +164,7 @@ class NonBlockingSlidingPatchState:
     completed_escalation_by_window: dict[int, tuple[TierExecutionRecord, WindowErrorModel, int]] = (
         dataclasses.field(default_factory=dict)
     )
-    is_repair_inflight: bool = False
+    is_head_reconciliation_inflight: bool = False
     active_ripple_depth: int = 0
     # Per-patch telemetry counters
     escalations: int = 0
@@ -193,12 +193,12 @@ class PatchRunState:
     qpu_round_generation: int = 0
     landed_rounds: set[int] = dataclasses.field(default_factory=set)
     max_contiguous_landed_round: int = -1
-    pending_windows_by_end_round: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    pending_windows_by_waiting_round: dict[int, list[int]] = dataclasses.field(default_factory=dict)
     pending_windows_by_dependency: dict[int, list[int]] = dataclasses.field(default_factory=dict)
     ready_candidates: list[int] = dataclasses.field(default_factory=list)
     ready_candidates_set: set[int] = dataclasses.field(default_factory=set)
     indexed_plan_count: int = 0
-    notified_committed_windows: set[int] = dataclasses.field(default_factory=set)
+    notified_dependency_windows: set[int] = dataclasses.field(default_factory=set)
     milestone_rounds: tuple[int, ...] = ()
     next_milestone_index: int = 0
     round_ready_ticks_by_round: dict[int, int] = dataclasses.field(default_factory=dict)
@@ -297,7 +297,7 @@ class ShotMetrics:
     failed: bool = False
     patch_failed: set[str] = dataclasses.field(default_factory=set)
     patch_stall_ticks_by_patch: dict[str, int] = dataclasses.field(default_factory=dict)
-    max_tick: int = 0
+    max_ticks: int = 0
     window_count: int = 0
     rounds_emitted_count: int = 0
     deadline_miss_count: int = 0

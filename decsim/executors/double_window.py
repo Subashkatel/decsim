@@ -92,7 +92,7 @@ class AbsorbingDoubleWindowExecutor(WindowExecutor):
                     held_window.owner_window_id,
                     absorbed_keys,
                     holder_tier=holder_tier,
-                    now=release_ticks,
+                    now_ticks=release_ticks,
                 )
                 held_window.round_keys.extend(absorbed_keys)
             strong_window_model = system._get_window_model(
@@ -445,7 +445,7 @@ class AbsorbingDoubleWindowExecutor(WindowExecutor):
                 previous_held.owner_window_id,
                 new_keys,
                 holder_tier=holder_tier,
-                now=entry_record.finish_ticks,
+                now_ticks=entry_record.finish_ticks,
             )
             previous_held.round_keys.extend(new_keys)
         runner.release_retention(
@@ -453,7 +453,7 @@ class AbsorbingDoubleWindowExecutor(WindowExecutor):
             window_spec.window_id,
             timing_context.round_keys,
             holder_tier=entry_tier,
-            now=entry_record.finish_ticks,
+            now_ticks=entry_record.finish_ticks,
         )
         self._try_release_held_double_windows(patch_state)
         runner.try_launch_ready_windows(patch_state)

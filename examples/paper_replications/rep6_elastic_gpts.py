@@ -237,15 +237,190 @@ CULTIVATION_TABLE = [
     (110, 6.78e-9, 2739.2),  # exact Table 1 row
 ]
 
-# Exact Table 1 cultivating 15-to-1 factory rows (d_cult=3, p=1e-3)
-DISTILL_15_TO_1_FACTORY = {
-    "d_x": 23,
-    "d_z": 11,
-    "G": 60,
-    "p_out": 1.63e-11,  # exact Table 1 row
-    "tau_se_cycles": 525.2,  # exact Table 1 row
-    "qubits": 9231,
-}
+# Exact Table 1 cultivating 15-to-1 factory catalog (d_cult=3, p=1e-3)
+# Tangent length along perimeter estimated as short side of 15-to-1 body: min(3*d_x, d_x + 4*d_z)
+TABLE1_FACTORIES = [
+    {
+        "name": "(19,11,G40)",
+        "d_x": 19,
+        "d_z": 11,
+        "G": 40,
+        "p_out": 1.70e-9,
+        "tau": 372.6,
+        "q": 7167,
+    },
+    {
+        "name": "(21,11,G40)",
+        "d_x": 21,
+        "d_z": 11,
+        "G": 40,
+        "p_out": 1.69e-10,
+        "tau": 372.6,
+        "q": 8175,
+    },
+    {
+        "name": "(23,11,G60)",
+        "d_x": 23,
+        "d_z": 11,
+        "G": 60,
+        "p_out": 1.63e-11,
+        "tau": 525.2,
+        "q": 9231,
+    },
+    {
+        "name": "(25,9,G60)",
+        "d_x": 25,
+        "d_z": 9,
+        "G": 60,
+        "p_out": 5.93e-12,
+        "tau": 513.5,
+        "q": 9135,
+    },
+    {
+        "name": "(25,11,G60)",
+        "d_x": 25,
+        "d_z": 11,
+        "G": 60,
+        "p_out": 1.62e-12,
+        "tau": 525.2,
+        "q": 10335,
+    },
+    {
+        "name": "(27,11,G60)",
+        "d_x": 27,
+        "d_z": 11,
+        "G": 60,
+        "p_out": 1.77e-13,
+        "tau": 525.2,
+        "q": 11487,
+    },
+    {
+        "name": "(29,11,G60)",
+        "d_x": 29,
+        "d_z": 11,
+        "G": 60,
+        "p_out": 3.56e-14,
+        "tau": 525.2,
+        "q": 12687,
+    },
+    {
+        "name": "(29,13,G60)",
+        "d_x": 29,
+        "d_z": 13,
+        "G": 60,
+        "p_out": 2.14e-14,
+        "tau": 537.2,
+        "q": 14079,
+    },
+]
+
+
+def _factory_tangent(f: dict[str, Any]) -> int:
+    return min(3 * int(f["d_x"]), int(f["d_x"]) + 4 * int(f["d_z"]))
+
+
+def _pareto_prune(vectors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """GP|T>-S Algorithm 1 dominance pruning on (q_min, r_max, phi_min)."""
+    kept: list[dict[str, Any]] = []
+    for cand in vectors:
+        dominated = False
+        for other in vectors:
+            if other is cand:
+                continue
+            if (
+                other["q"] <= cand["q"]
+                and other["r"] >= cand["r"] - 1e-15
+                and other["phi"] <= cand["phi"] + 1e-30
+                and (
+                    other["q"] < cand["q"]
+                    or other["r"] > cand["r"] + 1e-15
+                    or other["phi"] < cand["phi"] - 1e-30
+                )
+            ):
+                dominated = True
+                break
+        if not dominated:
+            kept.append(cand)
+    return kept
+
+
+def solve_gpts_algorithm1(
+    *,
+    eps_per_t: float,
+    core_qubits: int,
+    core_distance: int = 15,
+    num_cultivators: int = 16,
+    max_factories: int = 12,
+) -> list[dict[str, Any]]:
+    """GP|T>-S Algorithm 1: bounded knapsack over Table 1 factories + joint cutoff G*(v)."""
+    # Compute core perimeter length P * d from square grid of d=15 patches (2*d^2 - 1 qubits/patch)
+    patch_qubits = 2 * core_distance * core_distance - 1
+    side_patches = max(2, int(round(math.sqrt(core_qubits / patch_qubits))))
+    perimeter_len = 4 * side_patches * core_distance  # P * d
+
+    eligible = [f for f in TABLE1_FACTORIES if f["p_out"] < eps_per_t]
+    eligible.sort(key=lambda f: (f["q"], -1.0 / f["tau"], f["p_out"] / f["tau"]))
+
+    buckets: list[list[dict[str, Any]]] = [[] for _ in range(max_factories + 1)]
+    buckets[0] = [{"q": 0, "r": 0.0, "phi": 0.0, "t": 0, "counts": {}}]
+
+    for f in eligible:
+        t_f = _factory_tangent(f)
+        r_f = 1.0 / f["tau"]
+        phi_f = r_f * f["p_out"]
+        for k in range(1, max_factories + 1):
+            new_entries: list[dict[str, Any]] = []
+            for v in buckets[k - 1]:
+                if v["t"] + t_f > perimeter_len:
+                    continue
+                counts = dict(v["counts"])
+                counts[f["name"]] = counts.get(f["name"], 0) + 1
+                new_entries.append(
+                    {
+                        "q": v["q"] + int(f["q"]),
+                        "r": v["r"] + r_f,
+                        "phi": v["phi"] + phi_f,
+                        "t": v["t"] + t_f,
+                        "counts": counts,
+                    }
+                )
+            if new_entries:
+                buckets[k] = _pareto_prune(buckets[k] + new_entries)
+
+    all_vectors = _pareto_prune([v for b in buckets for v in b])
+    feasible: list[dict[str, Any]] = []
+    for v in all_vectors:
+        # Line 15: find lowest feasible cultivation cutoff G*(v), or factory-only if no G fits
+        best_g: int | None = None
+        best_r_total = v["r"]
+        best_p_total = v["phi"] / v["r"] if v["r"] > 0 else 1.0
+        for g, p_c, tau_c in CULTIVATION_TABLE:
+            r_c = num_cultivators / tau_c
+            r_tot = r_c + v["r"]
+            p_tot = (r_c * p_c + v["phi"]) / r_tot
+            if p_tot <= eps_per_t:
+                best_g = g
+                best_r_total = r_tot
+                best_p_total = p_tot
+                break
+        if best_g is not None or (v["r"] > 0 and best_p_total <= eps_per_t):
+            tau_eff = 1.0 / best_r_total
+            total_q = core_qubits + v["q"]
+            feasible.append(
+                {
+                    "factory_counts": v["counts"],
+                    "factory_qubits": v["q"],
+                    "total_qubits": total_q,
+                    "factory_rate": v["r"],
+                    "factory_phi": v["phi"],
+                    "cutoff_G": best_g,
+                    "effective_rate": best_r_total,
+                    "effective_tau_se": tau_eff,
+                    "effective_p_out": best_p_total,
+                    "spacetime_volume_per_t": total_q * tau_eff,
+                }
+            )
+    return feasible
 
 
 class GapPricedTFactory:
@@ -253,9 +428,9 @@ class GapPricedTFactory:
 
     Modes:
     - 'static_g104': PureMagic static cutoff G=104 (bare cultivator).
-    - 'single_factory': 1 cultivating 15-to-1 factory (p_out=1.63e-11, tau=525.2 SE cycles).
+    - 'single_factory': 1 smallest eligible Table 1 factory, no cultivation.
     - 'gpts_dynamic': Dynamic Eq. (1)-(2) budget-aware post-selection (`eps_rem / (n_T - i)`)
-      with optional hybrid cultivating 15-to-1 factory support when eps/n_T < bare cultivator floor!
+      backed by an Algorithm 1 perimeter factory allocation `(factory_rate, factory_phi)`.
     """
 
     def __init__(
@@ -264,7 +439,10 @@ class GapPricedTFactory:
         mode: str,
         n_t_total: int,
         total_budget_eps: float,
-        num_cultivators: int = 8,
+        num_cultivators: int = 16,
+        factory_rate: float = 0.0,
+        factory_phi: float = 0.0,
+        single_factory_spec: dict[str, Any] | None = None,
         se_round_us: float = 1.0,
         seed: int = 0,
     ) -> None:
@@ -272,6 +450,9 @@ class GapPricedTFactory:
         self.n_t_total = n_t_total
         self.total_budget_eps = total_budget_eps
         self.num_cultivators = num_cultivators
+        self.factory_rate = factory_rate
+        self.factory_phi = factory_phi
+        self.single_factory_spec = single_factory_spec or TABLE1_FACTORIES[1]
         self.se_round_us = se_round_us
         self._seed = seed
         self._rng = np.random.default_rng(seed)
@@ -302,32 +483,24 @@ class GapPricedTFactory:
 
         if self.mode == "single_factory":
             return (
-                DISTILL_15_TO_1_FACTORY["G"],
-                DISTILL_15_TO_1_FACTORY["p_out"],
-                DISTILL_15_TO_1_FACTORY["tau_se_cycles"],
+                int(self.single_factory_spec["G"]),
+                float(self.single_factory_spec["p_out"]),
+                float(self.single_factory_spec["tau"]),
             )
 
-        # gpts_dynamic: pick smallest G whose suffix LER <= eps_ti (Eq. 2)
-        for g, p_out, tau in CULTIVATION_TABLE:
-            if p_out <= eps_ti:
-                return g, p_out, tau / self.num_cultivators
-
-        # Tight budget (e.g. eps=1e-5): joint factory + cultivation Eq. (Alg. 1 line 15):
-        # Mix 1 cultivating 15-to-1 factory (rate r_f, error p_f) with bare cultivators at G*
-        r_f = 1.0 / DISTILL_15_TO_1_FACTORY["tau_se_cycles"]
-        p_f = DISTILL_15_TO_1_FACTORY["p_out"]
-        phi_f = r_f * p_f
+        # gpts_dynamic: joint Alg. 1 line 15 + Eq. (2) dynamic cutoff with perimeter factories
         for g, p_c, tau_c in CULTIVATION_TABLE:
             r_c = self.num_cultivators / tau_c
-            blended_p = (r_c * p_c + phi_f) / (r_c + r_f)
+            r_tot = r_c + self.factory_rate
+            blended_p = (r_c * p_c + self.factory_phi) / r_tot
             if blended_p <= eps_ti:
-                return g, blended_p, 1.0 / (r_c + r_f)
-        # Fallback to factory alone if even highest G exceeds budget
-        return (
-            DISTILL_15_TO_1_FACTORY["G"],
-            p_f,
-            DISTILL_15_TO_1_FACTORY["tau_se_cycles"],
-        )
+                return g, blended_p, 1.0 / r_tot
+
+        # Factory-only fallback when cultivation cannot improve within eps_ti
+        if self.factory_rate > 0.0:
+            return 0, self.factory_phi / self.factory_rate, 1.0 / self.factory_rate
+        g, p_out, tau = CULTIVATION_TABLE[-1]
+        return g, p_out, tau / self.num_cultivators
 
     def request_state(
         self, now: int, *, rng: np.random.Generator | None = None
@@ -371,10 +544,12 @@ class GapPricedTFactory:
 
 
 def run_gpts_part() -> dict[str, Any]:
-    """Run GP|T>-S through System.run() with non-Clifford t_barrier_rounds."""
-    # 20 non-Clifford T-barriers in a 21-round circuit (Ising-34 n_T=13544 budget density)
+    """Run GP|T>-S Alg. 1 + dynamic Eq. (1)-(2) through System.run() with t_barrier_rounds."""
+    # Ising-34 (Table 2): core_qubits=58,370 at d=15, n_T=13,544
+    # Simulate 20 non-Clifford T-barriers in a 21-round Stim circuit at exact Ising-34 eps/n_T!
     n_barriers = 20
-    # Match Ising-34 (n_T=13,544): eps/n_T = 7.38e-8 (at eps=1e-3) and 7.38e-10 (at eps=1e-5)
+    core_qubits = 58_370
+    num_cultivators = 16
     circ = surface_code_memory(distance=3, rounds=n_barriers, physical_error_rate=0.001)
     base_wl = from_stim(circ, name="gpts_ising34_scaled", distance=3, p=0.001)
     base_p = base_wl.patches[0]
@@ -395,48 +570,158 @@ def run_gpts_part() -> dict[str, Any]:
         p=0.001,
     )
 
-    budgets = {
-        "eps_1e-3_perT_7.4e-8": (n_barriers * 7.38e-8, "static_g104"),
-        "eps_1e-5_perT_7.4e-10": (n_barriers * 7.38e-10, "single_factory"),
-    }
-    results: dict[str, Any] = {}
-    for label, (scaled_eps, baseline_mode) in budgets.items():
-        pair_out: dict[str, Any] = {}
-        for mode in (baseline_mode, "gpts_dynamic"):
-            factory = GapPricedTFactory(
-                mode=mode,
-                n_t_total=n_barriers,
-                total_budget_eps=scaled_eps,
-                num_cultivators=8,
-                se_round_us=1.0,
-                seed=77,
-            )
-            qpu = QPU(zones={"compute": Zone(name="compute")}, magic_factory=factory)
-            sys_g = ds.System(
-                qpu=qpu,
-                window_manager=SlidingWindow(commit_rounds=1, buffer_rounds=0),
-                hierarchy=ds.DecodeHierarchy(
-                    tiers=[
-                        ds.Tier(
-                            name="L1",
-                            decoder=PyMatchingDecoder(),
-                            timing=ds.timing.models.FixedLatency(latency_us=0.2),
-                        )
-                    ]
-                ),
-            )
-            rep = sys_g.run(wl, shots=1, seed=77)
-            tel = rep.extra.get("subsystems", {}).get("magic_factory", {})
-            pair_out[mode] = {
-                "total_stall_us": round(rep.total_stall_us, 1),
-                "telemetry": tel,
-            }
-        base_stall = pair_out[baseline_mode]["total_stall_us"]
-        dyn_stall = pair_out["gpts_dynamic"]["total_stall_us"]
-        pair_out["cycle_reduction_pct"] = round(
-            100.0 * (1.0 - dyn_stall / max(1e-9, base_stall)), 1
+    def _run_factory(factory: GapPricedTFactory, total_qubits: int) -> dict[str, Any]:
+        qpu = QPU(zones={"compute": Zone(name="compute")}, magic_factory=factory)
+        sys_g = ds.System(
+            qpu=qpu,
+            window_manager=SlidingWindow(commit_rounds=1, buffer_rounds=0),
+            hierarchy=ds.DecodeHierarchy(
+                tiers=[
+                    ds.Tier(
+                        name="L1",
+                        decoder=PyMatchingDecoder(),
+                        timing=ds.timing.models.FixedLatency(latency_us=0.2),
+                    )
+                ]
+            ),
         )
-        results[label] = pair_out
+        rep = sys_g.run(wl, shots=1, seed=77)
+        tel = rep.extra.get("subsystems", {}).get("magic_factory", {})
+        return {
+            "total_stall_us": round(rep.total_stall_us, 1),
+            "total_qubits": total_qubits,
+            "spacetime_volume_M_q_cycles": round(total_qubits * rep.total_stall_us / 1e6, 2),
+            "telemetry": tel,
+        }
+
+    results: dict[str, Any] = {}
+
+    # 1. Looser budget eps = 1e-3 (Ising-34: eps/n_T = 7.38e-8, cultivation-only feasible)
+    eps_per_t_loose = 1e-3 / 13_544
+    scaled_eps_loose = n_barriers * eps_per_t_loose
+    base_loose = _run_factory(
+        GapPricedTFactory(
+            mode="static_g104",
+            n_t_total=n_barriers,
+            total_budget_eps=scaled_eps_loose,
+            num_cultivators=num_cultivators,
+            seed=77,
+        ),
+        total_qubits=core_qubits,
+    )
+    dyn_loose = _run_factory(
+        GapPricedTFactory(
+            mode="gpts_dynamic",
+            n_t_total=n_barriers,
+            total_budget_eps=scaled_eps_loose,
+            num_cultivators=num_cultivators,
+            seed=77,
+        ),
+        total_qubits=core_qubits,
+    )
+    results["eps_1e-3_ising34"] = {
+        "static_g104": base_loose,
+        "gpts_dynamic": dyn_loose,
+        "cycle_reduction_pct": round(
+            100.0 * (1.0 - dyn_loose["total_stall_us"] / base_loose["total_stall_us"]), 1
+        ),
+        "volume_reduction_pct": round(
+            100.0
+            * (
+                1.0
+                - dyn_loose["spacetime_volume_M_q_cycles"]
+                / base_loose["spacetime_volume_M_q_cycles"]
+            ),
+            1,
+        ),
+        "pub_ising34_cycle_reduction_pct": 65.0,
+        "pub_small_range_cycle_pct": [35.0, 65.0],
+        "pub_small_range_volume_pct": [32.0, 56.0],
+    }
+
+    # 2. Tight budget eps = 1e-5 (Ising-34: eps/n_T = 7.38e-10, requires perimeter factories!)
+    # Baseline: 1 smallest eligible Table 1 factory meeting p_out <= 7.38e-10 -> (21,11,G40)
+    eps_per_t_tight = 1e-5 / 13_544
+    scaled_eps_tight = n_barriers * eps_per_t_tight
+    smallest_elig = min(
+        (f for f in TABLE1_FACTORIES if f["p_out"] <= eps_per_t_tight),
+        key=lambda f: f["q"],
+    )
+    base_tight = _run_factory(
+        GapPricedTFactory(
+            mode="single_factory",
+            n_t_total=n_barriers,
+            total_budget_eps=scaled_eps_tight,
+            num_cultivators=0,
+            single_factory_spec=smallest_elig,
+            seed=77,
+        ),
+        total_qubits=core_qubits + int(smallest_elig["q"]),
+    )
+
+    # Run real GP|T>-S Algorithm 1 perimeter allocator!
+    pareto = solve_gpts_algorithm1(
+        eps_per_t=eps_per_t_tight,
+        core_qubits=core_qubits,
+        core_distance=15,
+        num_cultivators=num_cultivators,
+        max_factories=12,
+    )
+    min_cycle_cfg = min(pareto, key=lambda c: c["effective_tau_se"])
+    min_vol_cfg = min(pareto, key=lambda c: c["spacetime_volume_per_t"])
+
+    gpts_min_cycle = _run_factory(
+        GapPricedTFactory(
+            mode="gpts_dynamic",
+            n_t_total=n_barriers,
+            total_budget_eps=scaled_eps_tight,
+            num_cultivators=num_cultivators,
+            factory_rate=min_cycle_cfg["factory_rate"],
+            factory_phi=min_cycle_cfg["factory_phi"],
+            seed=77,
+        ),
+        total_qubits=min_cycle_cfg["total_qubits"],
+    )
+    gpts_min_cycle["allocated_factories"] = min_cycle_cfg["factory_counts"]
+
+    gpts_min_vol = _run_factory(
+        GapPricedTFactory(
+            mode="gpts_dynamic",
+            n_t_total=n_barriers,
+            total_budget_eps=scaled_eps_tight,
+            num_cultivators=num_cultivators,
+            factory_rate=min_vol_cfg["factory_rate"],
+            factory_phi=min_vol_cfg["factory_phi"],
+            seed=77,
+        ),
+        total_qubits=min_vol_cfg["total_qubits"],
+    )
+    gpts_min_vol["allocated_factories"] = min_vol_cfg["factory_counts"]
+
+    results["eps_1e-5_ising34"] = {
+        "single_factory_baseline": base_tight,
+        "single_factory_type": smallest_elig["name"],
+        "alg1_pareto_points": len(pareto),
+        "gpts_min_cycle": gpts_min_cycle,
+        "gpts_min_volume": gpts_min_vol,
+        "min_cycle_reduction_pct": round(
+            100.0 * (1.0 - gpts_min_cycle["total_stall_us"] / base_tight["total_stall_us"]), 1
+        ),
+        "min_volume_cycle_reduction_pct": round(
+            100.0 * (1.0 - gpts_min_vol["total_stall_us"] / base_tight["total_stall_us"]), 1
+        ),
+        "min_volume_spacetime_reduction_pct": round(
+            100.0
+            * (
+                1.0
+                - gpts_min_vol["spacetime_volume_M_q_cycles"]
+                / base_tight["spacetime_volume_M_q_cycles"]
+            ),
+            1,
+        ),
+        "pub_small_range_cycle_pct": [81.0, 95.0],
+        "pub_small_range_volume_pct": [43.0, 93.0],
+    }
     return results
 
 

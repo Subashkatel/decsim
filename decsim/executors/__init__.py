@@ -1,6 +1,6 @@
 """Windowing strategy executors (`Sliding`, `NonBlocking`, `Parallel`, `DoubleWindow`)."""
 
-from decsim.executors.base import WindowExecutor, WindowTimingCtx, _release_link_credit
+from decsim.executors.base import WindowExecutor, WindowTimingContext, _release_link_credit
 from decsim.executors.double_window import AbsorbingDoubleWindowExecutor
 from decsim.executors.nonblocking import NonBlockingSlidingExecutor
 from decsim.executors.parallel import ParallelExecutor
@@ -15,6 +15,6 @@ __all__ = [
     "SlidingExecutor",
     "SpeculativeExecutor",
     "WindowExecutor",
-    "WindowTimingCtx",
+    "WindowTimingContext",
     "_release_link_credit",
 ]

@@ -17,121 +17,120 @@ __all__ = ["ParallelExecutor"]
 
 
 class ParallelExecutor(SlidingExecutor):
-    """Skoric 2-layer parallel window strategy (Layer A on raw_dets -> Layer B pinned)."""
+    """Skoric two-layer parallel window strategy (Layer A on raw detectors, Layer B pinned)."""
 
     def _resolve_slice_bounds(
         self,
         patch: PatchStream,
-        spec: WindowSpec,
-        esc: EscalationSlice | None,
+        window_spec: WindowSpec,
+        escalation_slice: EscalationSlice | None,
         *,
         count_redecode: bool = False,
     ) -> tuple[int, int, int, int]:
-        pw = self.runner.system.window_manager
-        assert isinstance(pw, ParallelWindow)
-        if spec.kind != "parallel_a":
-            # Layer B is always a closed-both-ends `[commit_start, commit_end)` window on
-            # `st.residual_dets` bounded by the already-committed flanking Layer-A windows,
-            # regardless of escalation scope (e.g. `RedoWindow` must NOT expand into Layer A).
-            s_r, e_r = spec.commit_start, spec.commit_end
-            cs_r, ce_r = spec.commit_start, spec.commit_end
-        elif esc is not None and esc.scope_name == "redo_window":
-            s_r, e_r = esc.start_round, esc.end_round
-            cs_r, ce_r = esc.commit_start, esc.commit_end
+        parallel_window = self.runner.system.window_manager
+        assert isinstance(parallel_window, ParallelWindow)
+        if window_spec.kind != "parallel_a":
+            # Layer B is closed on both ends `[commit_start, commit_end)` over residual detectors
+            # bounded by already-committed flanking Layer-A windows.
+            start_round, end_round = window_spec.commit_start, window_spec.commit_end
+            commit_start, commit_end = window_spec.commit_start, window_spec.commit_end
+        elif escalation_slice is not None and escalation_slice.scope_name == "redo_window":
+            start_round, end_round = escalation_slice.start_round, escalation_slice.end_round
+            commit_start, commit_end = escalation_slice.commit_start, escalation_slice.commit_end
         elif count_redecode:
-            seam_spec = pw.build_seam_redecode(
-                spec, patch.total_rounds, new_window_id=spec.window_id
+            seam_spec = parallel_window.build_seam_redecode(
+                window_spec, patch.total_rounds, new_window_id=window_spec.window_id
             )
-            s_r, e_r = seam_spec.start_round, seam_spec.end_round
-            cs_r, ce_r = seam_spec.commit_start, seam_spec.commit_end
+            start_round, end_round = seam_spec.start_round, seam_spec.end_round
+            commit_start, commit_end = seam_spec.commit_start, seam_spec.commit_end
         else:
-            pad = pw.buffer_rounds
-            s_r = max(0, spec.start_round - pad)
-            e_r = min(patch.total_rounds, spec.end_round + pad)
-            cs_r, ce_r = spec.commit_start, spec.commit_end
-        e_r = min(e_r, patch.total_rounds)
-        ce_r = min(ce_r, e_r)
-        return s_r, e_r, cs_r, ce_r
+            buffer_pad = parallel_window.buffer_rounds
+            start_round = max(0, window_spec.start_round - buffer_pad)
+            end_round = min(patch.total_rounds, window_spec.end_round + buffer_pad)
+            commit_start, commit_end = window_spec.commit_start, window_spec.commit_end
+        end_round = min(end_round, patch.total_rounds)
+        commit_end = min(commit_end, end_round)
+        return start_round, end_round, commit_start, commit_end
 
-    def _build_window_model_and_dets(
-        self, st: PatchRunState, spec: WindowSpec
+    def _build_window_model_and_detectors(
+        self, patch_state: PatchRunState, window_spec: WindowSpec
     ) -> tuple[WindowErrorModel, np.ndarray]:
-        if spec.kind == "parallel_a":
-            wm = self.runner.system._get_window_model(
-                st.patch,
-                spec.start_round,
-                spec.end_round,
-                spec.commit_start,
-                spec.commit_end,
+        if window_spec.kind == "parallel_a":
+            window_model = self.runner.system._get_window_model(
+                patch_state.patch,
+                window_spec.start_round,
+                window_spec.end_round,
+                window_spec.commit_start,
+                window_spec.commit_end,
                 pin_past_face=False,
                 pin_future_face=False,
-                own_past_seam=(spec.commit_start > 0),
+                own_past_seam=(window_spec.commit_start > 0),
             )
-            return wm, st.raw_dets
-        pin_past = spec.commit_start > 0
-        pin_future = spec.commit_end < st.patch.total_rounds
-        wm = self.runner.system._get_window_model(
-            st.patch,
-            spec.commit_start,
-            spec.commit_end,
-            spec.commit_start,
-            spec.commit_end,
+            return window_model, patch_state.raw_detectors
+        pin_past = window_spec.commit_start > 0
+        pin_future = window_spec.commit_end < patch_state.patch.total_rounds
+        window_model = self.runner.system._get_window_model(
+            patch_state.patch,
+            window_spec.commit_start,
+            window_spec.commit_end,
+            window_spec.commit_start,
+            window_spec.commit_end,
             pin_past_face=pin_past,
             pin_future_face=pin_future,
             own_past_seam=False,
         )
-        return wm, st.residual_dets
+        return window_model, patch_state.residual_detectors
 
-    def _build_esc_model_and_dets(
+    def _build_escalation_model_and_detectors(
         self,
-        st: PatchRunState,
-        spec: WindowSpec,
-        s_r: int,
-        e_r: int,
-        cs_r: int,
-        ce_r: int,
+        patch_state: PatchRunState,
+        window_spec: WindowSpec,
+        start_round: int,
+        end_round: int,
+        commit_start: int,
+        commit_end: int,
     ) -> tuple[WindowErrorModel, np.ndarray]:
-        if spec.kind == "parallel_a":
-            ewm = self.runner.system._get_window_model(
-                st.patch,
-                s_r,
-                e_r,
-                cs_r,
-                ce_r,
+        if window_spec.kind == "parallel_a":
+            escalation_model = self.runner.system._get_window_model(
+                patch_state.patch,
+                start_round,
+                end_round,
+                commit_start,
+                commit_end,
                 pin_past_face=False,
                 pin_future_face=False,
-                own_past_seam=(cs_r > 0),
+                own_past_seam=(commit_start > 0),
             )
-            return ewm, st.raw_dets
-        ewm = self.runner.system._get_window_model(
-            st.patch,
-            s_r,
-            e_r,
-            cs_r,
-            ce_r,
-            pin_past_face=(cs_r > 0),
-            pin_future_face=(ce_r < st.patch.total_rounds),
+            return escalation_model, patch_state.raw_detectors
+        escalation_model = self.runner.system._get_window_model(
+            patch_state.patch,
+            start_round,
+            end_round,
+            commit_start,
+            commit_end,
+            pin_past_face=(commit_start > 0),
+            pin_future_face=(commit_end < patch_state.patch.total_rounds),
             own_past_seam=False,
         )
-        return ewm, st.residual_dets
+        return escalation_model, patch_state.residual_detectors
 
     def _on_final_seam_and_plan_hook(
-        self, st: PatchRunState, spec: WindowSpec, outcome: HierarchyOutcome
+        self, patch_state: PatchRunState, window_spec: WindowSpec, outcome: HierarchyOutcome
     ) -> None:
-        final_wm = outcome.final_job.window_model
-        if spec.kind == "parallel_a" and final_wm is not None:
+        final_window_model = outcome.final_job.window_model
+        if window_spec.kind == "parallel_a" and final_window_model is not None:
             _require_physical_edges(
                 outcome.final_tier,
-                spec.window_id,
+                window_spec.window_id,
                 outcome.final_result,
                 dropped=outcome.dropped,
                 context="ParallelWindow Layer A window",
             )
             _apply_result_seam(
-                final_wm,
+                final_window_model,
                 outcome.final_result,
-                st.residual_dets,
+                patch_state.residual_detectors,
                 dropped=outcome.dropped,
             )
-        st.committed_windows.add(spec.window_id)
-        self.runner.notify_dep_ready(st, spec.window_id)
+        patch_state.committed_windows.add(window_spec.window_id)
+        self.runner.notify_dependency_ready(patch_state, window_spec.window_id)

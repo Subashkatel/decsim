@@ -62,10 +62,12 @@ from decsim.pauli_frame.frame import PauliFrame
 from decsim.pool import _buf_has_room as _sys_buf_has_room
 from decsim.qpu.qpu import QPU, SuperconductingQpu
 from decsim.schedulers.policies import MostCritical
-from decsim.shot_runner import (
-    ShotRunner,
+from decsim.shot_runner import ShotRunner
+from decsim.shot_state import (
+    _buffer_occupancy_units as _sys_buf_occupancy,
+)
+from decsim.shot_state import (
     _erased_detectors_to_edges,
-    _sys_buf_occupancy,
 )
 from decsim.timing.models import FixedLatency, HeliosFpgaCycleModel
 from decsim.windows.retention import RoundRetention
@@ -422,8 +424,8 @@ class System:
                 system=self,
                 workload=workload,
                 patch_samples=patch_samples,
-                shot_idx=shot_idx,
-                global_shot_idx=shot_offset + shot_idx,
+                shot_index=shot_idx,
+                global_shot_index=shot_offset + shot_idx,
                 latencies_us=latencies_us,
                 breakdowns=breakdowns,
             ).run()
@@ -449,19 +451,19 @@ class System:
                 logical_errors += 1
             for pid_f in st.patch_failed:
                 patch_errors[pid_f] = patch_errors.get(pid_f, 0) + 1
-            for pid_s, st_t in st.patch_stall_ticks.items():
+            for pid_s, st_t in st.patch_stall_ticks_by_patch.items():
                 patch_stall_ticks[pid_s] = patch_stall_ticks.get(pid_s, 0) + st_t
-            total_windows += st.windows
-            total_rounds_emitted += st.rounds_emitted
-            deadline_misses += st.dl_misses
-            round_drops += st.round_drops
-            window_drops += st.window_drops
+            total_windows += st.window_count
+            total_rounds_emitted += st.rounds_emitted_count
+            deadline_misses += st.deadline_miss_count
+            round_drops += st.round_drop_count
+            window_drops += st.window_drop_count
             total_stall_ticks += st.stall_ticks
-            total_barrier_violations += st.barrier_violations
+            total_barrier_violations += st.barrier_violation_count
             if st.barrier_reaction_us:
                 barrier_reaction_us.extend(st.barrier_reaction_us)
-            if st.peak_buf > peak_buf_units:
-                peak_buf_units = st.peak_buf
+            if st.peak_buffer_units > peak_buf_units:
+                peak_buf_units = st.peak_buffer_units
             total_horizon_ticks += max(1, st.max_tick)
 
             pfs = st.pauli_frame_stats

@@ -24,7 +24,12 @@ import tokenize
 
 # Modules refactored under STYLE.md on `feat/hierarchical-windowing-clean`.
 # Modules are added to this list in the same commit that brings them to 0 violations.
-DEFAULT_SCOPED_PATHS: tuple[str, ...] = ("tools/check_naming.py",)
+DEFAULT_SCOPED_PATHS: tuple[str, ...] = (
+    "tools/check_naming.py",
+    "decsim/shot_state.py",
+    "decsim/executors",
+    "decsim/shot_runner.py",
+)
 
 # Rule 2 explicit acronym allowlist (field-standard words).
 ALLOWED_ACRONYMS: frozenset[str] = frozenset({"qpu", "id", "io", "xor", "json"})

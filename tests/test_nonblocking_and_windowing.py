@@ -1053,8 +1053,8 @@ def test_differential_oracle_520_shots_z_and_x_exact_equivalence() -> None:
                 system=sync_sys,
                 workload=wl,
                 patch_samples=sample_map,
-                shot_idx=0,
-                global_shot_idx=s,
+                shot_index=0,
+                global_shot_index=s,
                 latencies_us=[],
                 breakdowns=[],
             )
@@ -1128,8 +1128,8 @@ def test_differential_oracle_520_shots_z_and_x_exact_equivalence() -> None:
                 system=nb_sys,
                 workload=wl,
                 patch_samples=sample_map,
-                shot_idx=0,
-                global_shot_idx=s,
+                shot_index=0,
+                global_shot_index=s,
                 latencies_us=[],
                 breakdowns=[],
             )
@@ -1144,15 +1144,15 @@ def test_differential_oracle_520_shots_z_and_x_exact_equivalence() -> None:
                 f"nb={nb_flips} vs sync={sync_flips}"
             )
             # (b) Exact 0-diff final output seams per window
-            assert nb_st.final_seam_out == sync_seams, (
+            assert nb_st.final_right_seam_by_window == sync_seams, (
                 f"Final seam diff on d={d} basis={basis} shot={s}: "
-                f"nb={nb_st.final_seam_out} vs sync={sync_seams}"
+                f"nb={nb_st.final_right_seam_by_window} vs sync={sync_seams}"
             )
             # (c) Exact global syndrome consistency H @ e == s_raw (mod 2) on ALL 520 shots
             nb_committed = _committed_edges_from_seams(
                 dets_all[s],
                 nb_runner.patch_states[patch.patch_id].plans,
-                nb_st.final_seam_out,
+                nb_st.final_right_seam_by_window,
                 nb_edges_by_key,
                 cat,
             )

@@ -1,0 +1,460 @@
+{
+  "published_targets": {
+    "round_period_us": 1.7,
+    "fpga_clock_mhz": 156.25,
+    "r9_total_response_us": 9.6,
+    "r9_decode_us": 6.5,
+    "r9_comm_control_us": 3.1,
+    "r5_decode_per_round_us": 0.44,
+    "r25_decode_per_round_us": 0.79,
+    "fig3d_trend": "higher decode latency bins exhibit higher LER"
+  },
+  "simulated_points_single_basis_4stab": [
+    {
+      "rounds": 5,
+      "shots": 1000,
+      "sim_total_response_us": 4.474,
+      "sim_decode_total_us": 1.535,
+      "sim_comm_control_us": 2.939,
+      "sim_decode_per_round_us": 0.307,
+      "sim_uf_ler": 0.333,
+      "sim_mwpm_ler": 0.331,
+      "latency_ler_bins_ge10shots": [
+        {
+          "bin_us": "250",
+          "shots": 21,
+          "ler": 0.1429
+        },
+        {
+          "bin_us": "259",
+          "shots": 51,
+          "ler": 0.2353
+        },
+        {
+          "bin_us": "269",
+          "shots": 63,
+          "ler": 0.1587
+        },
+        {
+          "bin_us": "278",
+          "shots": 111,
+          "ler": 0.2523
+        },
+        {
+          "bin_us": "286",
+          "shots": 130,
+          "ler": 0.2538
+        },
+        {
+          "bin_us": "295",
+          "shots": 117,
+          "ler": 0.3675
+        },
+        {
+          "bin_us": "303",
+          "shots": 126,
+          "ler": 0.373
+        },
+        {
+          "bin_us": "311",
+          "shots": 129,
+          "ler": 0.3721
+        },
+        {
+          "bin_us": "320",
+          "shots": 92,
+          "ler": 0.4239
+        },
+        {
+          "bin_us": "327",
+          "shots": 54,
+          "ler": 0.2963
+        },
+        {
+          "bin_us": "335",
+          "shots": 33,
+          "ler": 0.5758
+        },
+        {
+          "bin_us": "343",
+          "shots": 26,
+          "ler": 0.6538
+        }
+      ],
+      "lowest_bin_ler": 0.1852,
+      "highest_bin_ler": 0.4602,
+      "positive_latency_ler_correlation": true
+    },
+    {
+      "rounds": 9,
+      "shots": 1000,
+      "sim_total_response_us": 6.54,
+      "sim_decode_total_us": 3.416,
+      "sim_comm_control_us": 3.123,
+      "sim_decode_per_round_us": 0.38,
+      "sim_uf_ler": 0.456,
+      "sim_mwpm_ler": 0.441,
+      "latency_ler_bins_ge10shots": [
+        {
+          "bin_us": "319",
+          "shots": 16,
+          "ler": 0.3125
+        },
+        {
+          "bin_us": "327",
+          "shots": 31,
+          "ler": 0.3226
+        },
+        {
+          "bin_us": "334",
+          "shots": 42,
+          "ler": 0.4048
+        },
+        {
+          "bin_us": "342",
+          "shots": 48,
+          "ler": 0.3125
+        },
+        {
+          "bin_us": "349",
+          "shots": 55,
+          "ler": 0.5273
+        },
+        {
+          "bin_us": "356",
+          "shots": 77,
+          "ler": 0.3766
+        },
+        {
+          "bin_us": "364",
+          "shots": 105,
+          "ler": 0.4095
+        },
+        {
+          "bin_us": "370",
+          "shots": 88,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "377",
+          "shots": 91,
+          "ler": 0.4945
+        },
+        {
+          "bin_us": "384",
+          "shots": 92,
+          "ler": 0.5217
+        },
+        {
+          "bin_us": "391",
+          "shots": 88,
+          "ler": 0.4432
+        },
+        {
+          "bin_us": "397",
+          "shots": 62,
+          "ler": 0.4677
+        },
+        {
+          "bin_us": "404",
+          "shots": 51,
+          "ler": 0.5098
+        },
+        {
+          "bin_us": "410",
+          "shots": 35,
+          "ler": 0.4
+        },
+        {
+          "bin_us": "416",
+          "shots": 30,
+          "ler": 0.4667
+        },
+        {
+          "bin_us": "422",
+          "shots": 20,
+          "ler": 0.65
+        }
+      ],
+      "lowest_bin_ler": 0.3431,
+      "highest_bin_ler": 0.4926,
+      "positive_latency_ler_correlation": true
+    },
+    {
+      "rounds": 17,
+      "shots": 1000,
+      "sim_total_response_us": 11.6,
+      "sim_decode_total_us": 8.115,
+      "sim_comm_control_us": 3.485,
+      "sim_decode_per_round_us": 0.477,
+      "sim_uf_ler": 0.517,
+      "sim_mwpm_ler": 0.515,
+      "latency_ler_bins_ge10shots": [
+        {
+          "bin_us": "436",
+          "shots": 18,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "442",
+          "shots": 35,
+          "ler": 0.6
+        },
+        {
+          "bin_us": "448",
+          "shots": 39,
+          "ler": 0.5128
+        },
+        {
+          "bin_us": "453",
+          "shots": 36,
+          "ler": 0.5278
+        },
+        {
+          "bin_us": "459",
+          "shots": 38,
+          "ler": 0.3421
+        },
+        {
+          "bin_us": "464",
+          "shots": 33,
+          "ler": 0.6364
+        },
+        {
+          "bin_us": "469",
+          "shots": 51,
+          "ler": 0.5098
+        },
+        {
+          "bin_us": "475",
+          "shots": 56,
+          "ler": 0.6071
+        },
+        {
+          "bin_us": "480",
+          "shots": 70,
+          "ler": 0.5286
+        },
+        {
+          "bin_us": "485",
+          "shots": 52,
+          "ler": 0.4808
+        },
+        {
+          "bin_us": "490",
+          "shots": 64,
+          "ler": 0.5312
+        },
+        {
+          "bin_us": "495",
+          "shots": 47,
+          "ler": 0.4255
+        },
+        {
+          "bin_us": "500",
+          "shots": 70,
+          "ler": 0.5857
+        },
+        {
+          "bin_us": "505",
+          "shots": 59,
+          "ler": 0.4915
+        },
+        {
+          "bin_us": "510",
+          "shots": 49,
+          "ler": 0.4286
+        },
+        {
+          "bin_us": "515",
+          "shots": 50,
+          "ler": 0.6
+        },
+        {
+          "bin_us": "519",
+          "shots": 38,
+          "ler": 0.4737
+        },
+        {
+          "bin_us": "524",
+          "shots": 42,
+          "ler": 0.619
+        },
+        {
+          "bin_us": "529",
+          "shots": 22,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "533",
+          "shots": 16,
+          "ler": 0.375
+        },
+        {
+          "bin_us": "538",
+          "shots": 21,
+          "ler": 0.5714
+        },
+        {
+          "bin_us": "542",
+          "shots": 15,
+          "ler": 0.2667
+        }
+      ],
+      "lowest_bin_ler": 0.494,
+      "highest_bin_ler": 0.5086,
+      "positive_latency_ler_correlation": true
+    },
+    {
+      "rounds": 25,
+      "shots": 1000,
+      "sim_total_response_us": 17.815,
+      "sim_decode_total_us": 13.968,
+      "sim_comm_control_us": 3.847,
+      "sim_decode_per_round_us": 0.559,
+      "sim_uf_ler": 0.517,
+      "sim_mwpm_ler": 0.526,
+      "latency_ler_bins_ge10shots": [
+        {
+          "bin_us": "520",
+          "shots": 18,
+          "ler": 0.8333
+        },
+        {
+          "bin_us": "525",
+          "shots": 22,
+          "ler": 0.4091
+        },
+        {
+          "bin_us": "529",
+          "shots": 16,
+          "ler": 0.6875
+        },
+        {
+          "bin_us": "534",
+          "shots": 22,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "538",
+          "shots": 29,
+          "ler": 0.5172
+        },
+        {
+          "bin_us": "543",
+          "shots": 35,
+          "ler": 0.5143
+        },
+        {
+          "bin_us": "547",
+          "shots": 30,
+          "ler": 0.5667
+        },
+        {
+          "bin_us": "551",
+          "shots": 25,
+          "ler": 0.64
+        },
+        {
+          "bin_us": "556",
+          "shots": 55,
+          "ler": 0.4909
+        },
+        {
+          "bin_us": "560",
+          "shots": 45,
+          "ler": 0.6222
+        },
+        {
+          "bin_us": "564",
+          "shots": 49,
+          "ler": 0.5102
+        },
+        {
+          "bin_us": "568",
+          "shots": 59,
+          "ler": 0.4576
+        },
+        {
+          "bin_us": "572",
+          "shots": 59,
+          "ler": 0.5424
+        },
+        {
+          "bin_us": "576",
+          "shots": 46,
+          "ler": 0.4783
+        },
+        {
+          "bin_us": "580",
+          "shots": 54,
+          "ler": 0.4815
+        },
+        {
+          "bin_us": "584",
+          "shots": 32,
+          "ler": 0.4688
+        },
+        {
+          "bin_us": "588",
+          "shots": 39,
+          "ler": 0.5385
+        },
+        {
+          "bin_us": "592",
+          "shots": 49,
+          "ler": 0.5306
+        },
+        {
+          "bin_us": "596",
+          "shots": 44,
+          "ler": 0.5227
+        },
+        {
+          "bin_us": "600",
+          "shots": 34,
+          "ler": 0.4412
+        },
+        {
+          "bin_us": "604",
+          "shots": 27,
+          "ler": 0.4444
+        },
+        {
+          "bin_us": "608",
+          "shots": 38,
+          "ler": 0.4474
+        },
+        {
+          "bin_us": "611",
+          "shots": 30,
+          "ler": 0.6667
+        },
+        {
+          "bin_us": "615",
+          "shots": 26,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "619",
+          "shots": 20,
+          "ler": 0.5
+        },
+        {
+          "bin_us": "622",
+          "shots": 15,
+          "ler": 0.4667
+        }
+      ],
+      "lowest_bin_ler": 0.5563,
+      "highest_bin_ler": 0.5064,
+      "positive_latency_ler_correlation": false
+    }
+  ],
+  "simulated_r9_dual_basis_8stab": {
+    "sim_total_response_us": 11.136,
+    "sim_decode_total_us": 8.013,
+    "sim_comm_control_us": 3.123,
+    "sim_decode_per_round_us": 0.89
+  }
+}

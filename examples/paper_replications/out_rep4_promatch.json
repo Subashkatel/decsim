@@ -1,0 +1,78 @@
+{
+  "published_targets": {
+    "d11_predecode_avg_ns": 68.2,
+    "d13_predecode_avg_ns": 70.0,
+    "d11_combined_avg_ns": 524.2,
+    "d13_combined_avg_ns": 526.0,
+    "step1_fraction_low_p": ">0.99",
+    "key_claim": "Promatch || AG parallel min-weight race recovers MWPM-level LER better than either branch alone while staying < 1 us"
+  },
+  "simulated_points": [
+    {
+      "d": 7,
+      "p": 0.002,
+      "shots": 1000,
+      "high_hw_fraction": 0.347,
+      "step_fractions": {
+        "step1": 0.91866,
+        "step2": 0.08134,
+        "step3": 0.0,
+        "step4": 0.0
+      },
+      "sim_high_hw_predecode_avg_ns": 44.28,
+      "sim_high_hw_predecode_max_ns": 612.0,
+      "sim_promatch_astrea_mean_ns": 471.26,
+      "sim_promatch_race_mean_ns": 500.8,
+      "sim_promatch_timeouts": 1,
+      "ler_mwpm": 0.0,
+      "ler_promatch_astrea": 0.0,
+      "ler_ag_proxy": 0.004,
+      "ler_promatch_parallel_ag": 0.0,
+      "race_improves_or_matches_both": true
+    },
+    {
+      "d": 9,
+      "p": 0.001,
+      "shots": 1000,
+      "high_hw_fraction": 0.502,
+      "step_fractions": {
+        "step1": 0.97271,
+        "step2": 0.02729,
+        "step3": 0.0,
+        "step4": 0.0
+      },
+      "sim_high_hw_predecode_avg_ns": 36.37,
+      "sim_high_hw_predecode_max_ns": 720.0,
+      "sim_promatch_astrea_mean_ns": 473.94,
+      "sim_promatch_race_mean_ns": 498.74,
+      "sim_promatch_timeouts": 2,
+      "ler_mwpm": 0.0,
+      "ler_promatch_astrea": 0.001,
+      "ler_ag_proxy": 0.001,
+      "ler_promatch_parallel_ag": 0.0,
+      "race_improves_or_matches_both": true
+    },
+    {
+      "d": 11,
+      "p": 0.0005,
+      "shots": 1000,
+      "high_hw_fraction": 0.447,
+      "step_fractions": {
+        "step1": 0.9912,
+        "step2": 0.0088,
+        "step3": 0.0,
+        "step4": 0.0
+      },
+      "sim_high_hw_predecode_avg_ns": 32.22,
+      "sim_high_hw_predecode_max_ns": 216.0,
+      "sim_promatch_astrea_mean_ns": 470.4,
+      "sim_promatch_race_mean_ns": 497.54,
+      "sim_promatch_timeouts": 0,
+      "ler_mwpm": 0.0,
+      "ler_promatch_astrea": 0.0,
+      "ler_ag_proxy": 0.0,
+      "ler_promatch_parallel_ag": 0.0,
+      "race_improves_or_matches_both": true
+    }
+  ]
+}

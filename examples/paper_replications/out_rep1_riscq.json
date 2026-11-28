@@ -1,0 +1,131 @@
+{
+  "fig8_d3": {
+    "sim_readout_pack_ns": 28.96,
+    "sim_uplink_agg_ns": 177.25,
+    "sim_agg_subtotal_ns": 206.21,
+    "pub_agg_subtotal_ns": 206.0,
+    "sim_decode_ns": 56.0,
+    "pub_decode_ns": 56.0,
+    "sim_feedback_dist_ns": 192.69,
+    "pub_feedback_dist_ns": 189.0,
+    "sim_total_mean_ns": 454.89,
+    "sim_total_min_ns": 419.09,
+    "sim_total_max_ns": 484.37,
+    "pub_total_mean_ns": 446.0,
+    "pub_stage_sum_ns": 451.0,
+    "abs_diff_vs_measured_ns": 8.89,
+    "rel_err_vs_measured_pct": 1.99
+  },
+  "fig9_scaling_builtin_helios": [
+    {
+      "d": 3,
+      "physical_qubits": 17,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 45.74,
+      "sim_total_ns": 444.73,
+      "pub_fig9_total_ns": 505.0,
+      "diff_ns": -60.27,
+      "rel_err_pct": -11.93,
+      "under_1us": true
+    },
+    {
+      "d": 5,
+      "physical_qubits": 49,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 95.36,
+      "sim_total_ns": 494.28,
+      "pub_fig9_total_ns": 513.0,
+      "diff_ns": -18.72,
+      "rel_err_pct": -3.65,
+      "under_1us": true
+    },
+    {
+      "d": 7,
+      "physical_qubits": 97,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 119.78,
+      "sim_total_ns": 519.08,
+      "pub_fig9_total_ns": 529.0,
+      "diff_ns": -9.92,
+      "rel_err_pct": -1.87,
+      "under_1us": true
+    },
+    {
+      "d": 9,
+      "physical_qubits": 161,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 164.8,
+      "sim_total_ns": 563.66,
+      "pub_fig9_total_ns": 551.0,
+      "diff_ns": 12.66,
+      "rel_err_pct": 2.3,
+      "under_1us": true
+    },
+    {
+      "d": 11,
+      "physical_qubits": 241,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 200.52,
+      "sim_total_ns": 599.45,
+      "pub_fig9_total_ns": 568.0,
+      "diff_ns": 31.45,
+      "rel_err_pct": 5.54,
+      "under_1us": true
+    },
+    {
+      "d": 13,
+      "physical_qubits": 337,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 219.3,
+      "sim_total_ns": 618.21,
+      "pub_fig9_total_ns": 585.0,
+      "diff_ns": 33.21,
+      "rel_err_pct": 5.68,
+      "under_1us": true
+    },
+    {
+      "d": 15,
+      "physical_qubits": 449,
+      "router_layers": 0,
+      "sim_decode_helios_ns": 236.22,
+      "sim_total_ns": 635.1,
+      "pub_fig9_total_ns": 598.0,
+      "diff_ns": 37.1,
+      "rel_err_pct": 6.2,
+      "under_1us": true
+    },
+    {
+      "d": 17,
+      "physical_qubits": 577,
+      "router_layers": 1,
+      "sim_decode_helios_ns": 238.92,
+      "sim_total_ns": 995.23,
+      "pub_fig9_total_ns": 965.0,
+      "diff_ns": 30.23,
+      "rel_err_pct": 3.13,
+      "under_1us": true
+    },
+    {
+      "d": 19,
+      "physical_qubits": 721,
+      "router_layers": 1,
+      "sim_decode_helios_ns": 240.12,
+      "sim_total_ns": 995.73,
+      "pub_fig9_total_ns": 974.0,
+      "diff_ns": 21.73,
+      "rel_err_pct": 2.23,
+      "under_1us": true
+    },
+    {
+      "d": 21,
+      "physical_qubits": 881,
+      "router_layers": 1,
+      "sim_decode_helios_ns": 251.3,
+      "sim_total_ns": 1007.12,
+      "pub_fig9_total_ns": 990.0,
+      "diff_ns": 17.12,
+      "rel_err_pct": 1.73,
+      "under_1us": false
+    }
+  ]
+}

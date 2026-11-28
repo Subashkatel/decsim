@@ -85,6 +85,19 @@ class PauliFrame:
             vec.extend([0] * (width - len(vec)))
         return vec
 
+    def _normalize_flips(self, flips: Sequence[int], min_width: int = 0) -> tuple[int, ...]:
+        width = max(self.num_observables, min_width, len(flips))
+        bits = [int(b) & 1 for b in flips]
+        if len(bits) < width:
+            bits.extend([0] * (width - len(bits)))
+        return tuple(bits)
+
+    def _record_barrier_violation(self, patch_id: object, ready: int) -> int:
+        self._violated_patches.add(patch_id)
+        self.stats.barrier_violations += 1
+        self.stats.total_rollback_ticks += self.rollback_penalty_ticks
+        return ready + self.rollback_penalty_ticks
+
     def get_frame(self, patch_id: object) -> tuple[int, ...]:
         """Return current accumulated Pauli frame parity tuple for `patch_id`."""
         vec = self._frames.get(patch_id)
@@ -103,32 +116,27 @@ class PauliFrame:
     ) -> int:
         """Apply logical `flips` for `(patch_id, window_id)` to the Pauli frame."""
         ready = self._claim_write_port(now)
-        f_tuple = tuple(int(b) & 1 for b in flips)
-        vec = self._ensure_patch(patch_id, len(f_tuple))
         key = (patch_id, window_id)
         prev = self._window_flips.get(key)
+        width = max(self.num_observables, len(flips), len(prev) if prev is not None else 0)
+        f_tuple = self._normalize_flips(flips, width)
+        vec = self._ensure_patch(patch_id, width)
         if prev is None:
             for i, bit in enumerate(f_tuple):
                 vec[i] ^= bit
             self._window_flips[key] = f_tuple
             if any(f_tuple) and self._is_barrier_crossed(patch_id, window_id):
-                self._violated_patches.add(patch_id)
-                self.stats.barrier_violations += 1
-                self.stats.total_rollback_ticks += self.rollback_penalty_ticks
-                ready += self.rollback_penalty_ticks
+                ready = self._record_barrier_violation(patch_id, ready)
         else:
-            # Re-commit / overwrite: apply XOR delta against previous commit
-            delta = tuple((a ^ b) & 1 for a, b in zip(prev, f_tuple, strict=True))
+            prev_norm = self._normalize_flips(prev, width)
+            delta = tuple((a ^ b) & 1 for a, b in zip(prev_norm, f_tuple, strict=True))
             for i, bit in enumerate(delta):
                 vec[i] ^= bit
             self._window_flips[key] = f_tuple
             if any(delta):
                 self.stats.repair_deltas += 1
                 if self._is_barrier_crossed(patch_id, window_id):
-                    self._violated_patches.add(patch_id)
-                    self.stats.barrier_violations += 1
-                    self.stats.total_rollback_ticks += self.rollback_penalty_ticks
-                    ready += self.rollback_penalty_ticks
+                    ready = self._record_barrier_violation(patch_id, ready)
                 else:
                     self.stats.commuted_repairs += 1
 
@@ -148,11 +156,13 @@ class PauliFrame:
     ) -> tuple[int, bool]:
         """Apply an explicit XOR `delta` repair; return `(ready_tick, violated_barrier)`."""
         ready = self._claim_write_port(now)
-        d_tuple = tuple(int(b) & 1 for b in delta)
-        vec = self._ensure_patch(patch_id, len(d_tuple))
         key = (patch_id, window_id)
-        prev = self._window_flips.get(key, tuple(0 for _ in d_tuple))
-        new_flips = tuple((a ^ b) & 1 for a, b in zip(prev, d_tuple, strict=True))
+        prev = self._window_flips.get(key)
+        width = max(self.num_observables, len(delta), len(prev) if prev is not None else 0)
+        d_tuple = self._normalize_flips(delta, width)
+        prev_norm = self._normalize_flips(prev, width) if prev is not None else (0,) * width
+        vec = self._ensure_patch(patch_id, width)
+        new_flips = tuple((a ^ b) & 1 for a, b in zip(prev_norm, d_tuple, strict=True))
         for i, bit in enumerate(d_tuple):
             vec[i] ^= bit
         self._window_flips[key] = new_flips
@@ -163,10 +173,7 @@ class PauliFrame:
             self.stats.repair_deltas += 1
             if self._is_barrier_crossed(patch_id, window_id):
                 violated = True
-                self._violated_patches.add(patch_id)
-                self.stats.barrier_violations += 1
-                self.stats.total_rollback_ticks += self.rollback_penalty_ticks
-                ready += self.rollback_penalty_ticks
+                ready = self._record_barrier_violation(patch_id, ready)
             else:
                 self.stats.commuted_repairs += 1
         return ready, violated

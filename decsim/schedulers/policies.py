@@ -204,10 +204,14 @@ class WorkStealingScheduler:
         self.steals: int = 0
         self.local_pops: int = 0
 
-    def reset_stats(self) -> None:
-        """Reset worker queues, steal counters, and RNG for idempotent runs."""
+    def reset_for_shot(self) -> None:
+        """Clear per-shot worker queues between independent shots."""
         for q in self._queues:
             q.clear()
+
+    def reset_stats(self) -> None:
+        """Reset worker queues, steal counters, and RNG for idempotent runs."""
+        self.reset_for_shot()
         self._rng = np.random.default_rng(self._seed)
         self.steals = 0
         self.local_pops = 0

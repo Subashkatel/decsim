@@ -73,7 +73,15 @@ class KeepTable:
         )
         self._table.move_to_end(key)
         while len(self._table) > self.max_entries:
-            self._table.popitem(last=False)
+            # Prefer evicting reconciled or non-escalated entries before unreconciled escalated
+            # windows so delayed L2 reconciliation never XORs against a missing provisional flip.
+            evict_key = next(
+                (k for k, e in self._table.items() if not e.escalated or e.reconciled),
+                None,
+            )
+            if evict_key is None:
+                break
+            self._table.pop(evict_key)
 
     def reconcile(
         self,

@@ -28,7 +28,7 @@ from decsim.interfaces import (
     TimingModel,
 )
 from decsim.observe.metrics import TierReport
-from decsim.schedulers.policies import FifoScheduler, PreemptiveScheduler
+from decsim.schedulers.policies import FifoScheduler
 
 
 def _buf_has_room(buf: Any, size_bits: int) -> bool:
@@ -58,27 +58,48 @@ def _buf_release(buf: Any, key: tuple[Any, ...], now: int, *, notify_aqm: bool =
             buf.release(key)
 
 
-def _with_service_ticks(res: DecodeResult, service_ticks: int) -> DecodeResult:
-    """Fast direct constructor avoiding `dataclasses.replace()` reflection overhead."""
-    if res.service_ticks == service_ticks:
-        return res
+_UNSET: Any = object()
+
+
+def _clone_result(
+    res: DecodeResult,
+    *,
+    logical_flips: Any = _UNSET,
+    physical_edges: Any = _UNSET,
+    converged: Any = _UNSET,
+    confidence: Any = _UNSET,
+    service_ticks: Any = _UNSET,
+    stage_cycles: Any = _UNSET,
+    timed_out: Any = _UNSET,
+    tier_name: Any = _UNSET,
+) -> DecodeResult:
+    """Fast direct `DecodeResult` clone avoiding `dataclasses.replace()` reflection overhead."""
     return DecodeResult(
-        logical_flips=res.logical_flips,
-        physical_edges=res.physical_edges,
+        logical_flips=res.logical_flips if logical_flips is _UNSET else logical_flips,
+        physical_edges=res.physical_edges if physical_edges is _UNSET else physical_edges,
         residual_syndrome=res.residual_syndrome,
         updated_weights=res.updated_weights,
-        converged=res.converged,
-        confidence=res.confidence,
+        converged=res.converged if converged is _UNSET else converged,
+        confidence=res.confidence if confidence is _UNSET else confidence,
         cluster_evidence=res.cluster_evidence,
         forced_class_weight=res.forced_class_weight,
-        service_ticks=service_ticks,
-        stage_cycles=res.stage_cycles,
-        timed_out=res.timed_out,
+        service_ticks=res.service_ticks if service_ticks is _UNSET else service_ticks,
+        stage_cycles=res.stage_cycles if stage_cycles is _UNSET else stage_cycles,
+        timed_out=res.timed_out if timed_out is _UNSET else timed_out,
         escalated=res.escalated,
-        tier_name=res.tier_name,
+        tier_name=res.tier_name if tier_name is _UNSET else tier_name,
         energy_pj=res.energy_pj,
         seam_flips=res.seam_flips,
         metadata=res.metadata,
+    )
+
+
+def _with_service_ticks(res: DecodeResult, service_ticks: int) -> DecodeResult:
+    """Return `res` with updated `service_ticks` (no allocation when unchanged)."""
+    return (
+        res
+        if res.service_ticks == service_ticks
+        else _clone_result(res, service_ticks=service_ticks)
     )
 
 
@@ -348,24 +369,7 @@ class DecoderPool:
             conf = self.confidence.score(job, res)
             conf_added = True
             if self.timing is not None:
-                res_for_timing = DecodeResult(
-                    logical_flips=res.logical_flips,
-                    physical_edges=res.physical_edges,
-                    residual_syndrome=res.residual_syndrome,
-                    updated_weights=res.updated_weights,
-                    converged=res.converged,
-                    confidence=conf,
-                    cluster_evidence=res.cluster_evidence,
-                    forced_class_weight=res.forced_class_weight,
-                    service_ticks=res.service_ticks,
-                    stage_cycles=res.stage_cycles,
-                    timed_out=res.timed_out,
-                    escalated=res.escalated,
-                    tier_name=res.tier_name,
-                    energy_pj=res.energy_pj,
-                    seam_flips=res.seam_flips,
-                    metadata=res.metadata,
-                )
+                res_for_timing = _clone_result(res, confidence=conf)
 
         service_ticks = res.service_ticks
         stage_cycles: StageCycles | None = res.stage_cycles
@@ -395,23 +399,16 @@ class DecoderPool:
             physical_edges = None
             converged = False
 
-        return DecodeResult(
+        return _clone_result(
+            res,
             logical_flips=logical_flips,
             physical_edges=physical_edges,
-            residual_syndrome=res.residual_syndrome,
-            updated_weights=res.updated_weights,
             converged=converged,
             confidence=conf,
-            cluster_evidence=res.cluster_evidence,
-            forced_class_weight=res.forced_class_weight,
             service_ticks=service_ticks,
             stage_cycles=stage_cycles,
             timed_out=timed_out,
-            escalated=res.escalated,
             tier_name=self.name,
-            energy_pj=res.energy_pj,
-            seam_flips=res.seam_flips,
-            metadata=res.metadata,
         )
 
     def _compute_result(self, job: DecodeJob, *, enforce_timeout: bool = True) -> DecodeResult:
@@ -622,16 +619,7 @@ class DecoderPool:
                 unspent = max(0, meta.slice_run_ticks - elapsed)
                 self.total_busy_ticks = max(0, self.total_busy_ticks - unspent)
                 consumed = max(0, (meta.total_service - meta.slice_run_ticks) + elapsed)
-                self.wasted_speculative_busy_ticks += consumed
-                meta.unit_idx = -1
-                self._release_unit(u_idx)
-                self._dec_stream_inflight(meta.job.stream_id)
-                self._async_meta.pop(job_id, None)
-                if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
-                    _buf_release(self.buffer, meta.unit_key, now, notify_aqm=False)
-                if eng is not None:
-                    self._drain_stalled_async(eng)
-                    self._dispatch_async(eng)
+                self._finish_cancelled_running(meta, job_id, u_idx, now, add_wasted=consumed)
             return True
 
         # Case 2: Job is queued (or awaiting buffer read-ready) — O(1) lazy tombstone
@@ -663,17 +651,83 @@ class DecoderPool:
                 batch.append(qj)
         return batch
 
+    def _record_completed_job(
+        self,
+        *,
+        job_id: int,
+        arrival_ticks: int,
+        start_ticks: int,
+        finish_ticks: int,
+        queue_wait_ticks: int,
+        service_ticks: int,
+        link_ticks: int,
+        result: DecodeResult,
+        server_id: int,
+    ) -> TierExecutionRecord:
+        """Update execution counters and construct a completed `TierExecutionRecord`."""
+        final_res = _with_service_ticks(result, service_ticks)
+        self.jobs_executed += 1
+        if not final_res.converged:
+            self.non_converged += 1
+        self.service_samples_us.append(ticks_to_us(service_ticks))
+        return TierExecutionRecord(
+            tier_name=self.name,
+            job_id=job_id,
+            arrival_ticks=arrival_ticks,
+            start_ticks=start_ticks,
+            finish_ticks=finish_ticks,
+            queue_wait_ticks=queue_wait_ticks,
+            service_ticks=service_ticks,
+            link_ticks=link_ticks,
+            dropped=False,
+            result=final_res,
+            escalated=False,
+            server_id=server_id,
+        )
+
+    def _finish_cancelled_running(
+        self, meta: AsyncJobMeta, job_id: int, u_idx: int, now: int, *, add_wasted: int
+    ) -> None:
+        """Release server unit, stream slot, metadata, and buffer for a cancelled running job."""
+        meta.unit_idx = -1
+        self._release_unit(u_idx)
+        self._dec_stream_inflight(meta.job.stream_id)
+        self._async_meta.pop(job_id, None)
+        self.wasted_speculative_busy_ticks += add_wasted
+        if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
+            _buf_release(self.buffer, meta.unit_key, now, notify_aqm=False)
+        if meta.engine is not None:
+            self._drain_stalled_async(meta.engine)
+            self._dispatch_async(meta.engine)
+
+    def _has_eligible_queued(self) -> bool:
+        """Return True iff at least one live queued job can run under stream concurrency limits."""
+        if self._queued_count <= 0:
+            return False
+        if self.max_concurrent_per_stream is None or hasattr(self.scheduler, "pop_for_worker"):
+            return True
+        lim = self.max_concurrent_per_stream
+        return any(
+            q.job_id in self._async_meta and self._stream_inflight.get(q.stream_id, 0) < lim
+            for q in self._ready_q
+        )
+
     def _enqueue_for_batch(self, engine: Engine, qjob: QueueJob) -> None:
         """Hold `qjob` in simulated time until micro-batch fills or `max_batch_wait_us` expires."""
+        # Prune cancelled tombstones before checking batch fullness / timer start
+        if len(self._batch_pending) > self.max_batch_size:
+            self._batch_pending = [q for q in self._batch_pending if q.job_id in self._async_meta]
         self._batch_pending.append(qjob)
-        if len(self._batch_pending) >= self.max_batch_size:
+        live_count = sum(1 for q in self._batch_pending if q.job_id in self._async_meta)
+        if live_count >= self.max_batch_size:
             batch = self._pop_batch_via_scheduler(engine.now, self.max_batch_size)
             if batch:
                 self._batch_timer_gen += 1
                 self._batch_ready_batches.append(batch)
             return
 
-        if len(self._batch_pending) == 1:
+        if live_count == 1:
+            self._batch_timer_gen += 1
             gen = self._batch_timer_gen
 
             def _flush_on_timeout(_gen: int = gen) -> None:
@@ -760,23 +814,13 @@ class DecoderPool:
                 batch_svc = self.timeout_ticks
                 self.timeouts += len(results)
                 results = [
-                    DecodeResult(
+                    _clone_result(
+                        r,
                         logical_flips=tuple(0 for _ in r.logical_flips),
                         physical_edges=None,
-                        residual_syndrome=r.residual_syndrome,
-                        updated_weights=r.updated_weights,
                         converged=False,
-                        confidence=r.confidence,
-                        cluster_evidence=r.cluster_evidence,
-                        forced_class_weight=r.forced_class_weight,
                         service_ticks=batch_svc,
-                        stage_cycles=r.stage_cycles,
                         timed_out=True,
-                        escalated=r.escalated,
-                        tier_name=r.tier_name,
-                        energy_pj=r.energy_pj,
-                        seam_flips=r.seam_flips,
-                        metadata=r.metadata,
                     )
                     for r in results
                 ]
@@ -814,24 +858,15 @@ class DecoderPool:
                     if m.cancelled:
                         self.wasted_speculative_busy_ticks += svc_t // max(1, len(items))
                         continue
-                    final_res = _with_service_ticks(res, svc_t)
-                    self.jobs_executed += 1
-                    if not final_res.converged:
-                        self.non_converged += 1
-                    self.service_samples_us.append(ticks_to_us(svc_t))
-                    total_q_wait = max(0, (finish - m.arrival_ticks) - svc_t)
-                    rec = TierExecutionRecord(
-                        tier_name=self.name,
+                    rec = self._record_completed_job(
                         job_id=qj.job_id,
                         arrival_ticks=m.arrival_ticks,
                         start_ticks=st_t,
                         finish_ticks=finish,
-                        queue_wait_ticks=total_q_wait,
+                        queue_wait_ticks=max(0, (finish - m.arrival_ticks) - svc_t),
                         service_ticks=svc_t,
                         link_ticks=m.link_ticks,
-                        dropped=False,
-                        result=final_res,
-                        escalated=False,
+                        result=res,
                         server_id=u_idx,
                     )
                     recs_and_cbs.append((m.on_complete, rec))
@@ -889,20 +924,13 @@ class DecoderPool:
                 if m.unit_idx != u_idx:
                     return
                 if m.cancelled:
-                    m.unit_idx = -1
-                    self._release_unit(u_idx)
-                    self._dec_stream_inflight(qj.stream_id)
-                    finish = engine.now
-                    self._async_meta.pop(qj.job_id, None)
-                    self.wasted_speculative_busy_ticks += m.total_service
-                    if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
-                        _buf_release(self.buffer, m.unit_key, finish, notify_aqm=False)
-                    self._drain_stalled_async(engine)
-                    self._dispatch_async(engine)
+                    self._finish_cancelled_running(
+                        m, qj.job_id, u_idx, engine.now, add_wasted=m.total_service
+                    )
                     return
                 if is_preempt and left > 0:
                     m.remaining = left
-                    if self._queued_count <= 0:
+                    if not self._has_eligible_queued():
                         _launch_slice(u_idx, qj, m, count_stream=False)
                         return
                     ov = int(getattr(self.scheduler, "preempt_overhead_ticks", 0))
@@ -917,17 +945,14 @@ class DecoderPool:
                         m.done_event = None
                         if m.unit_idx != u_idx:
                             return
+                        if m.cancelled:
+                            self._finish_cancelled_running(
+                                m, qj.job_id, u_idx, engine.now, add_wasted=m.total_service
+                            )
+                            return
                         m.unit_idx = -1
                         self._release_unit(u_idx)
                         self._dec_stream_inflight(qj.stream_id)
-                        if m.cancelled:
-                            self._async_meta.pop(qj.job_id, None)
-                            self.wasted_speculative_busy_ticks += m.total_service
-                            if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
-                                _buf_release(self.buffer, m.unit_key, engine.now, notify_aqm=False)
-                            self._drain_stalled_async(engine)
-                            self._dispatch_async(engine)
-                            return
                         m.enqueued = True
                         self._queued_count += 1
                         if is_ws:
@@ -955,24 +980,15 @@ class DecoderPool:
 
                 svc_total = m.total_service
                 assert m.result is not None
-                final_res = _with_service_ticks(m.result, svc_total)
-                self.jobs_executed += 1
-                if not final_res.converged:
-                    self.non_converged += 1
-                self.service_samples_us.append(ticks_to_us(svc_total))
-                total_q_wait = max(0, (finish - m.arrival_ticks) - svc_total)
-                rec = TierExecutionRecord(
-                    tier_name=self.name,
+                rec = self._record_completed_job(
                     job_id=qj.job_id,
                     arrival_ticks=m.arrival_ticks,
                     start_ticks=m.first_start,
                     finish_ticks=finish,
-                    queue_wait_ticks=total_q_wait,
+                    queue_wait_ticks=max(0, (finish - m.arrival_ticks) - svc_total),
                     service_ticks=svc_total,
                     link_ticks=m.link_ticks,
-                    dropped=False,
-                    result=final_res,
-                    escalated=False,
+                    result=m.result,
                     server_id=u_idx,
                 )
                 m.on_complete(rec)
@@ -1085,15 +1101,6 @@ class DecoderPool:
         result = self._compute_result(job)
         service = result.service_ticks
 
-        if isinstance(self.scheduler, PreemptiveScheduler) and service > 0:
-            rem = service
-            total_sliced = 0
-            while rem > 0:
-                run_t, rem, _ = self.scheduler.slice_service(rem)
-                total_sliced += run_t
-            service = total_sliced
-            result = _with_service_ticks(result, service)
-
         unit_idx, unit_free = self._sync_claim_unit()
         start = max(effective_arrival, unit_free)
         queue_wait = max(0, start - arrival_ticks)
@@ -1103,14 +1110,8 @@ class DecoderPool:
         if self.buffer is not None and _buf_contains(self.buffer, unit_key):
             _buf_release(self.buffer, unit_key, finish, notify_aqm=True)
 
-        self.jobs_executed += 1
-        if not result.converged:
-            self.non_converged += 1
         self.total_busy_ticks += service
-        self.service_samples_us.append(ticks_to_us(service))
-
-        return TierExecutionRecord(
-            tier_name=self.name,
+        return self._record_completed_job(
             job_id=jid,
             arrival_ticks=arrival_ticks,
             start_ticks=start,
@@ -1118,9 +1119,7 @@ class DecoderPool:
             queue_wait_ticks=queue_wait,
             service_ticks=service,
             link_ticks=link_ticks,
-            dropped=False,
             result=result,
-            escalated=False,
             server_id=unit_idx,
         )
 
@@ -1186,22 +1185,7 @@ class Tier:
 
     def make_pool(self) -> DecoderPool:
         """Instantiate a stateful `DecoderPool` for this tier."""
-        return DecoderPool(
-            name=self.name,
-            decoder=self.decoder,
-            num_units=self.num_units,
-            timing=self.timing,
-            confidence=self.confidence,
-            buffer=self.buffer,
-            scheduler=self.scheduler,
-            predecoder=self.predecoder,
-            timeout_ticks=self.timeout_ticks,
-            footprint=self.footprint,
-            thermal_domain=self.thermal_domain,
-            max_batch_size=self.max_batch_size,
-            max_batch_wait_us=self.max_batch_wait_us,
-            max_concurrent_per_stream=self.max_concurrent_per_stream,
-        )
+        return DecoderPool(**{f.name: getattr(self, f.name) for f in dataclasses.fields(self)})
 
 
 __all__ = ["AsyncJobMeta", "DecoderPool", "Tier", "TierExecutionRecord"]

@@ -15,7 +15,7 @@ import numpy as np
 from decsim.buffers.aqm import NoAQM
 from decsim.buffers.buffers import SyndromeBuffer
 from decsim.controller.controller import Controller
-from decsim.dem.model import TimingCatalog, WindowErrorModel
+from decsim.dem.model import FaultCatalog, TimingCatalog, WindowErrorModel
 from decsim.engine import Engine, ticks_to_us, us_to_ticks
 from decsim.escalation.scopes import DoubleWindow
 from decsim.executors import (
@@ -944,7 +944,8 @@ class ShotRunner:
                 sys_inst.qpu.burst_rounds_injected += 1
                 r_faults = (
                     patch.catalog._faults_by_rmin[r]
-                    if 0 <= r < len(patch.catalog._faults_by_rmin)
+                    if isinstance(patch.catalog, FaultCatalog)
+                    and 0 <= r < len(patch.catalog._faults_by_rmin)
                     else ()
                 )
                 if r_faults:

@@ -25,31 +25,17 @@ from decsim.interfaces import EdgeWeightOverlay
 
 
 @functools.lru_cache(maxsize=64)
-def _cached_fault_catalog(
-    circuit_digest: str,
-    circuit_str: str,
-    decompose_errors: bool,
-    fold_final_layer: bool,
-    round_count: int | None,
-) -> FaultCatalog:
-    del circuit_digest
-    return FaultCatalog(
-        stim.Circuit(circuit_str),
-        decompose_errors=decompose_errors,
-        fold_final_layer=fold_final_layer,
-        round_count=round_count,
-    )
-
-
 def _rebuild_fault_catalog(
     circuit_str: str,
     decompose_errors: bool,
     fold_final_layer: bool,
     round_count: int | None,
 ) -> FaultCatalog:
-    digest = hashlib.blake2b(circuit_str.encode("utf-8"), digest_size=16).hexdigest()
-    return _cached_fault_catalog(
-        digest, circuit_str, decompose_errors, fold_final_layer, round_count
+    return FaultCatalog(
+        stim.Circuit(circuit_str),
+        decompose_errors=decompose_errors,
+        fold_final_layer=fold_final_layer,
+        round_count=round_count,
     )
 
 
@@ -163,7 +149,7 @@ class WindowErrorModel:
             for c_idx in np.flatnonzero(diff):
                 c = int(c_idx)
                 wc_clamped = min(max(float(w_arr[c]), -30.0), 30.0)
-                overridden[c] = min(max(1.0 / (1.0 + math.exp(wc_clamped)), 1e-12), 0.5)
+                overridden[c] = min(max(1.0 / (1.0 + math.exp(wc_clamped)), 1e-12), 1.0 - 1e-12)
 
         corr_errs = self._get_correlated_errors()
         lines: list[str] = []
@@ -173,7 +159,7 @@ class WindowErrorModel:
                 valid_cols = [c for c in cols if 0 <= c < self.fault_count]
                 if not valid_cols or (len(valid_cols) == 1 and valid_cols[0] in overridden):
                     continue
-                p_c = min(max(float(prob), 1e-12), 0.5)
+                p_c = min(max(float(prob), 1e-12), 1.0 - 1e-12)
                 if overridden and any(c in overridden for c in valid_cols):
                     ratios = [
                         overridden[c] / max(1e-12, float(self.priors[c]))
@@ -181,23 +167,23 @@ class WindowErrorModel:
                         if c in overridden and overridden[c] < float(self.priors[c])
                     ]
                     if ratios:
-                        p_c = min(max(p_c * min(ratios), 1e-12), 0.5)
+                        p_c = min(max(p_c * min(ratios), 1e-12), 1.0 - 1e-12)
                 targets = " ^ ".join(words[c] for c in valid_cols if words[c])
                 if targets:
                     lines.append(f"error({p_c!r}) {targets}")
                     covered.update(valid_cols)
             for col in range(self.fault_count):
-                if col in overridden and words[col]:
+                if col in overridden and col not in covered and words[col]:
                     lines.append(f"error({overridden[col]!r}) {words[col]}")
                 elif col not in covered and words[col]:
-                    p_c = min(max(float(self.priors[col]), 1e-12), 0.5)
+                    p_c = min(max(float(self.priors[col]), 1e-12), 1.0 - 1e-12)
                     lines.append(f"error({p_c!r}) {words[col]}")
         else:
             for col in range(self.fault_count):
                 if not words[col]:
                     continue
                 p_raw = overridden[col] if col in overridden else float(self.priors[col])
-                p_c = min(max(p_raw, 1e-12), 0.5)
+                p_c = min(max(p_raw, 1e-12), 1.0 - 1e-12)
                 lines.append(f"error({p_c!r}) {words[col]}")
         if self.detector_count > 0:
             lines.append(f"detector D{self.detector_count - 1}")
@@ -380,6 +366,8 @@ class WindowErrorModel:
                 if mapped_c:
                     sub_corr.append((prob, mapped_c))
 
+        sub_global_ids = self.global_detector_ids[keep_dets].copy()
+        sub_global_set = {int(g) for g in sub_global_ids}
         sub_model = WindowErrorModel(
             detector_count=n_sub_dets,
             observable_count=self.observable_count,
@@ -388,7 +376,7 @@ class WindowErrorModel:
             round_end=self.round_end,
             commit_start=self.commit_start,
             commit_end=self.commit_end,
-            global_detector_ids=self.global_detector_ids[keep_dets].copy(),
+            global_detector_ids=sub_global_ids,
             check_matrix=sub_check,
             observable_matrix=self.observable_matrix[:, kept_arr].copy(),
             owned_observable_matrix=self.owned_observable_matrix[:, kept_arr].copy(),
@@ -405,8 +393,12 @@ class WindowErrorModel:
             pin_past_face=self.pin_past_face,
             pin_future_face=self.pin_future_face,
             include_right_seam_slice=self.include_right_seam_slice,
-            left_seam_detector_ids=self.left_seam_detector_ids,
-            right_seam_detector_ids=self.right_seam_detector_ids,
+            left_seam_detector_ids=tuple(
+                d for d in self.left_seam_detector_ids if d in sub_global_set
+            ),
+            right_seam_detector_ids=tuple(
+                d for d in self.right_seam_detector_ids if d in sub_global_set
+            ),
             right_seam_local_indices=(),
             detector_coordinates=sub_coords,
         )
@@ -423,14 +415,15 @@ class WindowErrorModel:
         """
         if selected_edges is None or not self.owned_seam_detectors:
             return 0
-        lit = np.flatnonzero(selected_edges)
+        n_res = int(residual_detectors.size)
         flips = 0
-        for col in lit:
+        for col in np.flatnonzero(selected_edges):
             c = int(col)
             if c < len(self.owned_seam_detectors) and self.fault_is_owned[c]:
                 for g_det in self.owned_seam_detectors[c]:
-                    residual_detectors[g_det] ^= 1
-                    flips += 1
+                    if 0 <= g_det < n_res:
+                        residual_detectors[g_det] ^= 1
+                        flips += 1
         return flips
 
     def apply_overlay(self, overlay: EdgeWeightOverlay | None) -> np.ndarray:
@@ -1047,12 +1040,13 @@ class TimingCatalog:
             if bits_per_round is not None
             else max(1, self.distance * self.distance - 1)
         )
+        if self.bits_per_round <= 0:
+            raise ValueError(f"bits_per_round must be >= 1, got {self.bits_per_round!r}")
         self.detector_count = 0
         self.observable_count = max(1, int(observable_count))
         self.batch_timing_rounds = bool(batch_timing_rounds)
         self.detector_coordinates = np.zeros((0, 3), dtype=np.float64)
         self.detector_coordinates.setflags(write=False)
-        self._faults_by_rmin: tuple[tuple[FaultMechanism, ...], ...] = ()
         self._window_cache: dict[
             tuple[int, int, int, int, bool, bool, bool, bool], WindowErrorModel
         ] = {}

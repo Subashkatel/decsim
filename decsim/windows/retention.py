@@ -10,21 +10,11 @@ from collections.abc import Iterable
 from typing import Any, Literal
 
 from decsim.interfaces import BufferUnit, SyndromeBufferProtocol
+from decsim.pool import _buf_contains, _buf_release
 
 RetentionMode = Literal["pin_until_landed", "shadow_stream"]
 
-
-def _buf_release(buf: Any, key: tuple[Any, ...], now: int) -> None:
-    try:
-        buf.release(key, now=now)
-    except TypeError:
-        buf.release(key)
-
-
-def _buf_contains(buf: Any, key: tuple[Any, ...]) -> bool:
-    if hasattr(buf, "contains"):
-        return bool(buf.contains(key))
-    return True
+__all__ = ["RetentionMode", "RoundRetention"]
 
 
 class RoundRetention:
@@ -33,9 +23,9 @@ class RoundRetention:
     - `pin_until_landed`: keeps rounds pinned in `primary_buffer` until every
       referencing window (including escalated L2/L3 windows) releases its hold.
     - `shadow_stream`: mirrors incoming rounds into `shadow_buffer` (e.g. host
-      DRAM) so `primary_buffer` releases once ALL L1 holds finish (never
-      prematurely evicting a round still pinned by an overlapping L1 window!),
-      while L2/L3 read from `shadow_buffer`.
+      DRAM) so `primary_buffer` releases once ALL primary-tier holds finish
+      (never prematurely evicting a round still pinned by an overlapping
+      primary window), while downstream tiers read from `shadow_buffer`.
     """
 
     def __init__(
@@ -66,6 +56,10 @@ class RoundRetention:
         self.peak_units_per_stream: dict[object, int] = {}
         self.overflow_events_per_stream: dict[object, int] = {}
         self.per_stream_overflows: int = 0
+        self.shadow_drops: int = 0
+
+    def _is_primary(self, tier_name: str) -> bool:
+        return tier_name == (self.primary_tier or "L1")
 
     def ingest(self, unit: BufferUnit, now: int) -> tuple[bool, int]:
         """Admit a round into primary (and shadow if `shadow_stream`)."""
@@ -74,12 +68,8 @@ class RoundRetention:
             return False, ready
         sid = unit.stream_id
         self._key_stream[unit.unit_key] = sid
-        skeys = self._primary_stream_keys.get(sid)
-        if skeys is None:
-            skeys = {unit.unit_key}
-            self._primary_stream_keys[sid] = skeys
-        else:
-            skeys.add(unit.unit_key)
+        skeys = self._primary_stream_keys.setdefault(sid, set())
+        skeys.add(unit.unit_key)
         occ = len(skeys)
         if occ > self.peak_units_per_stream.get(sid, 0):
             self.peak_units_per_stream[sid] = occ
@@ -87,7 +77,9 @@ class RoundRetention:
             self.per_stream_overflows += 1
             self.overflow_events_per_stream[sid] = self.overflow_events_per_stream.get(sid, 0) + 1
         if self.mode == "shadow_stream" and self.shadow_buffer is not None:
-            self.shadow_buffer.write(unit, now)
+            s_ok, _ = self.shadow_buffer.write(unit, now)
+            if not s_ok:
+                self.shadow_drops += 1
         return True, ready
 
     def _release_primary_tracking(self, key: tuple[Any, ...]) -> None:
@@ -119,40 +111,32 @@ class RoundRetention:
     ) -> int:
         """Release holds for `(holder_tier, window_id)`; free unreferenced rounds."""
         token = (holder_tier, window_id)
-        is_primary_tier = holder_tier == "L1" or (
-            self.primary_tier is not None and holder_tier == self.primary_tier
-        )
+        is_primary_tier = self._is_primary(holder_tier)
         freed = 0
         for key in keys:
             holders = self._holds.get(key)
-            if holders is not None:
-                holders.discard(token)
+            if holders is None:
+                continue
+            holders.discard(token)
             if self.mode == "shadow_stream" and is_primary_tier:
-                has_l1_hold = bool(
-                    holders
-                    and any(
-                        t == "L1" or (self.primary_tier is not None and t == self.primary_tier)
-                        for t, _ in holders
-                    )
-                )
-                if not has_l1_hold:
+                has_primary_hold = any(self._is_primary(t) for t, _ in holders)
+                if not has_primary_hold:
                     self._release_primary_tracking(key)
                     if _buf_contains(self.primary_buffer, key):
                         _buf_release(self.primary_buffer, key, now)
                         freed += 1
-                if holders is not None and not holders:
-                    self._holds.pop(key, None)
-                    if self.shadow_buffer is not None:
-                        _buf_release(self.shadow_buffer, key, now)
-            else:
                 if not holders:
                     self._holds.pop(key, None)
-                    self._release_primary_tracking(key)
-                    if _buf_contains(self.primary_buffer, key):
-                        _buf_release(self.primary_buffer, key, now)
-                        freed += 1
-                    if self.shadow_buffer is not None:
+                    if self.shadow_buffer is not None and _buf_contains(self.shadow_buffer, key):
                         _buf_release(self.shadow_buffer, key, now)
+            elif not holders:
+                self._holds.pop(key, None)
+                self._release_primary_tracking(key)
+                if _buf_contains(self.primary_buffer, key):
+                    _buf_release(self.primary_buffer, key, now)
+                    freed += 1
+                if self.shadow_buffer is not None and _buf_contains(self.shadow_buffer, key):
+                    _buf_release(self.shadow_buffer, key, now)
         return freed
 
     def active_hold_count(self, key: tuple[Any, ...]) -> int:
@@ -177,6 +161,7 @@ class RoundRetention:
         self.peak_units_per_stream.clear()
         self.overflow_events_per_stream.clear()
         self.per_stream_overflows = 0
+        self.shadow_drops = 0
         if hasattr(self.primary_buffer, "reset_stats"):
             self.primary_buffer.reset_stats()
         if self.shadow_buffer is not None and hasattr(self.shadow_buffer, "reset_stats"):

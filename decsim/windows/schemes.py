@@ -165,7 +165,9 @@ class ParallelWindow:
         """Build Layer-A independent windows followed by Layer-B seam windows."""
         if total_rounds <= 0:
             return []
-        if total_rounds <= self.a_rounds + self.buffer_rounds and self.a_offset == 0:
+        if (
+            total_rounds <= self.a_rounds + self.buffer_rounds and self.a_offset == 0
+        ) or self.a_offset >= total_rounds:
             return [
                 WindowSpec(
                     window_id=0,
@@ -186,19 +188,6 @@ class ParallelWindow:
 
         # Layer A: independent chunks covering [a_offset + k*stride, a_offset + k*stride + a_rounds)
         pos = self.a_offset
-        if pos >= total_rounds:
-            return [
-                WindowSpec(
-                    window_id=0,
-                    start_round=0,
-                    end_round=total_rounds,
-                    commit_start=0,
-                    commit_end=total_rounds,
-                    kind="parallel_a",
-                    depends_on=(),
-                    is_final=True,
-                )
-            ]
         while pos < total_rounds:
             a_c_start = pos
             a_c_end = min(total_rounds, pos + self.a_rounds)
@@ -508,38 +497,28 @@ class SpeculativeVerifier:
         """Verify window `window_id` and compute temporal/spatial blast radius."""
         self.total_verified += 1
         rec = self._active.get(window_id)
-        if rec is None:
+
+        def _no_restart(*, matched: bool) -> VerificationOutcome:
             return VerificationOutcome(
                 window_id=window_id,
-                matched=True,
-                restarted=False,
-                temporal_blast_radius=0,
-                spatial_blast_radius=0,
-                unconfirmed_input_windows=self.ui_window_count,
-            )
-        actual = tuple(int(x) for x in actual_boundary)
-        if actual == rec.predicted_boundary:
-            rec.confirmed = True
-            return VerificationOutcome(
-                window_id=window_id,
-                matched=True,
+                matched=matched,
                 restarted=False,
                 temporal_blast_radius=0,
                 spatial_blast_radius=0,
                 unconfirmed_input_windows=self.ui_window_count,
             )
 
+        if rec is None:
+            return _no_restart(matched=True)
+        actual = tuple(int(x) for x in actual_boundary)
+        if actual == rec.predicted_boundary:
+            rec.confirmed = True
+            return _no_restart(matched=True)
+
         self.total_mismatches += 1
         if self.propagating_only_restart and not propagates:
             rec.confirmed = True
-            return VerificationOutcome(
-                window_id=window_id,
-                matched=False,
-                restarted=False,
-                temporal_blast_radius=0,
-                spatial_blast_radius=0,
-                unconfirmed_input_windows=self.ui_window_count,
-            )
+            return _no_restart(matched=False)
 
         # Propagating mis-speculation -> squash downstream windows in causal cone
         downstream = [w for wid, w in self._active.items() if wid >= window_id and not w.confirmed]

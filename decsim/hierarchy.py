@@ -499,7 +499,7 @@ class DecodeHierarchy:
             observers,
             "counter:queue_depth",
             rec.start_ticks,
-            {"shot": shot_idx, tier_name: len(self.pools[tier_name]._ready_q)},
+            {"shot": shot_idx, tier_name: self.pools[tier_name]._queued_count},
         )
 
     def submit_window_async(
@@ -593,8 +593,8 @@ class DecodeHierarchy:
             race_state: dict[str, Any] = {
                 "resolved": False,
                 "remaining": len(racers),
-                "fallback": None,
                 "had_drop": False,
+                "submitted": [],
             }
 
             def _accept_racer(
@@ -606,6 +606,11 @@ class DecodeHierarchy:
                 was_probed: bool,
             ) -> None:
                 race_state["resolved"] = True
+                for r_tier, r_jid in race_state["submitted"]:
+                    if r_jid != ds_rec.job_id:
+                        self.pools[r_tier].cancel_async(
+                            r_jid, ds_rec.finish_ticks, preempt_running=False
+                        )
                 combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
                 # Update IPW online-threshold estimator (Toshio Eq. 4) with captured propensity!
                 if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
@@ -693,6 +698,11 @@ class DecodeHierarchy:
                         ) -> None:
                             if _e.link is not None and hasattr(_e.link, "release_credit"):
                                 _e.link.release_credit(ds_rec.finish_ticks, 1)
+                            race_state["remaining"] -= 1
+                            if ds_rec.dropped:
+                                race_state["had_drop"] = True
+                            if race_state["resolved"]:
+                                return
                             records.append(ds_rec)
                             self._emit_tier_done_events(
                                 observers,
@@ -704,11 +714,6 @@ class DecodeHierarchy:
                                 flow_name=f"{_e.src}->{_e.dst}",
                                 extra_payload={"contract": _e.contract.value},
                             )
-                            race_state["remaining"] -= 1
-                            if ds_rec.dropped:
-                                race_state["had_drop"] = True
-                            if race_state["resolved"]:
-                                return
                             if (
                                 not ds_rec.dropped
                                 and ds_rec.result.converged
@@ -729,13 +734,14 @@ class DecodeHierarchy:
                                     dropped=bool(race_state["had_drop"]),
                                 )
 
-                        self.pools[_e2.dst].submit_async(
+                        ds_jid = self.pools[_e2.dst].submit_async(
                             engine,
                             _dj2,
                             arrival_ticks=rx_tick,
                             link_ticks=link_lat,
                             on_complete=_on_ds_done,
                         )
+                        race_state["submitted"].append((_e2.dst, ds_jid))
 
                     if observers:
                         sfid = f"{ds_job.stream_id}:{ds_job.window_id}:{_edge.src}->{_edge.dst}"

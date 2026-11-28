@@ -35,6 +35,11 @@ from decsim.interfaces import (
     TierContract,
     TransferItem,
 )
+from decsim.lifecycle import (
+    attach_component_engine,
+    reset_component_for_run,
+    reset_component_for_shot,
+)
 from decsim.observe.metrics import TierReport
 from decsim.pool import (
     AsyncJobMeta,
@@ -827,28 +832,33 @@ class DecodeHierarchy:
                 _depth_first_search(name)
 
     def reset_shot_timing(self) -> None:
-        """Reset per-unit busy timestamps across all tiers between shots."""
+        """Reset per-shot state across all tier pools, policies, scopes, and links."""
         for pool in self.pools.values():
             pool.reset_timing()
+        for edge in self.edges:
+            reset_component_for_shot(edge.policy)
+            reset_component_for_shot(edge.scope)
+            reset_component_for_shot(edge.link)
 
     def reset_run_stats(self) -> None:
-        """Reset cumulative telemetry across all tier pools, policies & links for a fresh run."""
+        """Reset cumulative run stats across all tier pools, policies, scopes, and links."""
         for pool in self.pools.values():
             pool.reset_run_stats()
         for edge in self.edges:
-            if edge.policy is not None and hasattr(edge.policy, "reset_stats"):
-                edge.policy.reset_stats()
-            if edge.link is not None and hasattr(edge.link, "reset_stats"):
-                edge.link.reset_stats()
+            reset_component_for_run(edge.policy)
+            reset_component_for_run(edge.scope)
+            reset_component_for_run(edge.link)
 
     def attach_engine(self, engine: Engine) -> None:
-        """Attach all inter-tier links to `engine` and reset per-shot link state."""
+        """Attach all pools, inter-tier links, policies & scopes to `engine`."""
+        for pool in self.pools.values():
+            pool.attach_engine(engine)
         for edge in self.edges:
             if edge.link is not None:
-                if hasattr(edge.link, "reset_for_shot"):
-                    edge.link.reset_for_shot()
-                if hasattr(edge.link, "attach_engine"):
-                    edge.link.attach_engine(engine)
+                reset_component_for_shot(edge.link)
+                attach_component_engine(edge.link, engine)
+            attach_component_engine(edge.policy, engine)
+            attach_component_engine(edge.scope, engine)
 
     def notify_congestion(self, signal: Any) -> None:
         """Forward an AQM CongestionSignal to any edge policy with `on_congestion`."""

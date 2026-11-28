@@ -39,6 +39,7 @@ from decsim.executors import (
 )
 from decsim.hierarchy import CommitStage
 from decsim.interfaces import BufferUnit, DecodeJob, TransferItem
+from decsim.lifecycle import attach_component_engine, reset_component_for_shot
 from decsim.observe.metrics import LatencyBreakdown
 from decsim.pauli_frame.frame import PauliFrameStats
 from decsim.pool import _buffer_has_room
@@ -147,24 +148,28 @@ class ShotRunner:
             system.controller.reset_for_shot()
         elif hasattr(system.controller, "reset"):
             system.controller.reset()
-        if hasattr(system.controller, "attach_engine"):
-            system.controller.attach_engine(self.engine)
-        if hasattr(system.retention, "reset_for_shot"):
-            system.retention.reset_for_shot()
+        attach_component_engine(system.controller, self.engine)
+        reset_component_for_shot(system.retention)
+        attach_component_engine(system.retention, self.engine)
+        if system.syndrome_buffer is not None and system.syndrome_buffer is not system.retention:
+            reset_component_for_shot(system.syndrome_buffer)
+            attach_component_engine(system.syndrome_buffer, self.engine)
         system.hierarchy.reset_shot_timing()
         system.hierarchy.attach_engine(self.engine)
         system._bind_link(system.uplink, self.engine)
         system._bind_link(system.feedback_link, self.engine)
-        if hasattr(system.qpu, "reset_for_shot"):
-            system.qpu.reset_for_shot()
+        reset_component_for_shot(system.qpu)
+        attach_component_engine(system.qpu, self.engine)
         magic_factory = getattr(system.qpu, "magic_factory", None)
         if magic_factory is not None:
-            if hasattr(magic_factory, "reset_for_shot"):
-                magic_factory.reset_for_shot()
-            if hasattr(magic_factory, "attach_engine"):
-                magic_factory.attach_engine(self.engine)
-        if hasattr(system.window_manager, "reset_for_shot"):
-            system.window_manager.reset_for_shot()
+            reset_component_for_shot(magic_factory)
+            attach_component_engine(magic_factory, self.engine)
+        reset_component_for_shot(system.window_manager)
+        attach_component_engine(system.window_manager, self.engine)
+        attach_component_engine(self.shot_frame, self.engine)
+        for observer in system.observers:
+            reset_component_for_shot(observer)
+            attach_component_engine(observer, self.engine)
 
         has_dynamic_qpu_clock = hasattr(system.qpu, "next_round_tick")
         for patch in self.workload.patches:

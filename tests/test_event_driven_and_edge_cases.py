@@ -462,7 +462,8 @@ def test_ported_buffer_reset_aimd_consume_once_dropped_rounds_and_system_reuse()
 
     wl = multi_patch_memory(num_patches=1, distance=3, rounds=9, p=6e-3, noise_model="SD6")
 
-    # 1. PortedSyndromeBuffer resets ports between shots -> zero ghost port-wait on 1 us rounds!
+    # 1. PortedSyndromeBuffer resets ports between shots -> zero ghost cross-shot port wait
+    # while genuinely billing per-window multi-round SRAM read-port contention!
     pbuf = PortedSyndromeBuffer(
         capacity_units=64, read_ports=1, write_ports=1, clock=FRIDGE_CLOCK_250MHZ
     )
@@ -474,9 +475,13 @@ def test_ported_buffer_reset_aimd_consume_once_dropped_rounds_and_system_reuse()
         ),
         syndrome_buffer=pbuf,
     )
+    sys_p.run(wl, shots=1, seed=1)
+    one_shot_port_wait = pbuf.stats.total_port_wait_ticks
+    assert pbuf.stats.reads > 0
     rep_p = sys_p.run(wl, shots=5, seed=1)
-    assert pbuf.stats.total_port_wait_ticks == 0
-    # Buffer write cycle latency (4 ns) shows up in Eq. 1 queue_us!
+    # Exact 5x scaling proves zero ghost port-wait carried across shot boundaries
+    assert pbuf.stats.total_port_wait_ticks == 5 * one_shot_port_wait
+    # Buffer write + read cycle latency shows up in Eq. 1 queue_us!
     assert rep_p.breakdown.queue_us > 0.0
 
     # RegionBuffer spill delay shows up in Eq. 1 queue_us

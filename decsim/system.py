@@ -50,6 +50,7 @@ from decsim.interfaces import (
     TierContract,
     WindowManagerProtocol,
 )
+from decsim.lifecycle import collect_component_telemetry, reset_component_for_run
 from decsim.links.presets import BacklineRoCE, CryoSerDes
 from decsim.observe.metrics import (
     LatencyBreakdown,
@@ -378,18 +379,20 @@ class System:
 
         self._window_model_cache.clear()
         self.hierarchy.reset_run_stats()
-        if hasattr(self.retention, "reset_stats"):
-            self.retention.reset_stats()
-        if hasattr(self.qpu, "reset_stats"):
-            self.qpu.reset_stats()
-        if hasattr(self.controller, "reset_stats"):
-            self.controller.reset_stats()
-        if self.uplink is not None and hasattr(self.uplink, "reset_stats"):
-            self.uplink.reset_stats()
-        if self.feedback_link is not None and hasattr(self.feedback_link, "reset_stats"):
-            self.feedback_link.reset_stats()
-        if hasattr(self.window_manager, "reset_stats"):
-            self.window_manager.reset_stats()
+        reset_component_for_run(self.retention)
+        if self.syndrome_buffer is not None and self.syndrome_buffer is not self.retention:
+            reset_component_for_run(self.syndrome_buffer)
+        reset_component_for_run(self.qpu)
+        magic_factory = getattr(self.qpu, "magic_factory", None)
+        if magic_factory is not None:
+            reset_component_for_run(magic_factory)
+        reset_component_for_run(self.controller)
+        reset_component_for_run(self.uplink)
+        reset_component_for_run(self.feedback_link)
+        reset_component_for_run(self.window_manager)
+        reset_component_for_run(self.pauli_frame)
+        for observer in self.observers:
+            reset_component_for_run(observer)
 
         # Prepare per-patch samplers / precomputed views (chunked bit-packed Stim avoids OOM)
         precomp_views: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -782,6 +785,47 @@ class System:
             ),
             "peak_units_per_stream": dict(getattr(self.retention, "peak_units_per_stream", {})),
         }
+        subsystem_components: list[tuple[str, Any]] = [
+            ("qpu", self.qpu),
+            ("magic_factory", getattr(self.qpu, "magic_factory", None)),
+            ("controller", self.controller),
+            ("digitizer", getattr(self.controller, "digitizer", None)),
+            ("event_former", getattr(self.controller, "event_former", None)),
+            ("round_packer", getattr(self.controller, "packer", None)),
+            ("pulse_generator", getattr(self.controller, "pulse_gen", None)),
+            ("uplink", self.uplink),
+            ("feedback_link", self.feedback_link),
+            ("syndrome_buffer", self.syndrome_buffer),
+            ("retention", self.retention),
+            ("window_manager", self.window_manager),
+            ("pauli_frame", self.pauli_frame),
+        ]
+        for tier_name, pool in self.hierarchy.pools.items():
+            subsystem_components.extend(
+                [
+                    (f"tier.{tier_name}.decoder", pool.decoder),
+                    (f"tier.{tier_name}.timing", pool.timing),
+                    (f"tier.{tier_name}.confidence", pool.confidence),
+                    (f"tier.{tier_name}.predecoder", pool.predecoder),
+                    (f"tier.{tier_name}.predecoder_timing", pool.predecoder_timing),
+                    (f"tier.{tier_name}.buffer", pool.buffer),
+                    (f"tier.{tier_name}.scheduler", pool.scheduler),
+                ]
+            )
+        for edge_idx, edge in enumerate(self.hierarchy.edges):
+            edge_prefix = f"edge.{edge.src}->{edge.dst}.{edge_idx}"
+            subsystem_components.extend(
+                [
+                    (f"{edge_prefix}.policy", edge.policy),
+                    (f"{edge_prefix}.scope", edge.scope),
+                    (f"{edge_prefix}.link", edge.link),
+                ]
+            )
+        for obs_idx, observer in enumerate(self.observers):
+            subsystem_components.append((f"observer.{obs_idx}", observer))
+        subsystem_telemetry = collect_component_telemetry(subsystem_components)
+        if subsystem_telemetry:
+            extra_payload["subsystems"] = subsystem_telemetry
 
         report = ShotReport(
             workload_name=workload.name,

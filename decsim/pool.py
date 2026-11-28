@@ -27,6 +27,11 @@ from decsim.interfaces import (
     ThermalDomain,
     TimingModel,
 )
+from decsim.lifecycle import (
+    attach_component_engine,
+    reset_component_for_run,
+    reset_component_for_shot,
+)
 from decsim.observe.metrics import StreamingScalarAccumulator, TierReport
 from decsim.schedulers.policies import FifoScheduler
 
@@ -370,12 +375,23 @@ class DecoderPool:
         self._batch_pending.clear()
         self._batch_ready_batches.clear()
         self._batch_timer_generation += 1
-        if self.buffer is not None and hasattr(self.buffer, "reset_for_shot"):
-            self.buffer.reset_for_shot()
-        if hasattr(self.decoder, "reset_pipeline"):
-            self.decoder.reset_pipeline()
-        if hasattr(self.scheduler, "reset_for_shot"):
-            self.scheduler.reset_for_shot()
+        reset_component_for_shot(self.buffer)
+        reset_component_for_shot(self.decoder)
+        reset_component_for_shot(self.timing)
+        reset_component_for_shot(self.confidence)
+        reset_component_for_shot(self.predecoder)
+        reset_component_for_shot(self.predecoder_timing)
+        reset_component_for_shot(self.scheduler)
+
+    def attach_engine(self, engine: Engine) -> None:
+        """Bind discrete-event `engine` onto any pool subcomponent defining `attach_engine`."""
+        attach_component_engine(self.buffer, engine)
+        attach_component_engine(self.scheduler, engine)
+        attach_component_engine(self.decoder, engine)
+        attach_component_engine(self.timing, engine)
+        attach_component_engine(self.confidence, engine)
+        attach_component_engine(self.predecoder, engine)
+        attach_component_engine(self.predecoder_timing, engine)
 
     def reset_run_stats(self) -> None:
         """Reset cumulative run statistics so reusing a `System` starts fresh."""
@@ -394,16 +410,13 @@ class DecoderPool:
         self._service_accumulator.clear()
         self.service_samples_us = self._service_accumulator.exact_samples
         self._observed_evidence = None
-        if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
-            self.buffer.reset_stats()
-        if hasattr(self.scheduler, "reset_stats"):
-            self.scheduler.reset_stats()
-        if self.timing is not None and hasattr(self.timing, "reset_stats"):
-            self.timing.reset_stats()
-        if hasattr(self.decoder, "reset_stats"):
-            self.decoder.reset_stats()
-        if self.predecoder is not None and hasattr(self.predecoder, "reset_stats"):
-            self.predecoder.reset_stats()
+        reset_component_for_run(self.buffer)
+        reset_component_for_run(self.scheduler)
+        reset_component_for_run(self.timing)
+        reset_component_for_run(self.decoder)
+        reset_component_for_run(self.confidence)
+        reset_component_for_run(self.predecoder)
+        reset_component_for_run(self.predecoder_timing)
 
     def _estimate_predecoder_result(
         self, job: DecodeJob, predecode_result: DecodeResult
@@ -1480,8 +1493,11 @@ class DecoderPool:
             else self.thermal_domain.stage
         )
         decoder_evidence = getattr(self.decoder, "evidence", None)
-        if self.timing is not None:
-            evidence = self.timing.evidence
+        timing_evidence = (
+            getattr(self.timing, "evidence", None) if self.timing is not None else None
+        )
+        if isinstance(timing_evidence, EvidenceTag):
+            evidence = timing_evidence
         elif self._observed_evidence is not None:
             evidence = self._observed_evidence
         elif isinstance(decoder_evidence, EvidenceTag):

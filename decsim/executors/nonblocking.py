@@ -672,7 +672,6 @@ class NonBlockingSlidingExecutor(WindowExecutor):
         nb.spec_seam_out[wid] = a_spec
         nb.spec_flips[wid] = prov_flips
         nb.spec_escalated[wid] = will_esc
-        nb.spec_converged[wid] = bool(l1_rec.result.converged and not l1_rec.dropped)
         nb.spec_dropped[wid] = bool(l1_rec.dropped)
         nb.spec_l1_rec[wid] = l1_rec
         nb.l1_done_windows.add(wid)

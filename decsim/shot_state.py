@@ -130,7 +130,6 @@ class NonBlockingSlidingPatchState:
     final_seam_out: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
     spec_flips: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     spec_escalated: dict[int, bool] = dataclasses.field(default_factory=dict)
-    spec_converged: dict[int, bool] = dataclasses.field(default_factory=dict)
     spec_dropped: dict[int, bool] = dataclasses.field(default_factory=dict)
     spec_l1_rec: dict[int, TierExecutionRecord] = dataclasses.field(default_factory=dict)
     spec_timing: dict[int, tuple[int, int, list[Any], int | None]] = dataclasses.field(

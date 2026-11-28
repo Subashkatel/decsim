@@ -967,19 +967,6 @@ def _extract_detector_coords_and_rounds(
     return coord_arr, rounds
 
 
-def _extract_detector_rounds(
-    circuit: stim.Circuit,
-    *,
-    fold_final_layer: bool = False,
-    round_count: int | None = None,
-) -> np.ndarray:
-    """Infer integer 0-based round index for every DETECTOR from its last coord."""
-    _, rounds = _extract_detector_coords_and_rounds(
-        circuit, fold_final_layer=fold_final_layer, round_count=round_count
-    )
-    return rounds
-
-
 def _parse_dem_faults(
     dem: stim.DetectorErrorModel, detector_rounds: np.ndarray
 ) -> tuple[tuple[FaultMechanism, ...], tuple[tuple[float, tuple[FaultMechanism, ...]], ...]]:

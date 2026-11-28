@@ -14,16 +14,16 @@ from collections.abc import Sequence
 import stim
 
 from decsim.dem.circuits import color_code_memory, surface_code_memory
-from decsim.dem.model import FaultCatalog
+from decsim.dem.model import FaultCatalog, TimingCatalog
 
 
 @dataclasses.dataclass(frozen=True)
 class PatchStream:
-    """One logical patch's circuit, fault catalog, and execution metadata."""
+    """One logical patch's circuit, fault/timing catalog, and execution metadata."""
 
     patch_id: str
-    circuit: stim.Circuit
-    catalog: FaultCatalog
+    circuit: stim.Circuit | None
+    catalog: FaultCatalog | TimingCatalog
     distance: int
     total_rounds: int
     zone_name: str = "compute"
@@ -33,6 +33,7 @@ class PatchStream:
     t_barrier_rounds: tuple[int, ...] = ()
     entangled_with: tuple[str, ...] = ()
     deadline_us: float | None = None
+    start_offset_ticks: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,6 +54,53 @@ class Workload:
     def primary_patch(self) -> PatchStream:
         """Convenience accessor for single-patch workloads."""
         return self.patches[0]
+
+    @classmethod
+    def timing_trace(
+        cls,
+        *,
+        num_patches: int = 1,
+        distance: int = 9,
+        total_rounds: int = 90,
+        t_barrier_rounds: Sequence[int] = (),
+        bits_per_round: int | None = None,
+        start_offsets_ticks: Sequence[int] | None = None,
+        batch_timing_rounds: bool = True,
+        deadline_us: float | None = None,
+        name: str = "timing_trace",
+        noise_model: str = "trace",
+        p: float = 0.0,
+    ) -> Workload:
+        """Build a zero-Stim timing/queueing trace `Workload` driven through real `System`."""
+        if num_patches <= 0:
+            raise ValueError(f"num_patches must be >= 1, got {num_patches!r}")
+        if start_offsets_ticks is not None and len(start_offsets_ticks) != num_patches:
+            raise ValueError(
+                f"start_offsets_ticks len ({len(start_offsets_ticks)}) != {num_patches}"
+            )
+        cat = TimingCatalog(
+            round_count=total_rounds,
+            distance=distance,
+            bits_per_round=bits_per_round,
+            batch_timing_rounds=batch_timing_rounds,
+        )
+        barriers = tuple(int(r) for r in t_barrier_rounds)
+        patches = tuple(
+            PatchStream(
+                patch_id=f"P{i}",
+                circuit=None,
+                catalog=cat,
+                distance=distance,
+                total_rounds=total_rounds,
+                t_barrier_rounds=barriers,
+                deadline_us=deadline_us,
+                start_offset_ticks=int(start_offsets_ticks[i])
+                if start_offsets_ticks is not None
+                else 0,
+            )
+            for i in range(num_patches)
+        )
+        return cls(name=name, patches=patches, noise_model=noise_model, p=p)
 
 
 def from_stim(

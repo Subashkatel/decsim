@@ -2,6 +2,7 @@
 
 from decsim.decoders.backends import (
     BeliefMatchingDecoder,
+    BPLSDDecoder,
     BPOSDDecoder,
     CorrelatedPyMatchingDecoder,
     EnsembleDecoder,
@@ -21,6 +22,7 @@ from decsim.decoders.backends import (
 from decsim.decoders.lazy import LazyDecoder
 
 __all__ = [
+    "BPLSDDecoder",
     "BPOSDDecoder",
     "BeliefMatchingDecoder",
     "CorrelatedPyMatchingDecoder",

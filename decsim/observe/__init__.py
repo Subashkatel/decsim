@@ -14,7 +14,9 @@ from decsim.observe.metrics import (
     format_csv,
     format_latex_table,
     format_summary_table,
+    mcnemar_exact_pvalue,
     pareto_frontier,
+    summarize_reaction_times,
     wilson_ci,
 )
 from decsim.observe.perfetto import PerfettoTraceObserver
@@ -35,7 +37,9 @@ __all__ = [
     "format_csv",
     "format_latex_table",
     "format_summary_table",
+    "mcnemar_exact_pvalue",
     "pareto_frontier",
+    "summarize_reaction_times",
     "to_dot",
     "to_mermaid",
     "wilson_ci",

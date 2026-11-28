@@ -342,6 +342,12 @@ class System:
                     np.asarray(dets[:shots], dtype=np.uint8),
                     np.asarray(obs[:shots], dtype=np.uint8),
                 )
+            elif patch.circuit is None:
+                n_obs = max(1, int(patch.catalog.num_observables))
+                patch_samples[patch.patch_id] = (
+                    np.zeros((shots, 0), dtype=np.uint8),
+                    np.zeros((shots, n_obs), dtype=np.uint8),
+                )
             else:
                 patch_seed = int(np.random.SeedSequence([int(seed), idx]).generate_state(1)[0])
                 sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
@@ -856,9 +862,9 @@ def warmup_stim_for_threads(tasks: Sequence[Task]) -> None:
         pass
     for t in tasks:
         for p in t.workload.patches:
-            p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
-            break
-        break
+            if p.circuit is not None:
+                p.circuit.compile_detector_sampler(seed=t.seed).sample(shots=1)
+                return
     del stim
 
 

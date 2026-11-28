@@ -19,6 +19,7 @@ from decsim.confidence import (
 from decsim.controller import Controller, Digitizer, EventFormer, PulseGenerator, RoundPacker
 from decsim.decoders import (
     BeliefMatchingDecoder,
+    BPLSDDecoder,
     BPOSDDecoder,
     CorrelatedPyMatchingDecoder,
     LazyDecoder,
@@ -220,6 +221,7 @@ def _make_decoder(spec: Any) -> Any:
         "union_find": UnionFindDecoder,
         "lazy": LazyDecoder,
         "bp_osd": BPOSDDecoder,
+        "bp_lsd": BPLSDDecoder,
         "belief_matching": BeliefMatchingDecoder,
         "relay_bp": RelayBPDecoder,
         "tesseract": TesseractDecoder,

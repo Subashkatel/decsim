@@ -11,6 +11,9 @@ import math
 import random
 import time
 from collections.abc import Callable, Sequence
+from typing import Any, Literal
+
+import numpy as np
 
 from decsim.engine import (
     ROOM_CLOCK_1GHZ,
@@ -375,29 +378,152 @@ class LookupTableTiming:
 
 
 class MeasuredHostTiming:
-    """Measures host wall-clock execution time around a decode call."""
+    """Measures host execution time around a decode call (wall clock & thread CPU time).
 
-    evidence = EvidenceTag.SIMULATED_CYCLE_MODEL
+    Supports `clock_mode="perf_counter"` (default wall clock) and
+    `clock_mode="thread_cputime"` (`time.thread_time_ns()` = `CLOCK_THREAD_CPUTIME_ID`
+    on Linux, immune to OS preemption / co-tenant scheduling jitter). Always records
+    both `last_thread_cputime_ns` and `last_wall_ns` so callers can diagnose OS jitter.
+    """
 
-    def __init__(self, *, clock: Clock = ROOM_CLOCK_1GHZ) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Clock = ROOM_CLOCK_1GHZ,
+        clock_mode: Literal["perf_counter", "thread_cputime"] = "perf_counter",
+        scale: float = 1.0,
+        evidence: EvidenceTag = EvidenceTag.SIMULATED_CYCLE_MODEL,
+        record_samples: bool = False,
+    ) -> None:
+        if clock_mode not in ("perf_counter", "thread_cputime"):
+            raise ValueError(
+                f"clock_mode must be 'perf_counter' or 'thread_cputime', got {clock_mode!r}"
+            )
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"scale must be finite and > 0, got {scale!r}")
         self.clock = clock
+        self.clock_mode: Literal["perf_counter", "thread_cputime"] = clock_mode
+        self.scale = float(scale)
+        self.evidence = evidence
+        self.record_samples = bool(record_samples)
         self._last_ns: float = 0.0
+        self.last_thread_cputime_ns: float = 0.0
+        self.last_wall_ns: float = 0.0
+        self.samples_ns: list[tuple[float, float]] = []
+
+    def reset_stats(self) -> None:
+        """Clear recorded host timing samples and last measurements."""
+        self._last_ns = 0.0
+        self.last_thread_cputime_ns = 0.0
+        self.last_wall_ns = 0.0
+        self.samples_ns.clear()
 
     def time_call(self, fn: Callable[[], DecodeResult]) -> DecodeResult:
-        """Invoke `fn`, record wall-clock ns, and return its result."""
-        t0 = time.perf_counter_ns()
+        """Invoke `fn`, record both thread CPU ns and wall-clock ns, and return result."""
+        t0_cpu = time.thread_time_ns()
+        t0_wall = time.perf_counter_ns()
         res = fn()
-        self._last_ns = float(time.perf_counter_ns() - t0)
+        t1_wall = time.perf_counter_ns()
+        t1_cpu = time.thread_time_ns()
+        self.last_thread_cputime_ns = float(max(0, t1_cpu - t0_cpu))
+        self.last_wall_ns = float(max(0, t1_wall - t0_wall))
+        self._last_ns = (
+            self.last_thread_cputime_ns
+            if self.clock_mode == "thread_cputime"
+            else self.last_wall_ns
+        )
+        if self.record_samples:
+            self.samples_ns.append((self.last_thread_cputime_ns, self.last_wall_ns))
         return res
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Convert the last measured host call duration into clock cycles."""
         del job, result
-        cycles = max(1, int(round(ns_to_ticks(self._last_ns) / self.clock.period_ticks)))
+        scaled_ns = self._last_ns * self.scale
+        cycles = max(1, int(round(ns_to_ticks(scaled_ns) / self.clock.period_ticks)))
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
 
 
 _PS_CLOCK = Clock(mhz=1_000_000.0, name="ps_1thz")
+
+
+class EmpiricalDistributionTiming:
+    """Calibrated empirical latency distribution sampler with deterministic RNG & scale.
+
+    Samples service times (in microseconds) from pre-measured empirical trace arrays
+    keyed by geometry/escalation/defect strata, scaled linearly by `scale` (e.g., for
+    `0.05x..5.0x` hardware speed sensitivity sweeps). Raises `KeyError` on missing
+    keys unless `default_us` is explicitly provided (zero silent fallback).
+    """
+
+    def __init__(
+        self,
+        distributions_us: dict[Any, Sequence[float]],
+        *,
+        key_fn: Callable[[DecodeJob, DecodeResult], Any] | None = None,
+        default_us: float | None = None,
+        scale: float = 1.0,
+        seed: int = 0,
+        clock: Clock = _PS_CLOCK,
+        evidence: EvidenceTag = EvidenceTag.MEASURED_CLASSICAL_LOOP,
+    ) -> None:
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"scale must be finite and > 0, got {scale!r}")
+        if default_us is not None and (not math.isfinite(default_us) or default_us < 0.0):
+            raise ValueError(f"default_us must be finite and >= 0, got {default_us!r}")
+        if not distributions_us and default_us is None:
+            raise ValueError("distributions_us must be non-empty when default_us is None")
+        validated: dict[Any, np.ndarray] = {}
+        for k, vals in distributions_us.items():
+            arr = np.asarray(vals, dtype=np.float64).ravel()
+            if arr.size == 0:
+                raise ValueError(f"empirical distribution for key {k!r} must be non-empty")
+            if not bool(np.all(np.isfinite(arr))) or bool(np.any(arr < 0.0)):
+                raise ValueError(f"empirical distribution for key {k!r} contains invalid values")
+            arr.setflags(write=False)
+            validated[k] = arr
+        self._distributions = validated
+        self.key_fn = key_fn
+        self.default_us = default_us
+        self.scale = float(scale)
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
+        self.clock = clock
+        self.evidence = evidence
+
+    def reset_stats(self) -> None:
+        """Reseed the deterministic sampling RNG for reproducible runs."""
+        self._rng = np.random.default_rng(self._seed)
+
+    def _resolve_key(self, job: DecodeJob, result: DecodeResult) -> Any:
+        if self.key_fn is not None:
+            return self.key_fn(job, result)
+        if "timing_key" in job.metadata:
+            return job.metadata["timing_key"]
+        if "geometry" in job.metadata:
+            esc = bool(job.metadata.get("escalated", result.escalated))
+            return (job.metadata["geometry"], esc)
+        return (job.num_rounds, bool(result.escalated))
+
+    def sample_us(self, key: Any) -> float:
+        """Draw one scaled empirical latency sample in microseconds for `key`."""
+        arr = self._distributions.get(key)
+        if arr is None:
+            if self.default_us is not None:
+                return self.default_us * self.scale
+            raise KeyError(
+                f"EmpiricalDistributionTiming: no empirical samples for key {key!r}; "
+                f"available keys: {sorted(self._distributions, key=repr)}"
+            )
+        idx = int(self._rng.integers(0, arr.size))
+        return float(arr[idx]) * self.scale
+
+    def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
+        """Draw one empirical latency sample for `(job, result)` and return `StageCycles`."""
+        key = self._resolve_key(job, result)
+        us = self.sample_us(key)
+        cycles = max(0, int(round(us_to_ticks(us) / self.clock.period_ticks)))
+        return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
 
 
 class DetectionEventTime:

@@ -24,6 +24,56 @@ def wilson_ci(successes: int, trials: int, *, z: float = 1.959963984540054) -> t
     return (max(0.0, center - half), min(1.0, center + half))
 
 
+def mcnemar_exact_pvalue(b: int, c: int) -> float:
+    """Exact two-sided McNemar binomial p-value for paired discordant counts `(b, c)`.
+
+    Tests the null hypothesis that two decoders have identical error probabilities
+    on paired shots (`b` = method A fails & B succeeds, `c` = method A succeeds & B fails).
+    """
+    if b < 0 or c < 0:
+        raise ValueError(f"discordant counts must be >= 0, got b={b!r}, c={c!r}")
+    n = int(b) + int(c)
+    if n == 0:
+        return 1.0
+    k = min(int(b), int(c))
+    if n <= 1000:
+        tail_num = sum(math.comb(n, i) for i in range(k + 1))
+        pval = 2.0 * float(tail_num) * math.ldexp(1.0, -n)
+        return min(1.0, max(0.0, pval))
+    log_half_n = -n * math.log(2.0)
+    log_fact_n = math.lgamma(n + 1)
+    log_terms = [
+        log_fact_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n for i in range(k + 1)
+    ]
+    m_log = max(log_terms)
+    tail = math.exp(m_log) * sum(math.exp(lt - m_log) for lt in log_terms)
+    return min(1.0, max(0.0, 2.0 * tail))
+
+
+def summarize_reaction_times(samples_us: Sequence[float]) -> dict[str, Any]:
+    """Compute standardized reaction-time summary percentiles for `samples_us`."""
+    if not samples_us:
+        return {
+            "count": 0,
+            "mean_us": 0.0,
+            "p50_us": 0.0,
+            "p95_us": 0.0,
+            "p99_us": 0.0,
+            "p999_us": 0.0,
+            "max_us": 0.0,
+        }
+    arr = np.asarray(samples_us, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "mean_us": float(arr.mean()),
+        "p50_us": float(np.percentile(arr, 50.0)),
+        "p95_us": float(np.percentile(arr, 95.0)),
+        "p99_us": float(np.percentile(arr, 99.0)),
+        "p999_us": float(np.percentile(arr, 99.9)),
+        "max_us": float(arr.max()),
+    }
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class LatencyBreakdown:
     """Equation-1 end-to-end latency decomposition in microseconds."""
@@ -57,6 +107,7 @@ class TierReport:
     escalations_out: int = 0
     timeouts: int = 0
     buffer_drops: int = 0
+    non_converged: int = 0
     mean_service_us: float = 0.0
     p99_service_us: float = 0.0
     utilization: float = 0.0

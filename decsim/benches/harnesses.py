@@ -560,6 +560,8 @@ class DecoderBench:
     def run(self, *, shots: int = 100, seed: int = 0) -> DecoderBenchResult:
         """Run standalone decode bench over `shots` Stim samples."""
         patch = self.workload.primary_patch
+        if patch.circuit is None:
+            raise ValueError("DecoderBench.run requires a Stim circuit workload")
         sampler = patch.circuit.compile_detector_sampler(seed=seed)
         dets, obs = sampler.sample(shots=shots, separate_observables=True)
         dets = dets.astype(np.uint8, copy=False)
@@ -609,8 +611,9 @@ class DecoderBench:
                     window_model=wm,
                 )
                 if self.timing is not None and hasattr(self.timing, "time_call"):
-                    res, stages = self.timing.time_call(lambda j=job: self.decoder.decode(j))
-                    svc_ticks = stages.total_ticks()
+                    res = self.timing.time_call(lambda j=job: self.decoder.decode(j))
+                    stages = res.stage_cycles
+                    svc_ticks = res.service_ticks
                 else:
                     res = self.decoder.decode(job)
                     stages = res.stage_cycles
@@ -623,7 +626,7 @@ class DecoderBench:
                     res = dataclasses.replace(res, confidence=c)
                     conf_ticks = c.compute_ticks
 
-                if self.timing is not None and not hasattr(self.timing, "time_call"):
+                if self.timing is not None:
                     stages = self.timing.estimate(job, res)
                     svc_ticks = stages.total_ticks()
                 svc_ticks += conf_ticks

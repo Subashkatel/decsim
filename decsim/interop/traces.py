@@ -46,7 +46,13 @@ def export_trace_bundle(
     root.mkdir(parents=True, exist_ok=True)
 
     patch_entries: list[dict[str, Any]] = []
+    from decsim.dem.model import FaultCatalog
+
     for idx, patch in enumerate(workload.patches):
+        if patch.circuit is None or not isinstance(patch.catalog, FaultCatalog):
+            raise ValueError(
+                f"export_trace requires a Stim circuit & FaultCatalog on patch {patch.patch_id!r}"
+            )
         p_dir = root / patch.patch_id
         p_dir.mkdir(parents=True, exist_ok=True)
         circ_path = p_dir / "circuit.stim"

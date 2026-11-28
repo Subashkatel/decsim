@@ -333,6 +333,8 @@ class DecodeResult:
     escalated: bool = False
     tier_name: str = ""
     energy_pj: float = 0.0
+    seam_flips: dict[str, frozenset[int]] | None = None
+    metadata: dict[str, Any] | None = None
 
     @property
     def service_us(self) -> float:

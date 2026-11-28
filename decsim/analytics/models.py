@@ -15,7 +15,10 @@ QEC systems literature:
 
 from __future__ import annotations
 
+import dataclasses
 import math
+from collections.abc import Callable
+from typing import Any
 
 
 def erlang_c(rho: float, servers: int) -> float:
@@ -234,3 +237,98 @@ def precision_normalized_ler(
         return 0.0
     logical_cycles = rounds / float(distance)
     return 0.5 * (1.0 - (1.0 - 2.0 * ler) ** (1.0 / max(1e-9, logical_cycles)))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class MinServersResult:
+    """Result of monotone integer binary search for minimum server pool size `M_min`."""
+
+    min_servers: int
+    feasible: bool
+    evaluations: int
+    bracket: tuple[int, int]
+    best_metric: Any = None
+
+
+def find_min_servers(
+    evaluate_fn: Callable[[int], bool | tuple[bool, Any]],
+    *,
+    low: int = 1,
+    high: int = 64,
+    max_high: int = 1_048_576,
+    auto_expand: bool = True,
+) -> MinServersResult:
+    """Monotone integer binary search for the smallest `M >= low` passing `evaluate_fn(M)`.
+
+    `evaluate_fn(m)` may return either `bool` (`feasible`) or `(feasible, metric)`.
+    If `high` is infeasible and `auto_expand=True`, doubles `high` until feasible
+    or `max_high` is reached. Caches evaluations so no candidate `M` is tested twice.
+    """
+    if low < 1:
+        raise ValueError(f"low must be >= 1, got {low!r}")
+    if high < low:
+        high = low
+    if max_high < high:
+        raise ValueError(f"max_high ({max_high}) must be >= high ({high})")
+
+    cache: dict[int, tuple[bool, Any]] = {}
+
+    def _eval(m: int) -> tuple[bool, Any]:
+        cached = cache.get(m)
+        if cached is not None:
+            return cached
+        raw = evaluate_fn(m)
+        if isinstance(raw, tuple):
+            ok, metric = bool(raw[0]), raw[1]
+        else:
+            ok, metric = bool(raw), None
+        cache[m] = (ok, metric)
+        return ok, metric
+
+    lo = int(low)
+    hi = int(high)
+
+    ok_lo, met_lo = _eval(lo)
+    if ok_lo:
+        return MinServersResult(
+            min_servers=lo,
+            feasible=True,
+            evaluations=len(cache),
+            bracket=(lo, lo),
+            best_metric=met_lo,
+        )
+
+    ok_hi, met_hi = _eval(hi)
+    while not ok_hi and auto_expand and hi < max_high:
+        lo = hi + 1
+        hi = min(max_high, hi * 2)
+        ok_hi, met_hi = _eval(hi)
+
+    if not ok_hi:
+        return MinServersResult(
+            min_servers=hi,
+            feasible=False,
+            evaluations=len(cache),
+            bracket=(int(low), hi),
+            best_metric=met_hi,
+        )
+
+    init_bracket = (lo, hi)
+    best_lo = lo + 1 if lo == int(low) else lo
+    best_hi = hi
+    while best_lo < best_hi:
+        mid = (best_lo + best_hi) // 2
+        ok_mid, _ = _eval(mid)
+        if ok_mid:
+            best_hi = mid
+        else:
+            best_lo = mid + 1
+
+    _, best_met = _eval(best_lo)
+    return MinServersResult(
+        min_servers=best_lo,
+        feasible=True,
+        evaluations=len(cache),
+        bracket=init_bracket,
+        best_metric=best_met,
+    )

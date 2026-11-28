@@ -239,8 +239,10 @@ class CorrelatedPyMatchingDecoder:
 
     name = "correlated_pymatching"
 
-    def __init__(self) -> None:
+    def __init__(self, *, seam_observable_mode: bool = False) -> None:
+        self.seam_observable_mode = bool(seam_observable_mode)
         self._cache = _ModelLruCache()
+        self._seam_cache = _ModelLruCache()
         self._forced_fallback = PyMatchingDecoder()
 
     def _compile(
@@ -252,6 +254,17 @@ class CorrelatedPyMatchingDecoder:
         pm = importlib.import_module("pymatching")
         dem = model.to_correlated_dem(weights_override=weights_override)
         return pm.Matching.from_detector_error_model(dem, enable_correlations=True)
+
+    def _compile_seam(
+        self,
+        model: WindowErrorModel,
+        *,
+        weights_override: np.ndarray | None = None,
+    ) -> tuple[Any, tuple[int, ...], tuple[int, ...]]:
+        pm = importlib.import_module("pymatching")
+        dem, left_ids, right_ids = model.to_correlated_seam_dem(weights_override=weights_override)
+        matcher = pm.Matching.from_detector_error_model(dem, enable_correlations=True)
+        return matcher, left_ids, right_ids
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Run two-pass correlated MWPM on `job.window_model` (honoring overlays & priors)."""
@@ -271,6 +284,46 @@ class CorrelatedPyMatchingDecoder:
             if job.prior_weights is not None
             else model.apply_overlay(job.weight_overlay)
         )
+
+        if self.seam_observable_mode:
+            if use_custom_w:
+                matcher, left_ids, right_ids = self._compile_seam(model, weights_override=eff_w)
+            else:
+                cached_seam = self._seam_cache.get(model)
+                if cached_seam is None:
+                    cached_seam = self._compile_seam(model)
+                    self._seam_cache.put(model, cached_seam)
+                matcher, left_ids, right_ids = cached_seam
+            try:
+                pred = matcher.decode(syn, enable_correlations=True)
+            except ValueError:
+                return DecodeResult(
+                    logical_flips=tuple(0 for _ in range(model.observable_count)),
+                    physical_edges=None,
+                    converged=False,
+                    seam_flips={"left": frozenset(), "right": frozenset()},
+                )
+            n_obs = model.observable_count
+            pred_arr = np.asarray(pred, dtype=np.uint8).ravel()
+            flips = tuple(int(pred_arr[i]) & 1 if i < pred_arr.size else 0 for i in range(n_obs))
+            r_len = len(right_ids)
+            right_set = frozenset(
+                right_ids[j]
+                for j in range(r_len)
+                if (n_obs + j) < pred_arr.size and (int(pred_arr[n_obs + j]) & 1)
+            )
+            l_off = n_obs + r_len
+            left_set = frozenset(
+                left_ids[j]
+                for j in range(len(left_ids))
+                if (l_off + j) < pred_arr.size and (int(pred_arr[l_off + j]) & 1)
+            )
+            return DecodeResult(
+                logical_flips=flips,
+                physical_edges=None,
+                converged=True,
+                seam_flips={"left": left_set, "right": right_set},
+            )
         if use_custom_w:
             matcher = self._compile(model, weights_override=eff_w)
         else:
@@ -365,6 +418,68 @@ class BPOSDDecoder:
         # In `ldpc >= 2`, `dec.converge` reflects BP-only convergence BEFORE OSD.
         # Verify actual syndrome satisfaction H @ e == s (mod 2) so valid OSD solutions
         # are never silently discarded by DecodeHierarchy!
+        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
+        converged = not bool(residual.any())
+        return DecodeResult(
+            logical_flips=_owned_flips(model, selected),
+            physical_edges=selected,
+            converged=converged,
+        )
+
+
+class BPLSDDecoder:
+    """Belief Propagation + Localized Statistics Decoding via `ldpc` (Hillmann 2406.18655)."""
+
+    name = "bp_lsd"
+
+    def __init__(
+        self,
+        *,
+        max_iter: int = 30,
+        bp_method: str = "minimum_sum",
+        ms_scaling_factor: float = 0.625,
+        lsd_method: str = "lsd_cs",
+        lsd_order: int = 0,
+    ) -> None:
+        self.max_iter = int(max_iter)
+        self.bp_method = str(bp_method)
+        self.ms_scaling_factor = float(ms_scaling_factor)
+        self.lsd_method = str(lsd_method)
+        self.lsd_order = int(lsd_order)
+        self._cache = _ModelLruCache()
+
+    def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
+        try:
+            ldpc_mod = importlib.import_module("ldpc.bplsd_decoder")
+        except ImportError as exc:
+            raise ImportError(
+                "BPLSDDecoder requires optional `ldpc>=2.0` (`pip install '.[ldpc]'`)"
+            ) from exc
+        return ldpc_mod.BpLsdDecoder(
+            model.check_matrix,
+            error_channel=error_channel,
+            max_iter=self.max_iter,
+            bp_method=self.bp_method,
+            ms_scaling_factor=self.ms_scaling_factor,
+            lsd_method=self.lsd_method,
+            lsd_order=self.lsd_order,
+        )
+
+    def decode(self, job: DecodeJob) -> DecodeResult:
+        """Decode using lazy-imported `ldpc.bplsd_decoder.BpLsdDecoder`."""
+        model: WindowErrorModel | None = job.window_model
+        if model is None:
+            raise ValueError("BPLSDDecoder requires job.window_model")
+        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        custom_probs = _effective_channel_probs(model, job)
+        if custom_probs is not None:
+            dec = self._build(model, custom_probs.tolist())
+        else:
+            dec = self._cache.get(model)
+            if dec is None:
+                dec = self._build(model, model.priors.tolist())
+                self._cache.put(model, dec)
+        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
         residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
         converged = not bool(residual.any())
         return DecodeResult(
@@ -669,6 +784,8 @@ class PipelineDecoder:
                     cluster_evidence=res.cluster_evidence,
                     service_ticks=total_ticks,
                     tier_name=res.tier_name,
+                    seam_flips=res.seam_flips,
+                    metadata=res.metadata,
                 )
             if not is_last:
                 total_ticks += self.transfer_ticks
@@ -695,6 +812,8 @@ class PipelineDecoder:
             converged=last_res.converged,
             confidence=last_res.confidence,
             service_ticks=total_ticks,
+            seam_flips=last_res.seam_flips,
+            metadata=last_res.metadata,
         )
 
 
@@ -912,6 +1031,8 @@ class EnsembleDecoder:
                 confidence=conf,
                 service_ticks=total_ticks,
                 forced_class_weight=dissent_res.forced_class_weight,
+                seam_flips=dissent_res.seam_flips,
+                metadata=dissent_res.metadata,
             )
 
         return DecodeResult(
@@ -922,4 +1043,6 @@ class EnsembleDecoder:
             service_ticks=pooled_ticks,
             cluster_evidence=chosen.cluster_evidence,
             forced_class_weight=chosen.forced_class_weight,
+            seam_flips=chosen.seam_flips,
+            metadata=chosen.metadata,
         )

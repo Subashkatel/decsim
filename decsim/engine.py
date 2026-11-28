@@ -72,11 +72,25 @@ class Clock:
         """Clock period in nanoseconds."""
         return 1_000.0 / self.mhz
 
-    def cycles_to_ticks(self, cycles: int) -> int:
-        """Convert an integer cycle count to ticks."""
+    def cycles_to_ticks(self, cycles: int, freq_ghz: float | None = None) -> int:
+        """Convert an integer cycle count to picosecond ticks with exact rounding.
+
+        When `freq_ghz` is supplied, converts at that frequency (GHz) directly;
+        otherwise uses `self.mhz`. Avoids cumulative integer-period truncation
+        drift on fractional-picosecond clocks while remaining bit-identical on
+        integer-picosecond clocks.
+        """
         if cycles < 0:
             raise ValueError(f"cycles must be >= 0, got {cycles!r}")
-        return cycles * self.period_ticks
+        if freq_ghz is not None:
+            if not math.isfinite(freq_ghz) or freq_ghz <= 0:
+                raise ValueError(f"freq_ghz must be finite and > 0, got {freq_ghz!r}")
+            eff_mhz = float(freq_ghz) * 1_000.0
+        else:
+            eff_mhz = self.mhz
+        if cycles == 0:
+            return 0
+        return int(round((cycles * TICKS_PER_US) / eff_mhz))
 
     def ticks_to_edge(self, cycles: int, now: int) -> int:
         """Delay from `now` until `cycles` rising clock edges have elapsed."""

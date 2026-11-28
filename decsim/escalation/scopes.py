@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -82,6 +82,7 @@ class DoubleWindow:
         buffer_rounds: int,
         absorbing: bool = False,
         restart_reread_buffer_regions: int = 1,
+        merge_consecutive_holes: bool = False,
     ) -> None:
         if buffer_rounds < 0:
             raise ValueError(f"buffer_rounds must be >= 0, got {buffer_rounds!r}")
@@ -92,6 +93,7 @@ class DoubleWindow:
         self.buffer_rounds = buffer_rounds
         self.absorbing = bool(absorbing)
         self.restart_reread_buffer_regions = int(restart_reread_buffer_regions)
+        self.merge_consecutive_holes = bool(merge_consecutive_holes)
 
     def build_slice(
         self,
@@ -203,3 +205,54 @@ class ClusterHaloScope:
         return tuple(
             (int(a) ^ int(b)) & 1 for a, b in zip(local_flips, subregion_delta, strict=True)
         )
+
+    @staticmethod
+    def select_cluster_complete_halo(
+        cluster_bboxes: Mapping[int, tuple[float, float, float, float, float, float]],
+        seed_cluster_ids: Iterable[int],
+        *,
+        halo_spatial: float,
+        halo_temporal: float,
+        transitive: bool = False,
+    ) -> set[int]:
+        """Select all complete clusters whose 3D bbox intersects dilated seed bboxes.
+
+        Operates in unified 3D coordinate space `(x_min, x_max, y_min, y_max, t_min, t_max)`
+        so clusters from both bases are included without ever bisecting any cluster.
+        When `transitive=True`, iteratively expands the halo until fixed point.
+        """
+        if halo_spatial < 0.0 or halo_temporal < 0.0:
+            raise ValueError("halo_spatial and halo_temporal must be >= 0")
+        selected: set[int] = {int(cid) for cid in seed_cluster_ids if int(cid) in cluster_bboxes}
+        if not selected:
+            return set()
+
+        def _overlaps(
+            box_a: tuple[float, float, float, float, float, float],
+            box_b: tuple[float, float, float, float, float, float],
+        ) -> bool:
+            ax0, ax1, ay0, ay1, at0, at1 = box_a
+            bx0, bx1, by0, by1, bt0, bt1 = box_b
+            return (
+                bx1 >= ax0 - halo_spatial
+                and bx0 <= ax1 + halo_spatial
+                and by1 >= ay0 - halo_spatial
+                and by0 <= ay1 + halo_spatial
+                and bt1 >= at0 - halo_temporal
+                and bt0 <= at1 + halo_temporal
+            )
+
+        frontier = set(selected)
+        while frontier:
+            newly_added: set[int] = set()
+            frontier_boxes = [cluster_bboxes[cid] for cid in frontier]
+            for cid, cbox in cluster_bboxes.items():
+                if cid in selected:
+                    continue
+                if any(_overlaps(fbox, cbox) for fbox in frontier_boxes):
+                    newly_added.add(cid)
+            selected.update(newly_added)
+            if not transitive:
+                break
+            frontier = newly_added
+        return selected

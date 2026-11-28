@@ -1,10 +1,12 @@
 """Analytical queueing, QEC scaling, and QLOPS oracle (`decsim.analytics`)."""
 
 from decsim.analytics.models import (
+    MinServersResult,
     dartq_sram_fit_boundary,
     delfosse_required_units_and_bw,
     effective_qlops,
     erlang_c,
+    find_min_servers,
     halfin_whitt_delay_prob,
     halfin_whitt_servers,
     littles_law,
@@ -18,10 +20,12 @@ from decsim.analytics.models import (
 )
 
 __all__ = [
+    "MinServersResult",
     "dartq_sram_fit_boundary",
     "delfosse_required_units_and_bw",
     "effective_qlops",
     "erlang_c",
+    "find_min_servers",
     "halfin_whitt_delay_prob",
     "halfin_whitt_servers",
     "littles_law",

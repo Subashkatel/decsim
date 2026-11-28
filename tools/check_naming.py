@@ -33,6 +33,9 @@ DEFAULT_SCOPED_PATHS: tuple[str, ...] = (
     "decsim/hierarchy.py",
     "decsim/windows/retention.py",
     "decsim/windows/schemes.py",
+    "decsim/dem/model.py",
+    "decsim/decoders/backends.py",
+    "decsim/timing/models.py",
 )
 
 # Rule 2 explicit acronym allowlist (field-standard words).
@@ -228,6 +231,7 @@ MAIN_PUBLIC_API_EXEMPTIONS: frozenset[str] = frozenset(
         "det_beam",
         "feedback_us",
         "from_dem",
+        "infer_fn",
         "jitter_ns",
         "key_fn",
         "latency_max_us",
@@ -343,7 +347,7 @@ class _NamingVisitor(ast.NodeVisitor):
         )
         self.findings: list[tuple[int, str]] = []
         self._paper_scope_depth = 0
-        self._class_depth = 0
+        self._public_class_stack: list[bool] = []
 
     def _record(self, lineno: int, name: str, *, is_public_api: bool) -> None:
         reason = _check_identifier(
@@ -368,18 +372,21 @@ class _NamingVisitor(ast.NodeVisitor):
         is_paper = self._has_paper_docstring(node)
         if is_paper:
             self._paper_scope_depth += 1
-        self._class_depth += 1
+        self._public_class_stack.append(not node.name.startswith("_"))
         for stmt in node.body:
             if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 is_pub = not stmt.target.id.startswith("_")
                 self._record(stmt.lineno, stmt.target.id, is_public_api=is_pub)
         self.generic_visit(node)
-        self._class_depth -= 1
+        self._public_class_stack.pop()
         if is_paper:
             self._paper_scope_depth -= 1
 
     def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        is_pub_func = not node.name.startswith("_")
+        in_public_class = bool(self._public_class_stack and self._public_class_stack[-1])
+        is_pub_func = (not node.name.startswith("_")) or (
+            node.name == "__init__" and in_public_class
+        )
         self._record(node.lineno, node.name, is_public_api=is_pub_func)
         is_paper = self._has_paper_docstring(node)
         if is_paper:

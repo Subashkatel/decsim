@@ -120,8 +120,8 @@ class HeliosFpgaCycleModel:
 
     def decode_cycles(self, evidence: ClusterGrowthEvidence) -> int:
         """Exact Helios RTL cycle count for one Union-Find decode."""
-        total_growth = max(1, sum(s.growth_ticks for s in evidence.steps))
-        step_sum = sum(self._step_work(s) for s in evidence.steps)
+        total_growth = max(1, sum(step.growth_ticks for step in evidence.steps))
+        step_sum = sum(self._step_work(step) for step in evidence.steps)
         setup = (
             self.setup_cycles
             + self.setup_cycles_per_vertex * evidence.detector_count
@@ -133,21 +133,21 @@ class HeliosFpgaCycleModel:
 
     def extra_growth_cycles(self, extra_steps: tuple[GrowthStep, ...]) -> int:
         """Cycle count for Kishi (2602.03336) Algorithm 1 extra-cluster growth."""
-        total_ticks = sum(s.growth_ticks for s in extra_steps)
+        total_ticks = sum(step.growth_ticks for step in extra_steps)
         if total_ticks == 0:
             return 1
-        step_sum = sum(self._step_work(s) for s in extra_steps)
+        step_sum = sum(self._step_work(step) for step in extra_steps)
         return (2 + self.delay_cycles + 1) * total_ticks + step_sum
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Return Helios cycle breakdown (falls back to setup+peel if no UF evidence)."""
         fetch = self.fetch_cycles_per_round * job.num_rounds
-        ev = result.cluster_evidence
-        if ev is None:
+        cluster_evidence = result.cluster_evidence
+        if cluster_evidence is None:
             compute = 1 + self.setup_cycles + 2 + self.delay_cycles
         else:
-            compute = self.decode_cycles(ev)
-        conf_cycles = (
+            compute = self.decode_cycles(cluster_evidence)
+        confidence_cycles = (
             max(0, int(round(result.confidence.compute_ticks / self.clock.period_ticks)))
             if result.confidence is not None and result.confidence.compute_ticks > 0
             else 0
@@ -155,7 +155,7 @@ class HeliosFpgaCycleModel:
         return StageCycles(
             fetch=fetch,
             compute=compute,
-            confidence=conf_cycles,
+            confidence=confidence_cycles,
             clock=self.clock,
             evidence=self.evidence,
         )
@@ -204,12 +204,14 @@ class CollisionClusteringModel:
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Estimate Zenodo-calibrated CC cycles from per-basis defect weight."""
         del result
-        w_eff = job.defect_weight / self.bases
+        effective_weight = job.defect_weight / self.bases
         compute = max(
             1,
             int(
                 math.ceil(
-                    self.base_cycles + self.linear_coeff * w_eff + self.quad_coeff * (w_eff**2)
+                    self.base_cycles
+                    + self.linear_coeff * effective_weight
+                    + self.quad_coeff * (effective_weight**2)
                 )
             ),
         )
@@ -257,29 +259,29 @@ class ChmSramSpillModel:
 
     def spill_ticks(self, state_bytes: int) -> int:
         """Compute off-chip SRAM-spill transfer ticks (DART-Q Eqs. 8-10)."""
-        excess = max(0, state_bytes - self.sram_bytes)
-        if excess == 0:
+        excess_bytes = max(0, state_bytes - self.sram_bytes)
+        if excess_bytes == 0:
             return 0
-        vol_bytes = self.iterations * self.rw_factor * excess
+        volume_bytes = self.iterations * self.rw_factor * excess_bytes
         # offchip_bandwidth_gbps is GB/s (= bytes / ns)
-        spill_ns = vol_bytes / self.offchip_bandwidth_gbps
+        spill_ns = volume_bytes / self.offchip_bandwidth_gbps
         return ns_to_ticks(spill_ns)
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Return compute cycles + off-chip SRAM spill ticks."""
         del result
-        cmp_us = self.base_us + self.alpha_us_per_defect * job.defect_weight
-        cmp_ticks = us_to_ticks(cmp_us)
-        cmp_cycles = max(1, int(round(cmp_ticks / self.clock.period_ticks)))
-        state_b = (
+        compute_us = self.base_us + self.alpha_us_per_defect * job.defect_weight
+        compute_ticks = us_to_ticks(compute_us)
+        compute_cycles = max(1, int(round(compute_ticks / self.clock.period_ticks)))
+        state_bytes = (
             self.state_bytes_fn(job)
             if self.state_bytes_fn is not None
             else job.metadata.get("state_bytes", 0)
         )
-        mem_ticks = self.spill_ticks(int(state_b))
+        memory_spill_ticks = self.spill_ticks(int(state_bytes))
         return StageCycles(
-            compute=cmp_cycles,
-            memory_spill_ticks=mem_ticks,
+            compute=compute_cycles,
+            memory_spill_ticks=memory_spill_ticks,
             overlap_memory=(self.overlap_mode == "max"),
             clock=self.clock,
             evidence=self.evidence,
@@ -332,22 +334,32 @@ class GpuKernelPipeline:
     ) -> StageCycles:
         """Return batch-amortized RX, single dispatch + sublinear decode, and TX cycles."""
         del results
-        b = max(1, len(jobs))
-        jit_ns = max(0.0, self._rng.gauss(0.0, self.jitter_ns)) if self.jitter_ns > 0 else 0.0
-        p = self.clock.period_ticks
-        rx_total = self.rx_us * (1.0 + self.batch_transfer_slope * (b - 1))
-        dec_total = self.decode_us * (1.0 + self.batch_decode_slope * (b - 1))
-        tx_total = self.tx_us * (1.0 + self.batch_transfer_slope * (b - 1))
-        fetch = max(0, int(round(us_to_ticks(rx_total) / p)))
-        comp = max(
-            1,
-            int(round((us_to_ticks(self.dispatch_us + dec_total) + ns_to_ticks(jit_ns)) / p)),
+        batch_size = max(1, len(jobs))
+        jitter_sample_ns = (
+            max(0.0, self._rng.gauss(0.0, self.jitter_ns)) if self.jitter_ns > 0 else 0.0
         )
-        wb = max(0, int(round(us_to_ticks(tx_total) / p)))
+        period_ticks = self.clock.period_ticks
+        rx_total_us = self.rx_us * (1.0 + self.batch_transfer_slope * (batch_size - 1))
+        decode_total_us = self.decode_us * (1.0 + self.batch_decode_slope * (batch_size - 1))
+        tx_total_us = self.tx_us * (1.0 + self.batch_transfer_slope * (batch_size - 1))
+        fetch_cycles = max(0, int(round(us_to_ticks(rx_total_us) / period_ticks)))
+        compute_cycles = max(
+            1,
+            int(
+                round(
+                    (
+                        us_to_ticks(self.dispatch_us + decode_total_us)
+                        + ns_to_ticks(jitter_sample_ns)
+                    )
+                    / period_ticks
+                )
+            ),
+        )
+        writeback_cycles = max(0, int(round(us_to_ticks(tx_total_us) / period_ticks)))
         return StageCycles(
-            fetch=fetch,
-            compute=comp,
-            writeback=wb,
+            fetch=fetch_cycles,
+            compute=compute_cycles,
+            writeback=writeback_cycles,
             clock=self.clock,
             evidence=self.evidence,
         )
@@ -372,8 +384,8 @@ class LookupTableTiming:
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Look up measured latency by (num_rounds, defect_weight)."""
         del result
-        ns = self.table_ns.get((job.num_rounds, job.defect_weight), self.default_ns)
-        cycles = max(1, int(round(ns_to_ticks(ns) / self.clock.period_ticks)))
+        latency_ns = self.table_ns.get((job.num_rounds, job.defect_weight), self.default_ns)
+        cycles = max(1, int(round(ns_to_ticks(latency_ns) / self.clock.period_ticks)))
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
 
 
@@ -418,15 +430,15 @@ class MeasuredHostTiming:
         self.last_wall_ns = 0.0
         self.samples_ns.clear()
 
-    def time_call(self, fn: Callable[[], DecodeResult]) -> DecodeResult:
-        """Invoke `fn`, record both thread CPU ns and wall-clock ns, and return result."""
-        t0_wall = time.perf_counter_ns()
-        t0_cpu = time.thread_time_ns()
-        res = fn()
-        t1_cpu = time.thread_time_ns()
-        t1_wall = time.perf_counter_ns()
-        self.last_thread_cputime_ns = float(max(0, t1_cpu - t0_cpu))
-        self.last_wall_ns = float(max(0, t1_wall - t0_wall))
+    def time_call(self, callback: Callable[[], DecodeResult]) -> DecodeResult:
+        """Invoke `callback`, record both thread CPU ns and wall-clock ns, and return result."""
+        wall_start_ns = time.perf_counter_ns()
+        cpu_start_ns = time.thread_time_ns()
+        result = callback()
+        cpu_end_ns = time.thread_time_ns()
+        wall_end_ns = time.perf_counter_ns()
+        self.last_thread_cputime_ns = float(max(0, cpu_end_ns - cpu_start_ns))
+        self.last_wall_ns = float(max(0, wall_end_ns - wall_start_ns))
         self._last_ns = (
             self.last_thread_cputime_ns
             if self.clock_mode == "thread_cputime"
@@ -434,7 +446,7 @@ class MeasuredHostTiming:
         )
         if self.record_samples:
             self.samples_ns.append((self.last_thread_cputime_ns, self.last_wall_ns))
-        return res
+        return result
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Convert the last measured host call duration into clock cycles."""
@@ -474,14 +486,16 @@ class EmpiricalDistributionTiming:
         if not distributions_us and default_us is None:
             raise ValueError("distributions_us must be non-empty when default_us is None")
         validated: dict[Any, np.ndarray] = {}
-        for k, vals in distributions_us.items():
-            arr = np.asarray(vals, dtype=np.float64).ravel()
-            if arr.size == 0:
-                raise ValueError(f"empirical distribution for key {k!r} must be non-empty")
-            if not bool(np.all(np.isfinite(arr))) or bool(np.any(arr < 0.0)):
-                raise ValueError(f"empirical distribution for key {k!r} contains invalid values")
-            arr.setflags(write=False)
-            validated[k] = arr
+        for strata_key, sample_values in distributions_us.items():
+            sample_array = np.asarray(sample_values, dtype=np.float64).ravel()
+            if sample_array.size == 0:
+                raise ValueError(f"empirical distribution for key {strata_key!r} must be non-empty")
+            if not bool(np.all(np.isfinite(sample_array))) or bool(np.any(sample_array < 0.0)):
+                raise ValueError(
+                    f"empirical distribution for key {strata_key!r} contains invalid values"
+                )
+            sample_array.setflags(write=False)
+            validated[strata_key] = sample_array
         self._distributions = validated
         self.key_fn = key_fn
         self.default_us = default_us
@@ -513,28 +527,28 @@ class EmpiricalDistributionTiming:
         if "timing_key" in job.metadata:
             return job.metadata["timing_key"]
         if "geometry" in job.metadata:
-            esc = bool(result.escalated or job.metadata.get("escalated", False))
-            return (job.metadata["geometry"], esc)
+            is_escalated = bool(result.escalated or job.metadata.get("escalated", False))
+            return (job.metadata["geometry"], is_escalated)
         return (job.num_rounds, bool(result.escalated))
 
     def sample_us(self, key: Any) -> float:
         """Draw one scaled empirical latency sample in microseconds for `key`."""
-        arr = self._distributions.get(key)
-        if arr is None:
+        sample_array = self._distributions.get(key)
+        if sample_array is None:
             if self.default_us is not None:
                 return self.default_us * self.scale
             raise KeyError(
                 f"EmpiricalDistributionTiming: no empirical samples for key {key!r}; "
                 f"available keys: {sorted(self._distributions, key=repr)}"
             )
-        idx = int(self._rng.integers(0, arr.size))
-        return float(arr[idx]) * self.scale
+        sample_index = int(self._rng.integers(0, sample_array.size))
+        return float(sample_array[sample_index]) * self.scale
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Draw one empirical latency sample for `(job, result)` and return `StageCycles`."""
         key = self._resolve_key(job, result)
-        us = self.sample_us(key)
-        cycles = max(0, int(round(us_to_ticks(us) / self.clock.period_ticks)))
+        sample_us = self.sample_us(key)
+        cycles = max(0, int(round(us_to_ticks(sample_us) / self.clock.period_ticks)))
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)
 
 
@@ -587,23 +601,23 @@ class DetectionEventTime:
         }
         if distance not in table:
             raise ValueError(f"No EPYC 9654 preset for distance={distance!r}; have {sorted(table)}")
-        b, c, e = table[distance]
+        intercept_us, coefficient_us, exponent = table[distance]
         return cls(
-            intercept_us=b,
-            coefficient_us=c,
-            exponent=e,
+            intercept_us=intercept_us,
+            coefficient_us=coefficient_us,
+            exponent=exponent,
             scale=1.0,
             source=f"EPYC 9654 PyMatching 2.4 correlated (d={distance})",
         )
 
     def latency_us(self, events: int) -> float:
         """Return model latency in microseconds for `events` detection events."""
-        n = max(0, int(events))
-        return self.scale * (self.intercept_us + self.coefficient_us * (n**self.exponent))
+        event_count = max(0, int(events))
+        return self.scale * (self.intercept_us + self.coefficient_us * (event_count**self.exponent))
 
     def estimate(self, job: DecodeJob, result: DecodeResult) -> StageCycles:
         """Price `job` from its syndrome defect weight (`events`)."""
         del result
-        us = self.latency_us(job.defect_weight)
-        cycles = max(0, int(round(us_to_ticks(us) / self.clock.period_ticks)))
+        sample_us = self.latency_us(job.defect_weight)
+        cycles = max(0, int(round(us_to_ticks(sample_us) / self.clock.period_ticks)))
         return StageCycles(compute=cycles, clock=self.clock, evidence=self.evidence)

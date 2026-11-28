@@ -39,10 +39,10 @@ class _ModelLruCache:
 
     def get(self, model: WindowErrorModel) -> Any | None:
         key = model.content_digest()
-        val = self._store.get(key)
-        if val is not None:
+        cached_value = self._store.get(key)
+        if cached_value is not None:
             self._store.move_to_end(key)
-        return val
+        return cached_value
 
     def put(self, model: WindowErrorModel, value: Any) -> None:
         key = model.content_digest()
@@ -56,7 +56,7 @@ def _owned_flips(model: WindowErrorModel, selected: np.ndarray) -> tuple[int, ..
     if model.observable_count == 0:
         return ()
     flips = (model.owned_observable_matrix @ selected) % 2
-    return tuple(int(x) for x in flips)
+    return tuple(int(bit) for bit in flips)
 
 
 class UnionFindDecoder:
@@ -77,12 +77,13 @@ class UnionFindDecoder:
             raise ValueError("UnionFindDecoder requires job.window_model")
         overlay = job.weight_overlay
         if job.prior_weights is not None:
-            pw = np.asarray(job.prior_weights, dtype=np.float64)
+            prior_weights = np.asarray(job.prior_weights, dtype=np.float64)
             overrides = tuple(
-                (int(i), max(0.0, float(pw[i]))) for i in range(min(pw.size, model.fault_count))
+                (int(index), max(0.0, float(prior_weights[index])))
+                for index in range(min(prior_weights.size, model.fault_count))
             )
             overlay = EdgeWeightOverlay(edge_weight_overrides=overrides)
-        selected, evidence, c_conv = decode_union_find_checked(
+        selected, evidence, c_converged = decode_union_find_checked(
             model,
             job.syndrome,
             weight_step=self.weight_step,
@@ -90,12 +91,12 @@ class UnionFindDecoder:
             uniform_weights=self.uniform_weights and job.prior_weights is None,
             check_residual=bool(model.is_graphlike),
         )
-        if c_conv is None:
-            syn_u8 = np.asarray(job.syndrome, dtype=np.uint8)
-            residual = (syn_u8 ^ ((model.check_matrix @ selected) % 2)) & 1
+        if c_converged is None:
+            syndrome_uint8 = np.asarray(job.syndrome, dtype=np.uint8)
+            residual = (syndrome_uint8 ^ ((model.check_matrix @ selected) % 2)) & 1
             converged = not bool(residual.any())
         else:
-            converged = c_conv
+            converged = c_converged
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -124,9 +125,9 @@ class PyMatchingDecoder:
     def _compile(
         self, model: WindowErrorModel, weights: np.ndarray
     ) -> tuple[Any, Any | None, np.ndarray]:
-        pm = importlib.import_module("pymatching")
+        pymatching_module = importlib.import_module("pymatching")
         check = model.check_matrix.copy()
-        plain = pm.Matching.from_check_matrix(
+        plain = pymatching_module.Matching.from_check_matrix(
             check,
             weights=weights,
             error_probabilities=model.priors,
@@ -136,14 +137,14 @@ class PyMatchingDecoder:
         forced = None
         owned_row = model.owned_observable_row(0)
         if model.observable_count == 1 and owned_row.any():
-            col_w = np.asarray(check.sum(axis=0)).ravel()
-            if int((col_w + owned_row).max(initial=0)) <= 2:
-                ext_check = scipy.sparse.vstack(
+            column_weights = np.asarray(check.sum(axis=0)).ravel()
+            if int((column_weights + owned_row).max(initial=0)) <= 2:
+                extended_check = scipy.sparse.vstack(
                     [check, scipy.sparse.csc_matrix(owned_row.reshape(1, -1))],
                     format="csc",
                 )
-                forced = pm.Matching.from_check_matrix(
-                    ext_check,
+                forced = pymatching_module.Matching.from_check_matrix(
+                    extended_check,
                     weights=weights,
                     error_probabilities=model.priors,
                     merge_strategy="smallest-weight",
@@ -160,9 +161,9 @@ class PyMatchingDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("PyMatchingDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
-        use_custom_w = job.weight_overlay is not None or job.prior_weights is not None
-        if use_custom_w:
+        syndrome = np.asarray(job.syndrome, dtype=np.uint8)
+        use_custom_weights = job.weight_overlay is not None or job.prior_weights is not None
+        if use_custom_weights:
             weights = (
                 np.asarray(job.prior_weights, dtype=np.float64)
                 if job.prior_weights is not None
@@ -178,14 +179,14 @@ class PyMatchingDecoder:
 
         if job.forced_logical_class is not None:
             if forced is None:
-                selected = plain.decode(syn)
+                selected = plain.decode(syndrome)
                 return DecodeResult(
                     logical_flips=_owned_flips(model, selected),
                     physical_edges=selected,
                     forced_class_weight=None,
                 )
             pinned = np.concatenate(
-                [syn, np.array([int(job.forced_logical_class)], dtype=np.uint8)]
+                [syndrome, np.array([int(job.forced_logical_class)], dtype=np.uint8)]
             )
             try:
                 selected, weight = forced.decode(pinned, return_weight=True)
@@ -203,7 +204,7 @@ class PyMatchingDecoder:
                 )
 
         try:
-            selected, weight = plain.decode(syn, return_weight=True)
+            selected, weight = plain.decode(syndrome, return_weight=True)
             return DecodeResult(
                 logical_flips=_owned_flips(model, selected),
                 physical_edges=selected,
@@ -250,9 +251,9 @@ class CorrelatedPyMatchingDecoder:
         *,
         weights_override: np.ndarray | None = None,
     ) -> Any:
-        pm = importlib.import_module("pymatching")
+        pymatching_module = importlib.import_module("pymatching")
         dem = model.to_correlated_dem(weights_override=weights_override)
-        return pm.Matching.from_detector_error_model(dem, enable_correlations=True)
+        return pymatching_module.Matching.from_detector_error_model(dem, enable_correlations=True)
 
     def _compile_seam(
         self,
@@ -260,9 +261,11 @@ class CorrelatedPyMatchingDecoder:
         *,
         weights_override: np.ndarray | None = None,
     ) -> tuple[Any, tuple[int, ...], tuple[int, ...]]:
-        pm = importlib.import_module("pymatching")
+        pymatching_module = importlib.import_module("pymatching")
         dem, left_ids, right_ids = model.to_correlated_seam_dem(weights_override=weights_override)
-        matcher = pm.Matching.from_detector_error_model(dem, enable_correlations=True)
+        matcher = pymatching_module.Matching.from_detector_error_model(
+            dem, enable_correlations=True
+        )
         return matcher, left_ids, right_ids
 
     def decode(self, job: DecodeJob) -> DecodeResult:
@@ -285,20 +288,22 @@ class CorrelatedPyMatchingDecoder:
         if job.forced_logical_class is not None:
             return self._forced_fallback.decode(job)
 
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        syndrome = np.asarray(job.syndrome, dtype=np.uint8)
         has_overlay = job.weight_overlay is not None and bool(
             job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
         )
-        use_custom_w = job.prior_weights is not None or has_overlay
+        use_custom_weights = job.prior_weights is not None or has_overlay
 
         if self.seam_observable_mode:
-            if use_custom_w:
-                eff_w = (
+            if use_custom_weights:
+                effective_weights = (
                     np.asarray(job.prior_weights, dtype=np.float64)
                     if job.prior_weights is not None
                     else model.apply_overlay(job.weight_overlay)
                 )
-                matcher, left_ids, right_ids = self._compile_seam(model, weights_override=eff_w)
+                matcher, left_ids, right_ids = self._compile_seam(
+                    model, weights_override=effective_weights
+                )
             else:
                 cached_seam = self._cache.get(model)
                 if cached_seam is None:
@@ -306,7 +311,9 @@ class CorrelatedPyMatchingDecoder:
                     self._cache.put(model, cached_seam)
                 matcher, left_ids, right_ids = cached_seam
             try:
-                pred, weight = matcher.decode(syn, return_weight=True, enable_correlations=True)
+                prediction, weight = matcher.decode(
+                    syndrome, return_weight=True, enable_correlations=True
+                )
             except ValueError:
                 return DecodeResult(
                     logical_flips=tuple(0 for _ in range(model.observable_count)),
@@ -314,20 +321,25 @@ class CorrelatedPyMatchingDecoder:
                     converged=False,
                     seam_flips={"left": frozenset(), "right": frozenset()},
                 )
-            n_obs = model.observable_count
-            pred_arr = np.asarray(pred, dtype=np.uint8).ravel()
-            flips = tuple(int(pred_arr[i]) & 1 if i < pred_arr.size else 0 for i in range(n_obs))
-            r_len = len(right_ids)
-            right_set = frozenset(
-                right_ids[j]
-                for j in range(r_len)
-                if (n_obs + j) < pred_arr.size and (int(pred_arr[n_obs + j]) & 1)
+            observable_count = model.observable_count
+            prediction_array = np.asarray(prediction, dtype=np.uint8).ravel()
+            flips = tuple(
+                int(prediction_array[index]) & 1 if index < prediction_array.size else 0
+                for index in range(observable_count)
             )
-            l_off = n_obs + r_len
+            right_count = len(right_ids)
+            right_set = frozenset(
+                right_ids[offset]
+                for offset in range(right_count)
+                if (observable_count + offset) < prediction_array.size
+                and (int(prediction_array[observable_count + offset]) & 1)
+            )
+            left_offset = observable_count + right_count
             left_set = frozenset(
-                left_ids[j]
-                for j in range(len(left_ids))
-                if (l_off + j) < pred_arr.size and (int(pred_arr[l_off + j]) & 1)
+                left_ids[offset]
+                for offset in range(len(left_ids))
+                if (left_offset + offset) < prediction_array.size
+                and (int(prediction_array[left_offset + offset]) & 1)
             )
             return DecodeResult(
                 logical_flips=flips,
@@ -336,13 +348,13 @@ class CorrelatedPyMatchingDecoder:
                 forced_class_weight=float(weight),
                 seam_flips={"left": left_set, "right": right_set},
             )
-        eff_w = (
+        effective_weights = (
             np.asarray(job.prior_weights, dtype=np.float64)
             if job.prior_weights is not None
             else model.apply_overlay(job.weight_overlay)
         )
-        if use_custom_w:
-            matcher = self._compile(model, weights_override=eff_w)
+        if use_custom_weights:
+            matcher = self._compile(model, weights_override=effective_weights)
         else:
             matcher = self._cache.get(model)
             if matcher is None:
@@ -350,7 +362,7 @@ class CorrelatedPyMatchingDecoder:
                 self._cache.put(model, matcher)
 
         try:
-            pred = matcher.decode(syn, enable_correlations=True)
+            prediction = matcher.decode(syndrome, enable_correlations=True)
         except ValueError:
             return DecodeResult(
                 logical_flips=tuple(0 for _ in range(model.observable_count)),
@@ -358,9 +370,13 @@ class CorrelatedPyMatchingDecoder:
                 converged=False,
             )
         selected = np.zeros(model.fault_count, dtype=np.uint8)
-        n_copy = min(len(pred), model.fault_count)
-        selected[:n_copy] = np.asarray(pred[:n_copy], dtype=np.uint8)
-        weight = float(np.dot(selected, eff_w)) if eff_w.size == selected.size else 0.0
+        copy_count = min(len(prediction), model.fault_count)
+        selected[:copy_count] = np.asarray(prediction[:copy_count], dtype=np.uint8)
+        weight = (
+            float(np.dot(selected, effective_weights))
+            if effective_weights.size == selected.size
+            else 0.0
+        )
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -372,22 +388,22 @@ class CorrelatedPyMatchingDecoder:
 def _effective_channel_probs(model: WindowErrorModel, job: DecodeJob) -> np.ndarray | None:
     """Convert job.prior_weights or job.weight_overlay into channel probabilities."""
     if job.prior_weights is not None:
-        w = np.clip(np.asarray(job.prior_weights, dtype=np.float64), -30.0, 30.0)
-        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 1.0 - 1e-12)
+        clamped_weights = np.clip(np.asarray(job.prior_weights, dtype=np.float64), -30.0, 30.0)
+        return np.clip(1.0 / (1.0 + np.exp(clamped_weights)), 1e-12, 1.0 - 1e-12)
     if job.weight_overlay is not None and (
         job.weight_overlay.zero_weight_edges or job.weight_overlay.edge_weight_overrides
     ):
-        w = np.clip(model.apply_overlay(job.weight_overlay), -30.0, 30.0)
-        return np.clip(1.0 / (1.0 + np.exp(w)), 1e-12, 1.0 - 1e-12)
+        clamped_weights = np.clip(model.apply_overlay(job.weight_overlay), -30.0, 30.0)
+        return np.clip(1.0 / (1.0 + np.exp(clamped_weights)), 1e-12, 1.0 - 1e-12)
     return None
 
 
-def _empty_window_result(model: WindowErrorModel, syn: np.ndarray) -> DecodeResult:
+def _empty_window_result(model: WindowErrorModel, syndrome: np.ndarray) -> DecodeResult:
     """Return trivial DecodeResult for empty (0-detector or 0-fault) window models."""
     return DecodeResult(
         logical_flips=tuple(0 for _ in range(model.observable_count)),
         physical_edges=np.zeros(model.fault_count, dtype=np.uint8),
-        converged=not bool(syn.any()),
+        converged=not bool(syndrome.any()),
     )
 
 
@@ -411,22 +427,22 @@ class _LdpcBpDecoderBase:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError(f"{type(self).__name__} requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        syndrome = np.asarray(job.syndrome, dtype=np.uint8)
         if model.detector_count == 0 or model.fault_count == 0:
-            return _empty_window_result(model, syn)
+            return _empty_window_result(model, syndrome)
         custom_probs = _effective_channel_probs(model, job)
         if custom_probs is not None:
-            dec = self._build(model, custom_probs.tolist())
+            decoder = self._build(model, custom_probs.tolist())
         else:
-            dec = self._cache.get(model)
-            if dec is None:
+            decoder = self._cache.get(model)
+            if decoder is None:
                 safe_priors = np.clip(model.priors, 1e-12, 1.0 - 1e-12).tolist()
-                dec = self._build(model, safe_priors)
-                self._cache.put(model, dec)
-        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
-        # In `ldpc >= 2`, `dec.converge` reflects BP-only convergence BEFORE OSD/LSD.
+                decoder = self._build(model, safe_priors)
+                self._cache.put(model, decoder)
+        selected = np.asarray(decoder.decode(syndrome), dtype=np.uint8)
+        # In `ldpc >= 2`, `decoder.converge` reflects BP-only convergence BEFORE OSD/LSD.
         # Verify actual syndrome satisfaction H @ e == s (mod 2).
-        residual = (syn ^ ((model.check_matrix @ selected) % 2)) & 1
+        residual = (syndrome ^ ((model.check_matrix @ selected) % 2)) & 1
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -455,12 +471,12 @@ class BPOSDDecoder(_LdpcBpDecoderBase):
 
     def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
         try:
-            ldpc_mod = importlib.import_module("ldpc.bposd_decoder")
+            ldpc_module = importlib.import_module("ldpc.bposd_decoder")
         except ImportError as exc:
             raise ImportError(
                 "BPOSDDecoder requires optional `ldpc>=2.0` (`pip install '.[ldpc]'`)"
             ) from exc
-        return ldpc_mod.BpOsdDecoder(
+        return ldpc_module.BpOsdDecoder(
             model.check_matrix,
             error_channel=error_channel,
             max_iter=self.max_iter,
@@ -495,12 +511,12 @@ class BPLSDDecoder(_LdpcBpDecoderBase):
 
     def _build(self, model: WindowErrorModel, error_channel: list[float]) -> Any:
         try:
-            ldpc_mod = importlib.import_module("ldpc.bplsd_decoder")
+            ldpc_module = importlib.import_module("ldpc.bplsd_decoder")
         except ImportError as exc:
             raise ImportError(
                 "BPLSDDecoder requires optional `ldpc>=2.0` (`pip install '.[ldpc]'`)"
             ) from exc
-        return ldpc_mod.BpLsdDecoder(
+        return ldpc_module.BpLsdDecoder(
             model.check_matrix,
             error_channel=error_channel,
             max_iter=self.max_iter,
@@ -526,31 +542,31 @@ class BeliefMatchingDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("BeliefMatchingDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8)
+        syndrome = np.asarray(job.syndrome, dtype=np.uint8)
         if model.detector_count == 0 or model.fault_count == 0:
-            return _empty_window_result(model, syn)
+            return _empty_window_result(model, syndrome)
         custom_probs = _effective_channel_probs(model, job)
         if custom_probs is not None:
-            bp_mod = importlib.import_module("ldpc.bp_decoder")
-            bp = bp_mod.BpDecoder(
+            bp_module = importlib.import_module("ldpc.bp_decoder")
+            bp_decoder = bp_module.BpDecoder(
                 model.check_matrix,
                 error_channel=custom_probs.tolist(),
                 max_iter=self.max_bp_iters,
                 bp_method="minimum_sum",
             )
         else:
-            bp = self._bp_cache.get(model)
-            if bp is None:
-                bp_mod = importlib.import_module("ldpc.bp_decoder")
-                bp = bp_mod.BpDecoder(
+            bp_decoder = self._bp_cache.get(model)
+            if bp_decoder is None:
+                bp_module = importlib.import_module("ldpc.bp_decoder")
+                bp_decoder = bp_module.BpDecoder(
                     model.check_matrix,
                     error_channel=np.clip(model.priors, 1e-12, 1.0 - 1e-12).tolist(),
                     max_iter=self.max_bp_iters,
                     bp_method="minimum_sum",
                 )
-                self._bp_cache.put(model, bp)
-        selected = np.asarray(bp.decode(syn), dtype=np.uint8)
-        if bool(getattr(bp, "converge", False)):
+                self._bp_cache.put(model, bp_decoder)
+        selected = np.asarray(bp_decoder.decode(syndrome), dtype=np.uint8)
+        if bool(getattr(bp_decoder, "converge", False)):
             return DecodeResult(
                 logical_flips=_owned_flips(model, selected),
                 physical_edges=selected,
@@ -563,16 +579,16 @@ class BeliefMatchingDecoder:
                 physical_edges=selected,
                 converged=False,
             )
-        llrs = np.asarray(getattr(bp, "log_prob_ratios", model.weights), dtype=np.float64)
+        llrs = np.asarray(getattr(bp_decoder, "log_prob_ratios", model.weights), dtype=np.float64)
         # Preserve negative LLRs (p > 0.5 posterior beliefs) supported natively by PyMatching
-        steered_w = np.clip(llrs, -100.0, 100.0)
+        steered_weights = np.clip(llrs, -100.0, 100.0)
         steered_job = DecodeJob(
             stream_id=job.stream_id,
             window_id=job.window_id,
-            syndrome=syn,
+            syndrome=syndrome,
             num_rounds=job.num_rounds,
             window_model=model,
-            prior_weights=steered_w,
+            prior_weights=steered_weights,
             forced_logical_class=job.forced_logical_class,
         )
         return self._mwpm.decode(steered_job)
@@ -588,8 +604,10 @@ class RelayBPDecoder:
         self.num_sets = num_sets
         self._cache = _ModelLruCache()
 
-    def _build_decoder(self, rb: Any, model: WindowErrorModel, priors: np.ndarray) -> Any:
-        return rb.RelayDecoderF64(
+    def _build_decoder(
+        self, relay_bp_module: Any, model: WindowErrorModel, priors: np.ndarray
+    ) -> Any:
+        return relay_bp_module.RelayDecoderF64(
             model.check_matrix.tocsr(),
             error_priors=np.clip(priors, 1e-12, 0.5),
             pre_iter=self.pre_iter,
@@ -599,7 +617,7 @@ class RelayBPDecoder:
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using optional `relay_bp` package with LRU caching and convergence check."""
         try:
-            rb = importlib.import_module("relay_bp")
+            relay_bp_module = importlib.import_module("relay_bp")
         except ImportError as exc:
             raise ImportError(
                 "RelayBPDecoder requires optional `relay-bp` (`pip install '.[bb-decoders]'`)"
@@ -607,20 +625,20 @@ class RelayBPDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("RelayBPDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=np.uint8) & np.uint8(1)
+        syndrome = np.asarray(job.syndrome, dtype=np.uint8) & np.uint8(1)
         if model.detector_count == 0 or model.fault_count == 0:
-            return _empty_window_result(model, syn)
+            return _empty_window_result(model, syndrome)
         custom_probs = _effective_channel_probs(model, job)
         if custom_probs is not None:
-            dec = self._build_decoder(rb, model, custom_probs)
+            decoder = self._build_decoder(relay_bp_module, model, custom_probs)
         else:
-            dec = self._cache.get(model)
-            if dec is None:
-                dec = self._build_decoder(rb, model, model.priors)
-                self._cache.put(model, dec)
-        selected = np.asarray(dec.decode(syn), dtype=np.uint8)
+            decoder = self._cache.get(model)
+            if decoder is None:
+                decoder = self._build_decoder(relay_bp_module, model, model.priors)
+                self._cache.put(model, decoder)
+        selected = np.asarray(decoder.decode(syndrome), dtype=np.uint8)
         residual = (model.check_matrix @ selected) % 2
-        converged = bool(np.array_equal(residual, syn))
+        converged = bool(np.array_equal(residual, syndrome))
         return DecodeResult(
             logical_flips=_owned_flips(model, selected),
             physical_edges=selected,
@@ -641,23 +659,31 @@ class TesseractDecoder:
     def _compile_dem(self, model: WindowErrorModel, priors: np.ndarray | None = None) -> Any:
         import stim
 
-        p_arr = model.priors if priors is None else priors
+        prior_array = model.priors if priors is None else priors
         dem = stim.DetectorErrorModel()
-        h = model.check_matrix.tocsc()
-        for col in range(model.fault_count):
-            dets = h.indices[h.indptr[col] : h.indptr[col + 1]]
-            obs = np.flatnonzero(model.owned_observable_matrix[:, col])
-            targets = [stim.target_relative_detector_id(int(d)) for d in dets]
-            targets.extend(stim.target_logical_observable_id(int(o)) for o in obs)
+        check_csc = model.check_matrix.tocsc()
+        for column in range(model.fault_count):
+            detector_indices = check_csc.indices[
+                check_csc.indptr[column] : check_csc.indptr[column + 1]
+            ]
+            observable_indices = np.flatnonzero(model.owned_observable_matrix[:, column])
+            targets = [
+                stim.target_relative_detector_id(int(detector_id))
+                for detector_id in detector_indices
+            ]
+            targets.extend(
+                stim.target_logical_observable_id(int(observable_id))
+                for observable_id in observable_indices
+            )
             if targets:
-                p_val = min(max(float(p_arr[col]), 1e-12), 0.499999)
-                dem.append("error", p_val, targets)
+                probability = min(max(float(prior_array[column]), 1e-12), 0.499999)
+                dem.append("error", probability, targets)
         return dem
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Decode using optional `tesseract_decoder` package."""
         try:
-            td = importlib.import_module("tesseract_decoder.tesseract")
+            tesseract_module = importlib.import_module("tesseract_decoder.tesseract")
         except ImportError as exc:
             raise ImportError(
                 "TesseractDecoder requires optional `tesseract-decoder` "
@@ -666,35 +692,38 @@ class TesseractDecoder:
         model: WindowErrorModel | None = job.window_model
         if model is None:
             raise ValueError("TesseractDecoder requires job.window_model")
-        syn = np.asarray(job.syndrome, dtype=bool)
+        syndrome = np.asarray(job.syndrome, dtype=bool)
         if model.detector_count == 0 or model.fault_count == 0:
-            return _empty_window_result(model, syn)
+            return _empty_window_result(model, syndrome)
         custom_probs = _effective_channel_probs(model, job)
         if custom_probs is not None:
-            cfg = td.TesseractConfig(
+            config = tesseract_module.TesseractConfig(
                 dem=self._compile_dem(model, custom_probs),
                 det_beam=self.det_beam,
                 pqlimit=self.pqlimit,
             )
-            dec = cfg.compile_decoder()
+            decoder = config.compile_decoder()
         else:
-            dec = self._cache.get(model)
-            if dec is None:
-                cfg = td.TesseractConfig(
+            decoder = self._cache.get(model)
+            if decoder is None:
+                config = tesseract_module.TesseractConfig(
                     dem=self._compile_dem(model),
                     det_beam=self.det_beam,
                     pqlimit=self.pqlimit,
                 )
-                dec = cfg.compile_decoder()
-                self._cache.put(model, dec)
-        raw = dec.decode(syn)
-        if isinstance(raw, (int, np.integer)):
-            pred_mask = int(raw)
-            flips = tuple((pred_mask >> i) & 1 for i in range(model.observable_count))
-        else:
-            arr = np.asarray(raw, dtype=np.uint8).ravel()
+                decoder = config.compile_decoder()
+                self._cache.put(model, decoder)
+        raw_output = decoder.decode(syndrome)
+        if isinstance(raw_output, (int, np.integer)):
+            prediction_mask = int(raw_output)
             flips = tuple(
-                int(arr[i]) & 1 if i < arr.size else 0 for i in range(model.observable_count)
+                (prediction_mask >> bit_index) & 1 for bit_index in range(model.observable_count)
+            )
+        else:
+            raw_array = np.asarray(raw_output, dtype=np.uint8).ravel()
+            flips = tuple(
+                int(raw_array[bit_index]) & 1 if bit_index < raw_array.size else 0
+                for bit_index in range(model.observable_count)
             )
         return DecodeResult(logical_flips=flips, converged=True)
 
@@ -717,7 +746,9 @@ class ReplayDecoder:
     @property
     def unused_keys(self) -> tuple[tuple[Any, int], ...]:
         """Record keys never queried during replay."""
-        return tuple(k for k in self._records if k not in self._used_keys)
+        return tuple(
+            record_key for record_key in self._records if record_key not in self._used_keys
+        )
 
     @property
     def unused_row_count(self) -> int:
@@ -770,66 +801,71 @@ class PipelineDecoder:
         current_job = job
         total_flips: list[int] | None = None
         total_ticks = 0
-        last_res: DecodeResult | None = None
+        last_result: DecodeResult | None = None
 
-        for idx, stage in enumerate(self.stages):
-            res = stage.decode(current_job)
-            last_res = res
-            total_ticks += res.service_ticks
-            is_last = idx + 1 >= len(self.stages)
-            solved = res.converged and not res.escalated
-            passed_residual = res.residual_syndrome is not None and not np.array_equal(
-                res.residual_syndrome, current_job.syndrome
+        for stage_index, stage in enumerate(self.stages):
+            stage_result = stage.decode(current_job)
+            last_result = stage_result
+            total_ticks += stage_result.service_ticks
+            is_last = stage_index + 1 >= len(self.stages)
+            solved = stage_result.converged and not stage_result.escalated
+            passed_residual = stage_result.residual_syndrome is not None and not np.array_equal(
+                stage_result.residual_syndrome, current_job.syndrome
             )
-            # Only accumulate flips when stage solved, is final, or emitted a true residual!
+            # Only accumulate flips when stage solved, is final, or emitted a true residual.
             # On a failed non-residual fallback, discard stage's failed guess so downstream
             # re-decodes the unmodified syndrome cleanly without corrupting parity.
-            if res.logical_flips and (solved or is_last or passed_residual):
+            if stage_result.logical_flips and (solved or is_last or passed_residual):
                 if total_flips is None:
-                    total_flips = list(res.logical_flips)
+                    total_flips = list(stage_result.logical_flips)
                 else:
                     total_flips = [
-                        (a ^ b) for a, b in zip(total_flips, res.logical_flips, strict=True)
+                        (accumulated_bit ^ stage_bit)
+                        for accumulated_bit, stage_bit in zip(
+                            total_flips, stage_result.logical_flips, strict=True
+                        )
                     ]
             if solved:
                 return DecodeResult(
                     logical_flips=tuple(total_flips or ()),
-                    physical_edges=res.physical_edges,
+                    physical_edges=stage_result.physical_edges,
                     converged=True,
-                    confidence=res.confidence,
-                    cluster_evidence=res.cluster_evidence,
+                    confidence=stage_result.confidence,
+                    cluster_evidence=stage_result.cluster_evidence,
                     service_ticks=total_ticks,
-                    tier_name=res.tier_name,
-                    seam_flips=res.seam_flips,
-                    metadata=res.metadata,
+                    tier_name=stage_result.tier_name,
+                    seam_flips=stage_result.seam_flips,
+                    metadata=stage_result.metadata,
                 )
             if not is_last:
                 total_ticks += self.transfer_ticks
-                next_syn = res.residual_syndrome if passed_residual else current_job.syndrome
+                next_syndrome = (
+                    stage_result.residual_syndrome if passed_residual else current_job.syndrome
+                )
                 current_job = DecodeJob(
                     stream_id=current_job.stream_id,
                     window_id=current_job.window_id,
-                    syndrome=next_syn,
+                    syndrome=next_syndrome,
                     num_rounds=current_job.num_rounds,
                     window_model=current_job.window_model,
                     prior_weights=(
-                        res.updated_weights
-                        if res.updated_weights is not None
+                        stage_result.updated_weights
+                        if stage_result.updated_weights is not None
                         else current_job.prior_weights
                     ),
                     weight_overlay=current_job.weight_overlay,
                     forced_logical_class=current_job.forced_logical_class,
                 )
 
-        assert last_res is not None
+        assert last_result is not None
         return DecodeResult(
             logical_flips=tuple(total_flips or ()),
-            physical_edges=last_res.physical_edges,
-            converged=last_res.converged,
-            confidence=last_res.confidence,
+            physical_edges=last_result.physical_edges,
+            converged=last_result.converged,
+            confidence=last_result.confidence,
             service_ticks=total_ticks,
-            seam_flips=last_res.seam_flips,
-            metadata=last_res.metadata,
+            seam_flips=last_result.seam_flips,
+            metadata=last_result.metadata,
         )
 
 
@@ -853,12 +889,12 @@ class NeuralProxyDecoder:
     ) -> None:
         self.latency_ticks = ns_to_ticks(latency_ns)
         self._inner = inner_oracle
-        self._infer_fn = infer_fn
+        self._infer_callback = infer_fn
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Return logical-bit-only prediction with deterministic latency."""
-        if self._infer_fn is not None:
-            flips, score = self._infer_fn(job)
+        if self._infer_callback is not None:
+            flips, score = self._infer_callback(job)
             return DecodeResult(
                 logical_flips=flips,
                 physical_edges=None,
@@ -867,17 +903,18 @@ class NeuralProxyDecoder:
                 service_ticks=self.latency_ticks,
             )
         if self._inner is not None:
-            ref = self._inner.decode(job)
+            reference_result = self._inner.decode(job)
             return DecodeResult(
-                logical_flips=ref.logical_flips,
+                logical_flips=reference_result.logical_flips,
                 physical_edges=None,
-                converged=ref.converged,
-                confidence=ref.confidence or SoftConfidence(score=10.0, method="neural_margin"),
+                converged=reference_result.converged,
+                confidence=reference_result.confidence
+                or SoftConfidence(score=10.0, method="neural_margin"),
                 service_ticks=self.latency_ticks,
             )
-        n_obs = job.window_model.observable_count if job.window_model else 1
+        observable_count = job.window_model.observable_count if job.window_model else 1
         return DecodeResult(
-            logical_flips=tuple(0 for _ in range(n_obs)),
+            logical_flips=tuple(0 for _ in range(observable_count)),
             physical_edges=None,
             converged=True,
             confidence=SoftConfidence(score=10.0, method="neural_margin"),
@@ -885,15 +922,15 @@ class NeuralProxyDecoder:
         )
 
 
-def _member_error_weight(res: DecodeResult, model: WindowErrorModel | None) -> float:
+def _member_error_weight(result: DecodeResult, model: WindowErrorModel | None) -> float:
     """Log-odds weight of a member's selected physical error set (smaller = more likely)."""
-    if not res.converged:
+    if not result.converged:
         return math.inf
-    if res.physical_edges is not None and model is not None:
-        if res.physical_edges.size == model.weights.size:
-            return float(np.dot(res.physical_edges.astype(np.float64), model.weights))
-    if res.forced_class_weight is not None and math.isfinite(res.forced_class_weight):
-        return float(res.forced_class_weight)
+    if result.physical_edges is not None and model is not None:
+        if result.physical_edges.size == model.weights.size:
+            return float(np.dot(result.physical_edges.astype(np.float64), model.weights))
+    if result.forced_class_weight is not None and math.isfinite(result.forced_class_weight):
+        return float(result.forced_class_weight)
     return 0.0
 
 
@@ -908,15 +945,18 @@ class Vote:
         """Return the earliest member matching the majority logical prediction."""
         del model
         counts: dict[tuple[int, ...], int] = {}
-        first_idx: dict[tuple[int, ...], int] = {}
-        for idx, res in enumerate(results):
-            pred = res.logical_flips
-            counts[pred] = counts.get(pred, 0) + 1
-            if pred not in first_idx:
-                first_idx[pred] = idx
-        best_pred = max(counts, key=lambda p: (counts[p], -first_idx[p]))
-        chosen = results[first_idx[best_pred]]
-        max_ticks = max((r.service_ticks for r in results), default=0)
+        first_index_by_prediction: dict[tuple[int, ...], int] = {}
+        for member_index, member_result in enumerate(results):
+            prediction = member_result.logical_flips
+            counts[prediction] = counts.get(prediction, 0) + 1
+            if prediction not in first_index_by_prediction:
+                first_index_by_prediction[prediction] = member_index
+        best_prediction = max(
+            counts,
+            key=lambda prediction: (counts[prediction], -first_index_by_prediction[prediction]),
+        )
+        chosen = results[first_index_by_prediction[best_prediction]]
+        max_ticks = max((member_result.service_ticks for member_result in results), default=0)
         return chosen, max_ticks
 
 
@@ -929,10 +969,12 @@ class MostLikely:
         self, results: Sequence[DecodeResult], model: WindowErrorModel | None
     ) -> tuple[DecodeResult, int]:
         """Return the converged member with minimum log-odds error weight."""
-        weights = [_member_error_weight(r, model) for r in results]
-        best_i = min(range(len(results)), key=lambda i: (weights[i], i))
-        max_ticks = max((r.service_ticks for r in results), default=0)
-        return results[best_i], max_ticks
+        weights = [_member_error_weight(member_result, model) for member_result in results]
+        best_index = min(
+            range(len(results)), key=lambda member_index: (weights[member_index], member_index)
+        )
+        max_ticks = max((member_result.service_ticks for member_result in results), default=0)
+        return results[best_index], max_ticks
 
 
 class SumLikelihood:
@@ -944,19 +986,24 @@ class SumLikelihood:
         self, results: Sequence[DecodeResult], model: WindowErrorModel | None
     ) -> tuple[DecodeResult, int]:
         """Return the most likely member within the highest summed-likelihood class."""
-        weights = [_member_error_weight(r, model) for r in results]
-        finite_w = [w for w in weights if math.isfinite(w)]
-        shift = min(finite_w) if finite_w else 0.0
+        weights = [_member_error_weight(member_result, model) for member_result in results]
+        finite_weights = [weight for weight in weights if math.isfinite(weight)]
+        shift = min(finite_weights) if finite_weights else 0.0
         scores: dict[tuple[int, ...], float] = {}
-        by_pred: dict[tuple[int, ...], list[int]] = {}
-        for idx, (res, w) in enumerate(zip(results, weights, strict=True)):
-            like = math.exp(-(w - shift)) if math.isfinite(w) else 0.0
-            scores[res.logical_flips] = scores.get(res.logical_flips, 0.0) + like
-            by_pred.setdefault(res.logical_flips, []).append(idx)
-        best_pred = max(scores, key=lambda p: scores[p])
-        best_i = min(by_pred[best_pred], key=lambda i: (weights[i], i))
-        max_ticks = max((r.service_ticks for r in results), default=0)
-        return results[best_i], max_ticks
+        indices_by_prediction: dict[tuple[int, ...], list[int]] = {}
+        for member_index, (member_result, weight) in enumerate(zip(results, weights, strict=True)):
+            likelihood = math.exp(-(weight - shift)) if math.isfinite(weight) else 0.0
+            scores[member_result.logical_flips] = (
+                scores.get(member_result.logical_flips, 0.0) + likelihood
+            )
+            indices_by_prediction.setdefault(member_result.logical_flips, []).append(member_index)
+        best_prediction = max(scores, key=lambda prediction: scores[prediction])
+        best_index = min(
+            indices_by_prediction[best_prediction],
+            key=lambda member_index: (weights[member_index], member_index),
+        )
+        max_ticks = max((member_result.service_ticks for member_result in results), default=0)
+        return results[best_index], max_ticks
 
 
 class FirstConverged:
@@ -973,18 +1020,28 @@ class FirstConverged:
         self, results: Sequence[DecodeResult], model: WindowErrorModel | None
     ) -> tuple[DecodeResult, int]:
         """Return the most likely among the earliest `count` converged members."""
-        weights = [_member_error_weight(r, model) for r in results]
-        order = sorted(range(len(results)), key=lambda i: (results[i].service_ticks, i))
-        conv = [i for i in order if results[i].converged]
-        if len(conv) >= self.count:
-            first = conv[: self.count]
-            best_i = min(first, key=lambda i: (weights[i], i))
-            ticks = results[first[-1]].service_ticks
-            return results[best_i], ticks
-        pool = conv if conv else list(range(len(results)))
-        best_i = min(pool, key=lambda i: (weights[i], i))
-        max_ticks = max((r.service_ticks for r in results), default=0)
-        return results[best_i], max_ticks
+        weights = [_member_error_weight(member_result, model) for member_result in results]
+        order = sorted(
+            range(len(results)),
+            key=lambda member_index: (results[member_index].service_ticks, member_index),
+        )
+        converged_indices = [
+            member_index for member_index in order if results[member_index].converged
+        ]
+        if len(converged_indices) >= self.count:
+            earliest_converged = converged_indices[: self.count]
+            best_index = min(
+                earliest_converged,
+                key=lambda member_index: (weights[member_index], member_index),
+            )
+            ticks = results[earliest_converged[-1]].service_ticks
+            return results[best_index], ticks
+        candidate_pool = converged_indices if converged_indices else list(range(len(results)))
+        best_index = min(
+            candidate_pool, key=lambda member_index: (weights[member_index], member_index)
+        )
+        max_ticks = max((member_result.service_ticks for member_result in results), default=0)
+        return results[best_index], max_ticks
 
 
 class EnsembleDecoder:
@@ -1024,38 +1081,38 @@ class EnsembleDecoder:
 
     def decode(self, job: DecodeJob) -> DecodeResult:
         """Run all ensemble members and pool into one consensus-annotated DecodeResult."""
-        results = [dec.decode(job) for dec in self.decoders]
+        results = [decoder.decode(job) for decoder in self.decoders]
         chosen, pooled_ticks = self.pooling.select(results, job.window_model)
 
         # Consensus agreement fraction in [0, 1] for hierarchical escalation
         counts: dict[tuple[int, ...], int] = {}
-        for r in results:
-            counts[r.logical_flips] = counts.get(r.logical_flips, 0) + 1
+        for member_result in results:
+            counts[member_result.logical_flips] = counts.get(member_result.logical_flips, 0) + 1
         majority_count = max(counts.values())
         agreement = majority_count / len(results)
-        conf = SoftConfidence(score=agreement, method="ensemble_agreement")
+        confidence = SoftConfidence(score=agreement, method="ensemble_agreement")
 
         if self.dissent_decoder is not None and agreement < 1.0:
-            dissent_res = self.dissent_decoder.decode(job)
-            total_ticks = max((r.service_ticks for r in results), default=0) + (
-                dissent_res.service_ticks
-            )
+            dissent_result = self.dissent_decoder.decode(job)
+            total_ticks = max(
+                (member_result.service_ticks for member_result in results), default=0
+            ) + (dissent_result.service_ticks)
             return DecodeResult(
-                logical_flips=dissent_res.logical_flips,
-                physical_edges=dissent_res.physical_edges,
-                converged=dissent_res.converged,
-                confidence=conf,
+                logical_flips=dissent_result.logical_flips,
+                physical_edges=dissent_result.physical_edges,
+                converged=dissent_result.converged,
+                confidence=confidence,
                 service_ticks=total_ticks,
-                forced_class_weight=dissent_res.forced_class_weight,
-                seam_flips=dissent_res.seam_flips,
-                metadata=dissent_res.metadata,
+                forced_class_weight=dissent_result.forced_class_weight,
+                seam_flips=dissent_result.seam_flips,
+                metadata=dissent_result.metadata,
             )
 
         return DecodeResult(
             logical_flips=chosen.logical_flips,
             physical_edges=chosen.physical_edges,
             converged=chosen.converged,
-            confidence=conf,
+            confidence=confidence,
             service_ticks=pooled_ticks,
             cluster_evidence=chosen.cluster_evidence,
             forced_class_weight=chosen.forced_class_weight,

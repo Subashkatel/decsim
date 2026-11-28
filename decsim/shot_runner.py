@@ -1096,9 +1096,9 @@ class ShotRunner:
             if zone.burst_prob > 0.0 and float(system.qpu._rng.random()) < zone.burst_prob:
                 system.qpu.burst_rounds_injected += 1
                 round_faults = (
-                    patch.catalog._faults_by_rmin[round_index]
+                    patch.catalog._faults_by_round_min[round_index]
                     if isinstance(patch.catalog, FaultCatalog)
-                    and 0 <= round_index < len(patch.catalog._faults_by_rmin)
+                    and 0 <= round_index < len(patch.catalog._faults_by_round_min)
                     else ()
                 )
                 if round_faults:

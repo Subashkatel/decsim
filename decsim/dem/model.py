@@ -171,7 +171,11 @@ class WindowErrorModel:
                 targets = " ^ ".join(words[c] for c in valid_cols if words[c])
                 if targets:
                     lines.append(f"error({p_c!r}) {targets}")
-                    covered.update(valid_cols)
+                    for c in valid_cols:
+                        # Leave columns whose override raises p > prior uncovered so the
+                        # fallback loop emits their exact elevated/negative-LLR probability.
+                        if c not in overridden or overridden[c] <= float(self.priors[c]):
+                            covered.add(c)
             for col in range(self.fault_count):
                 if col in overridden and col not in covered and words[col]:
                     lines.append(f"error({overridden[col]!r}) {words[col]}")

@@ -285,7 +285,9 @@ def find_min_servers(
             if len(raw) != 2:
                 raise ValueError(f"evaluate_fn tuple return must have length 2, got {len(raw)}")
             ok, metric = bool(raw[0]), raw[1]
-        elif isinstance(raw, bool) or type(raw).__name__ == "bool_":
+        elif isinstance(raw, bool) or (
+            type(raw).__module__.startswith("numpy") and type(raw).__name__ in ("bool", "bool_")
+        ):
             ok, metric = bool(raw), None
         else:
             raise TypeError(

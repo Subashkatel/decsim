@@ -606,11 +606,17 @@ class DecodeHierarchy:
                 was_probed: bool,
             ) -> None:
                 race_state["resolved"] = True
-                for r_tier, r_jid in race_state["submitted"]:
-                    if r_jid != ds_rec.job_id:
-                        self.pools[r_tier].cancel_async(
+                for r_edge, r_jid in race_state["submitted"]:
+                    if (r_edge.dst, r_jid) != (edge.dst, ds_rec.job_id):
+                        cancelled = self.pools[r_edge.dst].cancel_async(
                             r_jid, ds_rec.finish_ticks, preempt_running=False
                         )
+                        if (
+                            cancelled
+                            and r_edge.link is not None
+                            and hasattr(r_edge.link, "release_credit")
+                        ):
+                            r_edge.link.release_credit(ds_rec.finish_ticks, 1)
                 combined = self._combine_results(edge.contract, cur_result, ds_rec.result)
                 # Update IPW online-threshold estimator (Toshio Eq. 4) with captured propensity!
                 if edge.policy is not None and hasattr(edge.policy, "observe_outcome"):
@@ -671,6 +677,11 @@ class DecodeHierarchy:
                         _hw: int = hold_wait,
                     ) -> None:
                         link_lat = max(0, rx_tick - _start)
+                        if race_state["resolved"]:
+                            if _e2.link is not None and hasattr(_e2.link, "release_credit"):
+                                _e2.link.release_credit(rx_tick, 1)
+                            race_state["remaining"] -= 1
+                            return
                         if link_dropped:
                             if _e2.link is not None and hasattr(_e2.link, "release_credit"):
                                 _e2.link.release_credit(rx_tick, 1)
@@ -741,7 +752,7 @@ class DecodeHierarchy:
                             link_ticks=link_lat,
                             on_complete=_on_ds_done,
                         )
-                        race_state["submitted"].append((_e2.dst, ds_jid))
+                        race_state["submitted"].append((_e2, ds_jid))
 
                     if observers:
                         sfid = f"{ds_job.stream_id}:{ds_job.window_id}:{_edge.src}->{_edge.dst}"

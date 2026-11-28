@@ -3,10 +3,10 @@
 Implements 9 literature-grounded policies conforming to the Scheduler Protocol:
 - FifoScheduler: strict FCFS
 - NonPreemptiveEDF: Earliest Deadline First (VQD)
-- LongestUndecoded: MLS (SWIPER, arXiv:2502.09700)
+- LongestUndecoded: MLS (SWIPER, arXiv:2412.05115)
 - RoundRobin: RR across streams (SWIPER)
 - MostCritical: MFD prioritizing critical / multi-patch jobs (SWIPER)
-- TriageDualMode: Triage dual-mode latency/throughput scheduler (2512.01218)
+- TriageDualMode: Triage dual-mode latency/throughput scheduler (2605.04459)
 - WorkStealingScheduler: ZygOS (SOSP '17) per-worker queues + work stealing
 - PreemptiveScheduler: Shinjuku (NSDI '19) time-sliced preemption for tail SLO
 - ShallowSpeculationsFirst: Speculative QEC shallowest speculation depth first
@@ -129,7 +129,7 @@ class MostCritical:
 
 
 class TriageDualMode:
-    """Triage dual-mode scheduler (2512.01218): latency mode vs throughput mode.
+    """Triage dual-mode scheduler (2605.04459): latency mode vs throughput mode.
 
     When queue depth < `congestion_threshold`, prioritizes critical & earliest-
     deadline jobs to minimize tail reaction latency. Under congestion, switches

@@ -1,7 +1,7 @@
 """Correlated transversal CNOT multi-patch decoders (Ordered, Iterative, Joint).
 
 Under a transversal CNOT between a control logical patch C and a target logical
-patch T (Cain et al., arXiv:2408.01393):
+patch T (Cain et al., arXiv:2403.03272):
 - X errors propagate from Control -> Target (`e_X(T) ^= e_X(C)`), which shifts
   target's syndrome in detector space by `H_T @ e_C (mod 2)`.
 - Z errors propagate from Target -> Control (`e_Z(C) ^= e_Z(T)`).

@@ -6,8 +6,8 @@ QEC systems literature:
 - Halfin-Whitt (1981) QED-regime staffing `m = ceil(R + beta * sqrt(R))`
 - Little's Law (`L = lambda * W`)
 - Delfosse (2001.11427) Lazy pre-decoder failure scaling, units & bandwidth
-- DART-Q (2602.18691) on-chip SRAM-fit knee `B*`
-- NVQLink (2603.00334) minimum parallel decoders `N_par` & exponential backlog
+- DART-Q (2605.09142) on-chip SRAM-fit knee `B*`
+- NVQLink (2510.25213) minimum parallel decoders `N_par` & exponential backlog
 - SWD reaction-diffusion memory-time kinetics vs buffer depth
 - Riverlane / Tang et al. (2611.16271) Peak QLOPS, Effective QLOPS, and
   precision-normalized LER
@@ -145,14 +145,14 @@ def delfosse_required_units_and_bw(
 
 
 def dartq_sram_fit_boundary(sram_capacity_bits: int, bits_per_region: int) -> int:
-    """DART-Q (2602.18691) on-chip SRAM-fit knee `B* = floor(S_SRAM / b_region)`."""
+    """DART-Q (2605.09142) on-chip SRAM-fit knee `B* = floor(S_SRAM / b_region)`."""
     if sram_capacity_bits <= 0 or bits_per_region <= 0:
         raise ValueError("sram_capacity_bits and bits_per_region must be > 0")
     return sram_capacity_bits // bits_per_region
 
 
 def nvqlink_min_parallel_decoders(decode_us: float, round_us: float) -> int:
-    """NVQLink (2603.00334) minimum parallel decoders to prevent backlog runaway."""
+    """NVQLink (2510.25213) minimum parallel decoders to prevent backlog runaway."""
     if decode_us <= 0 or round_us <= 0:
         raise ValueError("decode_us and round_us must be > 0")
     return max(1, int(math.ceil(decode_us / round_us)))

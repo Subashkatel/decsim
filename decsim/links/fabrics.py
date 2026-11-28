@@ -2,7 +2,7 @@
 
 Implements:
 - Mesh2DFabric: XY-routed 2D mesh whose worst-case hop count scales as O(sqrt(L)).
-- DeconetTreeGridFabric: DECONET (`arXiv:2601.18697`) hierarchical tree-grid
+- DeconetTreeGridFabric: DECONET (`arXiv:2504.11805`) hierarchical tree-grid
   fabric whose cross-array hop count scales as O(log(L)), preventing the
   2D-mesh latency collapse at large multi-patch counts.
 """

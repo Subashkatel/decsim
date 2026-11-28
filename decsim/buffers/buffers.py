@@ -5,7 +5,7 @@ Provides three composable storage primitives sharing the SyndromeBufferProtocol:
   and overflow policy (`stall`, `drop`, `spill`), time-weighted occupancy stats.
 - PortedSyndromeBuffer: OpenRAM multi-port (`read_ports`, `write_ports`,
   `rw_ports`, `clock`) charging explicit port contention (`port_wait_ticks`).
-- RegionBuffer: DART-Q (`arXiv:2602.18691`) on-chip SRAM-fit vs DRAM spill
+- RegionBuffer: DART-Q (`arXiv:2605.09142`) on-chip SRAM-fit vs DRAM spill
   buffer with hard region capacity `B_max` and `drop(B_max)` tracking.
 """
 
@@ -412,7 +412,7 @@ class PortedSyndromeBuffer(SyndromeBuffer):
 
 
 class RegionBuffer(SyndromeBuffer):
-    """DART-Q (`arXiv:2602.18691`) SRAM-fit / DRAM-spill region buffer.
+    """DART-Q (`arXiv:2605.09142`) SRAM-fit / DRAM-spill region buffer.
 
     Holds up to `max_regions` (`B_max`) active decode regions. Regions whose
     cumulative state fits within `sram_capacity_bits` remain on-chip with zero

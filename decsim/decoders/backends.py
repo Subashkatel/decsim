@@ -728,7 +728,7 @@ class ReplayDecoder:
 
 
 class PipelineDecoder:
-    """Composable multi-stage decoder combinator (GARI++ 2611.12833; pre-decoders).
+    """Composable multi-stage decoder combinator (GARI 2605.01035; pre-decoders).
 
     Chains stage 1 -> stage 2 (or arbitrary stages): if stage `k` does not
     converge or signals `escalated=True`, forwards `residual_syndrome` (XORing

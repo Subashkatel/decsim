@@ -1,12 +1,12 @@
-"""Escalation scope builders: RedoWindow, DoubleWindow, and Pinpoint ClusterHaloScope.
+"""Escalation scope builders: RedoWindow, DoubleWindow, and ClusterHaloScope.
 
 - RedoWindow: re-decodes the exact same window `[start, end)` at the next tier.
-- DoubleWindow (Toshio et al. 2505.23892): widens the window symmetrically with
+- DoubleWindow (Toshio et al. 2510.25222): widens the window symmetrically with
   a past and future buffer of `r_buf` rounds, giving total span
   `r_strong = r_com + 2 * r_buf` around the commit region `[commit_start, commit_end)`.
-- ClusterHaloScope (Pinpoint 2603.11125): extracts the bounding box of active
-  clusters/defects, expands by `(halo_spatial, halo_temporal)`, and stitches
-  downstream flips back into the local prediction via XOR.
+- ClusterHaloScope: extracts the bounding box of active clusters/defects,
+  expands by `(halo_spatial, halo_temporal)`, and stitches downstream flips back
+  into the local prediction via XOR.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ class RedoWindow:
 
 
 class DoubleWindow:
-    """Toshio et al. (2505.23892 / 2510.25222 Sec. III-C, Fig. 12) double window.
+    """Toshio et al. (2510.25222 Sec. III-C, Fig. 12) double window.
 
     Supports two modes:
     - `absorbing=False` (default, backward-compatible synchronous symmetric buffer):
@@ -129,7 +129,7 @@ class DoubleWindow:
 
 
 class ClusterHaloScope:
-    """Pinpoint (2603.11125) cluster bounding-box + halo extraction and stitching.
+    """Cluster bounding-box + halo extraction and XOR subregion stitching.
 
     Locates lit detection events (using 3D detector coordinates `(x, y, t)`),
     computes their bounding box, dilates spatially by `halo_spatial` and
@@ -199,7 +199,7 @@ class ClusterHaloScope:
         local_flips: Sequence[int],
         subregion_delta: Sequence[int],
     ) -> tuple[int, ...]:
-        """Stitch a Pinpoint subregion delta into local logical flips via XOR."""
+        """Stitch a subregion delta into local logical flips via XOR."""
         if len(local_flips) != len(subregion_delta):
             raise ValueError(f"flip length mismatch: {len(local_flips)} vs {len(subregion_delta)}")
         return tuple(

@@ -1,13 +1,15 @@
-"""Windowing and pipelining strategies: Sliding, Parallel, Adaptive, and Speculative.
+"""Windowing strategies: Sliding, Non-Blocking Sliding, Parallel, Adaptive, Speculative.
 
 Implements:
 - WindowSpec: geometry and dependency descriptor for one decode window.
 - SlidingWindow: sequential overlapping `(r_com, r_buf)` windows.
+- NonBlockingSlidingWindow: non-blocking sliding window with asynchronous
+  strong-tier reconciliation and causal seam repair.
 - ParallelWindow: two-layer A/B parallel windowing with dynamic sliding/parallel
   switching and seam re-decoding on low-confidence Layer A windows.
-- AdaptiveWindow: ADaPT (2603.02581) / Mishima (2602.07855) confidence- and
+- AdaptiveWindow: ADaPT (2605.01149) / Mishima (2605.14637) confidence- and
   defect-driven dynamic buffer sizing with online hypertuner.
-- SpeculativeWindow & SpeculativeVerifier: Speculative QEC (2512.01218)
+- SpeculativeWindow & SpeculativeVerifier: Speculative QEC (2606.24048 / 2607.13062)
   speculative launch, propagating-only restart, temporal/spatial blast radius,
   and unconfirmed-input (UI) window tracking.
 """
@@ -293,7 +295,7 @@ class ParallelWindow:
 
 
 class AdaptiveWindow:
-    """ADaPT (2603.02581) / Mishima (2602.07855) adaptive window & hypertuner.
+    """ADaPT (2605.01149) / Mishima (2605.14637) adaptive window & hypertuner.
 
     Dynamically scales `buffer_rounds` within `[min_buffer, max_buffer]` based
     on observed confidence score and defect density. Low confidence widens the
@@ -449,7 +451,7 @@ class SpeculativeWindow:
 
 
 class SpeculativeVerifier:
-    """Speculative QEC verifier (2512.01218) with propagating-only restart & blast radius.
+    """Speculative QEC verifier (2606.24048 / 2607.13062) with propagating-only restart.
 
     When upstream window `window_id` resolves its true boundary `actual_boundary`,
     compares against the speculated boundary:

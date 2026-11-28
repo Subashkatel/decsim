@@ -1,4 +1,4 @@
-"""Escalation scopes, threshold policies, Pinpoint KeepTable, and Chiu-Jain AIMD."""
+"""Escalation scopes, threshold policies, provisional KeepTable, and Chiu-Jain AIMD."""
 
 from decsim.escalation.aimd import AimdController, AimdThreshold, jain_fairness_index
 from decsim.escalation.policies import (

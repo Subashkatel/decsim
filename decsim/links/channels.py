@@ -5,7 +5,7 @@ Implements:
 - CreditChannel: credit-based backpressure flow control over a Channel.
 - ReliableChannel: Linux Soft-RoCE (`rxe_comp.c` / `rxe_resp.c`) go-back-N
   retransmission over a lossy BER channel with ACK/NAK, retry_count=7, timeout.
-- PacketReplication: NVQLink (`arXiv:2603.00334`) k-copy packet replication
+- PacketReplication: NVQLink (`arXiv:2510.25213`) k-copy packet replication
   delivering on the first uncorrupted copy.
 - MultiHopLink: sequential chain of LinkModel hops.
 """
@@ -568,7 +568,7 @@ class ReliableChannel:
 
 
 class PacketReplication:
-    """NVQLink (`arXiv:2603.00334`) k-copy packet replication across parallel lanes.
+    """NVQLink (`arXiv:2510.25213`) k-copy packet replication across parallel lanes.
 
     Sends `copies` independent replicas over parallel Channel lanes and invokes
     `on_delivered` once on the earliest uncorrupted arrival (or drops only if

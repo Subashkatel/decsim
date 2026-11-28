@@ -1202,3 +1202,6 @@ class Tier:
             max_batch_wait_us=self.max_batch_wait_us,
             max_concurrent_per_stream=self.max_concurrent_per_stream,
         )
+
+
+__all__ = ["AsyncJobMeta", "DecoderPool", "Tier", "TierExecutionRecord"]

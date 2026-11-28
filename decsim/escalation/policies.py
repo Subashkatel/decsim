@@ -1,12 +1,12 @@
-"""Escalation decision policies and Pinpoint KeepTable.
+"""Escalation decision policies and provisional KeepTable.
 
 Implements:
-- KeepTable: Pinpoint (2603.11125) table of provisional L1 decisions kept locally
-  so delayed L2 corrections apply cleanly as XOR deltas.
+- KeepTable: provisional-decision table kept locally so delayed higher-tier
+  corrections apply cleanly as XOR deltas.
 - FixedThreshold: escalate whenever confidence < threshold or decode non-converged.
-- OnlineThreshold: Toshio et al. (2505.23892) Eq. (4) Inverse-Propensity-Weighted
+- OnlineThreshold: Toshio et al. (2510.25222) Eq. (4) Inverse-Propensity-Weighted
   (IPW) online estimator + Theorem 1 queueing stability rate cap.
-- DeadlinePolicy: DART-Q (2602.18691) slack-aware escalation/shedding policy.
+- DeadlinePolicy: DART-Q (2605.09142) slack-aware escalation/shedding policy.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def nats_to_decibels(nats: float) -> float:
 
 @dataclasses.dataclass
 class KeepEntry:
-    """One provisional window entry retained in Pinpoint KeepTable."""
+    """One provisional window entry retained in KeepTable."""
 
     stream_id: object
     window_id: int
@@ -45,7 +45,7 @@ class KeepEntry:
 
 
 class KeepTable:
-    """Pinpoint (2603.11125) provisional-decision table with XOR-delta repair."""
+    """Provisional-decision table with XOR-delta repair."""
 
     def __init__(self, *, max_entries: int = 1024) -> None:
         self.max_entries = max_entries
@@ -157,7 +157,7 @@ class FixedThreshold:
 
 
 class OnlineThreshold:
-    """Toshio et al. (2505.23892) IPW online threshold controller + Theorem 1 cap.
+    """Toshio et al. (2510.25222) IPW online threshold controller + Theorem 1 cap.
 
     Maintains a dynamic confidence threshold `threshold` targeting an escalation
     rate bounded by `max_escalation_rate` (Theorem 1 stability bound
@@ -296,7 +296,7 @@ class OnlineThreshold:
 
 
 class DeadlinePolicy:
-    """DART-Q (2602.18691) deadline/slack-aware escalation policy.
+    """DART-Q (2605.09142) deadline/slack-aware escalation policy.
 
     Avoids escalating if remaining deadline slack is insufficient for L2, or
     escalates only when non-converged/low-confidence AND slack >= `min_slack_ticks`.

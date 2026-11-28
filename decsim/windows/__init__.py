@@ -3,6 +3,7 @@
 from decsim.windows.retention import RetentionMode, RoundRetention
 from decsim.windows.schemes import (
     AdaptiveWindow,
+    NonBlockingSlidingWindow,
     ParallelWindow,
     SlidingWindow,
     SpeculativeRecord,
@@ -14,6 +15,7 @@ from decsim.windows.schemes import (
 
 __all__ = [
     "AdaptiveWindow",
+    "NonBlockingSlidingWindow",
     "ParallelWindow",
     "RetentionMode",
     "RoundRetention",

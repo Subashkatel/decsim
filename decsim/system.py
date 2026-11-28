@@ -55,6 +55,7 @@ from decsim.observe.metrics import (
     compute_ccdf_quantiles,
     compute_latency_histogram,
     compute_latency_summary,
+    summarize_reaction_times,
     wilson_ci,
 )
 from decsim.pauli_frame.frame import PauliFrame
@@ -68,7 +69,7 @@ from decsim.shot_runner import (
 )
 from decsim.timing.models import FixedLatency, HeliosFpgaCycleModel
 from decsim.windows.retention import RoundRetention
-from decsim.windows.schemes import SlidingWindow, SpeculativeWindow
+from decsim.windows.schemes import NonBlockingSlidingWindow, SlidingWindow, SpeculativeWindow
 from decsim.workloads.workloads import PatchStream, Workload
 
 __all__ = [
@@ -106,8 +107,10 @@ class System:
         observers: Sequence[Observer] = (),
         integration_scope: IntegrationScope = IntegrationScope.LOGICAL_FEED_FORWARD,
     ) -> None:
-        if barrier_mode not in ("stall", "speculative"):
-            raise ValueError(f"barrier_mode must be 'stall' or 'speculative', got {barrier_mode!r}")
+        if barrier_mode not in ("stall", "speculative", "observe"):
+            raise ValueError(
+                f"barrier_mode must be 'stall', 'speculative', or 'observe', got {barrier_mode!r}"
+            )
         if barrier_violation_policy not in ("logical_error", "rollback_stall", "record_only"):
             raise ValueError(
                 "barrier_violation_policy must be 'logical_error', 'rollback_stall', or "
@@ -125,7 +128,9 @@ class System:
         )
         for _edge in self.hierarchy.edges:
             if isinstance(_edge.scope, DoubleWindow) and _edge.scope.absorbing:
-                if not isinstance(self.window_manager, SlidingWindow):
+                if not isinstance(self.window_manager, SlidingWindow) or isinstance(
+                    self.window_manager, NonBlockingSlidingWindow
+                ):
                     raise ValueError(
                         "Absorbing DoubleWindow(absorbing=True) is only supported with "
                         f"SlidingWindow, got {type(self.window_manager).__name__!r}. "
@@ -166,6 +171,8 @@ class System:
             if retention is not None
             else RoundRetention(self.syndrome_buffer, mode="pin_until_landed")
         )
+        if self.retention.primary_tier is None:
+            self.retention.primary_tier = self.hierarchy.entry_tier
         self.uplink = uplink
         self.feedback_link = feedback_link
         self.pauli_frame = pauli_frame if pauli_frame is not None else PauliFrame()
@@ -178,7 +185,7 @@ class System:
         self.integration_scope = integration_scope
 
         self._window_model_cache: dict[
-            tuple[int, int, int, int, int, bool, bool, bool], WindowErrorModel
+            tuple[int, int, int, int, int, bool, bool, bool, bool], WindowErrorModel
         ] = {}
 
     def __getstate__(self) -> dict[str, Any]:
@@ -205,6 +212,7 @@ class System:
         pin_past_face: bool | None = None,
         pin_future_face: bool = False,
         own_past_seam: bool = False,
+        include_right_seam_slice: bool = False,
     ) -> WindowErrorModel:
         pin = (
             pin_past_face
@@ -221,6 +229,7 @@ class System:
             pin,
             bool(pin_future_face),
             bool(own_past_seam),
+            bool(include_right_seam_slice),
         )
         cached = self._window_model_cache.get(key)
         if cached is not None:
@@ -233,6 +242,7 @@ class System:
             pin_past_face=pin,
             pin_future_face=pin_future_face,
             own_past_seam=own_past_seam,
+            include_right_seam_slice=include_right_seam_slice,
         )
         self._window_model_cache[key] = wm
         return wm
@@ -386,6 +396,8 @@ class System:
         pf_wp_t = 0
 
         is_speculative = isinstance(self.window_manager, SpeculativeWindow)
+        is_non_blocking = isinstance(self.window_manager, NonBlockingSlidingWindow)
+        barrier_reaction_us: list[float] = []
         spec_totals: dict[str, int] = {
             "total_verified": 0,
             "total_mismatches": 0,
@@ -395,6 +407,17 @@ class System:
             "max_spatial_blast_radius": 0,
             "ui_window_count": 0,
             "rollback_ticks": 0,
+        }
+        nb_totals: dict[str, int] = {
+            "escalations": 0,
+            "seam_mismatches": 0,
+            "max_ripple_depth": 0,
+            "ripple_replays": 0,
+            "out_of_order_completions": 0,
+            "speculative_escalations_launched": 0,
+            "speculative_escalation_hits": 0,
+            "speculative_escalations_cancelled": 0,
+            "max_unreconciled_gap": 0,
         }
 
         for shot_idx in range(shots):
@@ -439,6 +462,8 @@ class System:
             window_drops += st.window_drops
             total_stall_ticks += st.stall_ticks
             total_barrier_violations += st.barrier_violations
+            if st.barrier_reaction_us:
+                barrier_reaction_us.extend(st.barrier_reaction_us)
             if st.peak_buf > peak_buf_units:
                 peak_buf_units = st.peak_buf
             total_horizon_ticks += max(1, st.max_tick)
@@ -467,6 +492,23 @@ class System:
                     spec_totals["max_temporal_blast_radius"] = sp_st.max_temporal_blast_radius
                 if sp_st.max_spatial_blast_radius > spec_totals["max_spatial_blast_radius"]:
                     spec_totals["max_spatial_blast_radius"] = sp_st.max_spatial_blast_radius
+            if is_non_blocking and st.non_blocking is not None:
+                nb_st = st.non_blocking
+                nb_totals["escalations"] += nb_st.escalations
+                nb_totals["seam_mismatches"] += nb_st.seam_mismatches
+                if nb_st.max_ripple_depth > nb_totals["max_ripple_depth"]:
+                    nb_totals["max_ripple_depth"] = nb_st.max_ripple_depth
+                nb_totals["ripple_replays"] += nb_st.ripple_replays
+                nb_totals["out_of_order_completions"] += nb_st.out_of_order_completions
+                nb_totals["speculative_escalations_launched"] += (
+                    nb_st.speculative_escalations_launched
+                )
+                nb_totals["speculative_escalation_hits"] += nb_st.speculative_escalation_hits
+                nb_totals["speculative_escalations_cancelled"] += (
+                    nb_st.speculative_escalations_cancelled
+                )
+                if nb_st.max_unreconciled_gap > nb_totals["max_unreconciled_gap"]:
+                    nb_totals["max_unreconciled_gap"] = nb_st.max_unreconciled_gap
 
         ler = logical_errors / shots
         ci_lo, ci_hi = wilson_ci(logical_errors, shots)
@@ -587,6 +629,16 @@ class System:
                 "ui_window_count": spec_totals["ui_window_count"],
                 "rollback_us": ticks_to_us(spec_totals["rollback_ticks"]),
             }
+        if is_non_blocking:
+            extra_payload["non_blocking_sliding"] = dict(nb_totals)
+        extra_payload["barrier_reaction_us"] = barrier_reaction_us
+        extra_payload["barrier_reaction_summary"] = summarize_reaction_times(barrier_reaction_us)
+        extra_payload["non_converged_total"] = sum(tr.non_converged for tr in tier_reports.values())
+        extra_payload["retention"] = {
+            "per_stream_overflows": self.retention.per_stream_overflows,
+            "overflow_events_per_stream": dict(self.retention.overflow_events_per_stream),
+            "peak_units_per_stream": dict(self.retention.peak_units_per_stream),
+        }
 
         report = ShotReport(
             workload_name=workload.name,

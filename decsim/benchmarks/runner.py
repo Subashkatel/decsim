@@ -21,6 +21,7 @@ from decsim.observe.metrics import (
     compare_to_baseline,
     merge_latency_histograms,
     quantiles_from_histogram,
+    summarize_reaction_times,
     wilson_ci,
 )
 from decsim.system import System, Task, _validate_process_backend, warmup_stim_for_threads
@@ -234,6 +235,7 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
         escs = sum(t.escalations_out for t in t_list)
         tos = sum(t.timeouts for t in t_list)
         drops = sum(t.buffer_drops for t in t_list)
+        non_conv = sum(t.non_converged for t in t_list)
         mean_svc = (
             sum(t.mean_service_us * t.jobs_executed for t in t_list) / max(1, jobs)
             if jobs > 0
@@ -245,6 +247,7 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
             escalations_out=escs,
             timeouts=tos,
             buffer_drops=drops,
+            non_converged=non_conv,
             mean_service_us=mean_svc,
             p99_service_us=max(t.p99_service_us for t in t_list),
             utilization=sum(
@@ -312,6 +315,28 @@ def merge_shot_reports(reports: Sequence[ShotReport]) -> ShotReport:
             sp_out[k] = max(int(r.extra["speculation"].get(k, 0)) for r in reports)
         sp_out["mismatch_rate"] = sp_out["total_mismatches"] / max(1, sp_out["total_verified"])
         extra_out["speculation"] = sp_out
+    if all(isinstance(r.extra.get("non_blocking_sliding"), dict) for r in reports):
+        nb_out: dict[str, Any] = {}
+        for k in (
+            "escalations",
+            "seam_mismatches",
+            "ripple_replays",
+            "out_of_order_completions",
+            "speculative_escalations_launched",
+            "speculative_escalation_hits",
+            "speculative_escalations_cancelled",
+        ):
+            nb_out[k] = sum(int(r.extra["non_blocking_sliding"].get(k, 0)) for r in reports)
+        for k in ("max_ripple_depth", "max_unreconciled_gap"):
+            nb_out[k] = max(int(r.extra["non_blocking_sliding"].get(k, 0)) for r in reports)
+        extra_out["non_blocking_sliding"] = nb_out
+    if all(isinstance(r.extra.get("barrier_reaction_us"), list) for r in reports):
+        merged_rxn: list[float] = []
+        for r in reports:
+            merged_rxn.extend(float(v) for v in r.extra["barrier_reaction_us"])
+        extra_out["barrier_reaction_us"] = merged_rxn
+        extra_out["barrier_reaction_summary"] = summarize_reaction_times(merged_rxn)
+    extra_out["non_converged_total"] = sum(tr.non_converged for tr in merged_tiers.values())
 
     agg = ShotReport(
         workload_name=first.workload_name,

@@ -12,12 +12,16 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from decsim.dem.model import WindowErrorModel
+from decsim.buffers.aqm import NoAQM
+from decsim.buffers.buffers import SyndromeBuffer
+from decsim.controller.controller import Controller
+from decsim.dem.model import TimingCatalog, WindowErrorModel
 from decsim.engine import Engine, ticks_to_us, us_to_ticks
 from decsim.escalation.scopes import DoubleWindow
 from decsim.executors import (
     AbsorbingDoubleWindowExecutor,
     AdaptiveSlidingExecutor,
+    NonBlockingSlidingExecutor,
     ParallelExecutor,
     SlidingExecutor,
     SpeculativeExecutor,
@@ -29,6 +33,7 @@ from decsim.observe.metrics import LatencyBreakdown
 from decsim.pauli_frame.frame import PauliFrame
 from decsim.pool import _buf_has_room
 from decsim.shot_state import (
+    NonBlockingSlidingTotals,
     PatchRunState,
     ShotMetrics,
     SpeculationTotals,
@@ -38,6 +43,7 @@ from decsim.shot_state import (
 )
 from decsim.windows.schemes import (
     AdaptiveWindow,
+    NonBlockingSlidingWindow,
     ParallelWindow,
     SpeculativeWindow,
     WindowSpec,
@@ -91,8 +97,12 @@ class ShotRunner:
 
     def _select_executor(self) -> WindowExecutor:
         wm = self.system.window_manager
+        if hasattr(wm, "make_executor"):
+            return wm.make_executor(self)
         if isinstance(wm, ParallelWindow):
             return ParallelExecutor(self)
+        if isinstance(wm, NonBlockingSlidingWindow):
+            return NonBlockingSlidingExecutor(self)
         if isinstance(wm, SpeculativeWindow):
             return SpeculativeExecutor(self)
         if isinstance(wm, AdaptiveWindow):
@@ -122,9 +132,11 @@ class ShotRunner:
 
         for patch in self.workload.patches:
             dets_shot = self.patch_samples[patch.patch_id][0][self.shot_idx]
-            round_ts = list(
-                sys_inst.qpu.round_timestamps(patch.total_rounds, zone_name=patch.zone_name)
+            raw_round_ts = sys_inst.qpu.round_timestamps(
+                patch.total_rounds, zone_name=patch.zone_name
             )
+            off = int(patch.start_offset_ticks)
+            round_ts = [t + off for t in raw_round_ts] if off else list(raw_round_ts)
             plans = self.executor.init_patch_plans(patch)
             st = PatchRunState(
                 patch=patch,
@@ -137,14 +149,145 @@ class ShotRunner:
                 obs_stall_mask=np.zeros(max(1, patch.catalog.num_observables), dtype=np.uint8),
             )
             self.executor.init_patch_extras(st)
+            self._sync_plan_index(st)
             self.patch_states[patch.patch_id] = st
 
         for st in self.patch_states.values():
-            self._schedule_next_qpu_round(st)
+            if self._can_batch_timing_rounds(st):
+                ms = {max(0, sp.end_round - 1) for sp in st.plans}
+                ms.update(max(0, sp.commit_end - 1) for sp in st.plans)
+                ms.add(max(0, st.patch.total_rounds - 1))
+                st.milestone_rounds = tuple(sorted(r for r in ms if 0 <= r < st.patch.total_rounds))
+                self._schedule_next_milestone_batch(st)
+            else:
+                self._schedule_next_qpu_round(st)
 
         self.eng.run()
         self._verify_completeness_and_score()
         return self.metrics
+
+    def _can_batch_timing_rounds(self, st: PatchRunState) -> bool:
+        """Return True iff `st` can safely batch QPU rounds to window milestones (0-ps diff)."""
+        sys_inst = self.system
+        cat = st.patch.catalog
+        if not (isinstance(cat, TimingCatalog) and cat.batch_timing_rounds):
+            return False
+        if sys_inst.uplink is not None or sys_inst.observers:
+            return False
+        if sys_inst.barrier_mode != "observe":
+            return False
+        if sys_inst.qpu.get_zone(st.patch.zone_name).burst_prob > 0.0:
+            return False
+        if type(sys_inst.controller) is not Controller:
+            return False
+        buf = sys_inst.syndrome_buffer
+        if type(buf) is not SyndromeBuffer or getattr(buf, "on_full", "drop") == "stall":
+            return False
+        if not isinstance(getattr(buf, "aqm", None), NoAQM):
+            return False
+        return not isinstance(sys_inst.window_manager, AdaptiveWindow)
+
+    def _index_plan_spec(self, st: PatchRunState, spec: WindowSpec) -> None:
+        end_key = max(0, spec.end_round - 1)
+        st.pending_by_end.setdefault(end_key, []).append(spec.window_id)
+        for dep in spec.depends_on:
+            st.pending_by_dep.setdefault(dep, []).append(spec.window_id)
+        if end_key in st.landed_rounds or spec.end_round <= spec.start_round:
+            self.enqueue_candidate(st, spec.window_id)
+
+    def _sync_plan_index(self, st: PatchRunState) -> None:
+        n_plans = len(st.plans)
+        while st.indexed_plan_count < n_plans:
+            self._index_plan_spec(st, st.plans[st.indexed_plan_count])
+            st.indexed_plan_count += 1
+
+    def enqueue_candidate(self, st: PatchRunState, wid: int) -> None:
+        """Queue `wid` for O(1) launch readiness inspection on `st`."""
+        if wid not in st.ready_candidates_set:
+            st.ready_candidates_set.add(wid)
+            st.ready_candidates.append(wid)
+
+    def notify_dep_ready(self, st: PatchRunState, wid: int) -> None:
+        """Notify all windows depending on `wid` that `wid` is launch-ready."""
+        st.notified_committed.add(wid)
+        for dep_wid in st.pending_by_dep.get(wid, ()):
+            self.enqueue_candidate(st, dep_wid)
+
+    def _mark_round_landed(self, st: PatchRunState, r: int) -> None:
+        st.landed_rounds.add(r)
+        mc = st.max_contiguous_landed
+        landed = st.landed_rounds
+        while (mc + 1) in landed:
+            mc += 1
+        st.max_contiguous_landed = mc
+        for wid in st.pending_by_end.get(r, ()):
+            self.enqueue_candidate(st, wid)
+
+    @staticmethod
+    def rounds_ready(st: PatchRunState, start_round: int, end_round: int) -> bool:
+        """Return True iff every round in `[start_round, end_round)` has landed (O(1) fast path)."""
+        if end_round <= start_round:
+            return True
+        if end_round - 1 <= st.max_contiguous_landed:
+            return True
+        landed = st.landed_rounds
+        return all(r in landed for r in range(start_round, end_round))
+
+    def pin_retention(
+        self,
+        st: PatchRunState,
+        window_id: int,
+        keys: list[Any],
+        *,
+        holder_tier: str,
+        now: int,
+    ) -> None:
+        """Pin `keys` under `(holder_tier, window_id)` and emit balanced `retention_pin` event."""
+        if not keys:
+            return
+        self.system.retention.pin(keys, holder_tier=holder_tier, window_id=window_id)
+        if self.system.observers:
+            self.system._emit(
+                "retention_pin",
+                now,
+                {
+                    "shot": self.shot_idx,
+                    "patch": st.patch.patch_id,
+                    "stream_id": st.patch.patch_id,
+                    "window_id": window_id,
+                    "tier": holder_tier,
+                    "keys": len(keys),
+                },
+            )
+
+    def release_retention(
+        self,
+        st: PatchRunState,
+        window_id: int,
+        keys: list[Any],
+        *,
+        holder_tier: str,
+        now: int,
+    ) -> None:
+        """Release `keys` from `(holder_tier, window_id)` and emit balanced `retention_unpin`."""
+        if not keys:
+            return
+        self.flush_arrived_timing_rounds(st)
+        self.system.retention.release(keys, holder_tier=holder_tier, window_id=window_id, now=now)
+        if self.system.observers:
+            self.system._emit(
+                "retention_unpin",
+                now,
+                {
+                    "shot": self.shot_idx,
+                    "patch": st.patch.patch_id,
+                    "stream_id": st.patch.patch_id,
+                    "window_id": window_id,
+                    "tier": holder_tier,
+                    "keys": len(keys),
+                },
+            )
+        self._drain_stalled_rounds()
 
     @staticmethod
     def _apply_pkt_detectors(
@@ -196,7 +339,7 @@ class ShotRunner:
         still_held: list[tuple[int, int, int, Callable[[int], None]]] = []
         to_fire: list[tuple[int, Callable[[int], None]]] = []
         for req_start, req_end, t_esc, resume_fn in held:
-            if all(r in st.landed_rounds for r in range(req_start, req_end)):
+            if self.rounds_ready(st, req_start, req_end):
                 to_fire.append((t_esc, resume_fn))
             else:
                 still_held.append((req_start, req_end, t_esc, resume_fn))
@@ -247,7 +390,7 @@ class ShotRunner:
                     st.round_erasures[entry.round_idx] = self._map_global_erasures(
                         entry.r_indices, entry.pkt.erasure_flags
                     )
-                    st.landed_rounds.add(entry.round_idx)
+                    self._mark_round_landed(st, entry.round_idx)
                     if st.buffer_stall_count > 0:
                         st.buffer_stall_count -= 1
                         if st.buffer_stall_count == 0:
@@ -340,8 +483,12 @@ class ShotRunner:
             st.round_keys[r] for r in range(spec.start_round, spec.end_round) if r in st.round_keys
         ]
         if not is_rollback:
-            self.system.retention.pin(
-                r_keys, holder_tier=self.system.hierarchy.entry_tier, window_id=spec.window_id
+            self.pin_retention(
+                st,
+                spec.window_id,
+                r_keys,
+                holder_tier=self.system.hierarchy.entry_tier,
+                now=t_window_arr,
             )
         patch_dl_ticks = (
             us_to_ticks(st.patch.deadline_us)
@@ -372,6 +519,9 @@ class ShotRunner:
                 win_erased_dets.extend(er)
         erased_edges = _erased_detectors_to_edges(win_erased_dets, wm)
         overlay = self.system.qpu.build_erasure_overlay(erased_edges, wm.num_edges)
+        meta: dict[str, Any] = {"shot_idx": self.global_shot_idx}
+        if w_syn.size == 0 and isinstance(patch.catalog, TimingCatalog):
+            meta["size_bits"] = max(1, spec.num_rounds * patch.catalog.bits_per_round)
         return DecodeJob(
             stream_id=patch.patch_id,
             window_id=spec.window_id,
@@ -385,7 +535,7 @@ class ShotRunner:
             is_critical=patch.is_critical,
             is_multi_patch=patch.is_multi_patch,
             speculation_depth=speculation_depth,
-            metadata={"shot_idx": self.global_shot_idx},
+            metadata=meta,
         )
 
     def build_escalation_job(
@@ -410,11 +560,15 @@ class ShotRunner:
                 esc_erased_dets.extend(er)
         e_erased_edges = _erased_detectors_to_edges(esc_erased_dets, ewm)
         e_overlay = self.system.qpu.build_erasure_overlay(e_erased_edges, ewm.num_edges)
+        n_r = max(0, e_r - s_r)
+        emeta: dict[str, Any] = {"shot_idx": self.global_shot_idx}
+        if esyn.size == 0 and isinstance(patch.catalog, TimingCatalog):
+            emeta["size_bits"] = max(1, n_r * patch.catalog.bits_per_round)
         return DecodeJob(
             stream_id=patch.patch_id,
             window_id=window_id,
             syndrome=esyn,
-            num_rounds=max(0, e_r - s_r),
+            num_rounds=n_r,
             window_model=ewm,
             arrival_ticks=arrival_ticks,
             deadline_ticks=deadline,
@@ -422,7 +576,7 @@ class ShotRunner:
             erasure_flags=e_erased_edges,
             is_critical=patch.is_critical,
             is_multi_patch=patch.is_multi_patch,
-            metadata={"shot_idx": self.global_shot_idx},
+            metadata=emeta,
         )
 
     def emit_window_flow_start(self, pid: str, wid: int, t_window_arr: int) -> None:
@@ -440,25 +594,62 @@ class ShotRunner:
             )
 
     def try_launch_ready_windows(self, st: PatchRunState) -> None:
-        """Dispatch every planned window whose rounds and dependencies are satisfied."""
+        """Dispatch every planned window whose rounds and deps are satisfied (O(1) amort.)."""
+        if st.indexed_plan_count < len(st.plans):
+            self._sync_plan_index(st)
+        if len(st.committed_windows) > len(st.notified_committed):
+            for cw in st.committed_windows - st.notified_committed:
+                self.notify_dep_ready(st, cw)
         self.executor.on_patch_progress(st)
-        for spec in list(st.plans):
-            wid = spec.window_id
+        if not st.ready_candidates:
+            return
+        candidates = st.ready_candidates
+        st.ready_candidates = []
+        st.ready_candidates_set.clear()
+        if len(candidates) > 1:
+            candidates.sort()
+        deferred: list[int] = []
+        for idx, wid in enumerate(candidates):
             if wid in st.launched_windows or self.executor.is_absorbed(st, wid):
                 continue
-            if not self.executor.can_launch_more(st):
-                break
-            if not all(r in st.landed_rounds for r in range(spec.start_round, spec.end_round)):
+            spec = st.plans_by_id.get(wid)
+            if spec is None:
                 continue
-            if not all(
-                dep in st.committed_windows or self.executor.is_absorbed(st, dep)
-                for dep in spec.depends_on
-            ):
+            if not self.executor.can_launch_more(st):
+                deferred.extend(candidates[idx:])
+                break
+            if not self.rounds_ready(st, spec.start_round, spec.end_round):
+                landed = st.landed_rounds
+                for r_miss in range(spec.start_round, spec.end_round):
+                    if r_miss not in landed:
+                        st.pending_by_end.setdefault(r_miss, []).append(wid)
+                        break
+                continue
+            if not all(self.executor.is_dep_ready(st, dep) for dep in spec.depends_on):
                 continue
             st.launched_windows.add(wid)
+            if self.system.observers:
+                self.system._emit(
+                    "window_ready",
+                    self.eng.now,
+                    {
+                        "shot": self.shot_idx,
+                        "patch": st.patch.patch_id,
+                        "stream_id": st.patch.patch_id,
+                        "window_id": wid,
+                        "layer": spec.kind,
+                        "deps": spec.depends_on,
+                        "start_round": spec.start_round,
+                        "end_round": spec.end_round,
+                        "commit_start": spec.commit_start,
+                        "commit_end": spec.commit_end,
+                    },
+                )
             self.executor.launch_window(
                 st, spec, is_rollback=self.executor.is_rollback_launch(st, wid)
             )
+        for wid in deferred:
+            self.enqueue_candidate(st, wid)
 
     def finish_window_feedback(
         self,
@@ -478,6 +669,7 @@ class ShotRunner:
         final_tier: str,
         dropped: bool,
         release_retention: bool = True,
+        retention_holder_tier: str | None = None,
         spec_gen: int | None = None,
         barrier_span: tuple[int, int] | None = None,
     ) -> None:
@@ -551,13 +743,12 @@ class ShotRunner:
                 )
 
             if release_retention:
-                sys_inst.retention.release(
-                    r_keys,
-                    holder_tier=sys_inst.hierarchy.entry_tier,
-                    window_id=spec.window_id,
-                    now=t_landed,
+                holder = (
+                    retention_holder_tier
+                    if retention_holder_tier is not None
+                    else sys_inst.hierarchy.entry_tier
                 )
-                self._drain_stalled_rounds()
+                self.release_retention(st, spec.window_id, r_keys, holder_tier=holder, now=t_landed)
 
             if not (_drop or dropped):
                 sys_inst.hierarchy.notify_congestion(None)
@@ -586,7 +777,11 @@ class ShotRunner:
                     {
                         "shot": self.shot_idx,
                         "patch": pid,
+                        "stream_id": pid,
                         "window_id": spec.window_id,
+                        "layer": spec.kind,
+                        "deps": spec.depends_on,
+                        "tier": final_tier,
                         "final_tier": final_tier,
                         "latency_us": bd.total_us,
                         "dropped": _drop or dropped,
@@ -597,6 +792,81 @@ class ShotRunner:
             _on_fb(fb_item, t_fb_start, False)
         else:
             sys_inst.feedback_link.send(fb_item, t_fb_start, _on_fb)
+
+    def _ingest_timing_round_range(self, st: PatchRunState, r_end_inclusive: int) -> None:
+        """Ingest batched `TimingCatalog` rounds `[st.next_round_idx, r_end_inclusive]`."""
+        r_start = st.next_round_idx
+        if r_end_inclusive < r_start:
+            return
+        sys_inst = self.system
+        patch = st.patch
+        pid = patch.patch_id
+        cat = patch.catalog
+        assert isinstance(cat, TimingCatalog)
+        st.next_round_idx = r_end_inclusive + 1
+        n_emitted = r_end_inclusive - r_start + 1
+        self.metrics.rounds_emitted += n_emitted
+
+        readout_lat = sys_inst.controller.readout_pipeline_ticks
+        soft_mult = 1 + sys_inst.controller.digitizer.soft_iq_bits
+        size_bits = max(1, cat.bits_per_round * soft_mult)
+        sys_inst.controller.digitizer.packets_digitized += n_emitted
+        sys_inst.controller.packer._seq += n_emitted
+        ret = sys_inst.retention
+        for r in range(r_start, r_end_inclusive + 1):
+            t_r = int(st.round_ts[r])
+            t_c = t_r + readout_lat
+            st.actual_round_ts[r] = t_r
+            ukey = (self.shot_idx, pid, r)
+            unit = BufferUnit(
+                unit_key=ukey,
+                stream_id=pid,
+                size_bits=size_bits,
+                arrival_ticks=t_c,
+            )
+            admitted, t_buf = ret.ingest(unit, t_c)
+            if not admitted:
+                self.metrics.round_drops += 1
+            else:
+                st.round_keys[r] = ukey
+            st.round_ready_at[r] = t_buf
+            st.round_readout_lat[r] = readout_lat
+            st.round_uplink_lat[r] = 0
+            st.round_buf_lat[r] = max(0, t_buf - t_c)
+            st.round_erasures[r] = ()
+            self._mark_round_landed(st, r)
+        occ = _sys_buf_occupancy(sys_inst.syndrome_buffer)
+        if occ > self.metrics.peak_buf:
+            self.metrics.peak_buf = occ
+
+    def flush_arrived_timing_rounds(self, st: PatchRunState) -> None:
+        """Flush arrived unbatched `TimingCatalog` rounds up to `eng.now` before release."""
+        if not st.milestone_rounds or st.next_milestone_idx >= len(st.milestone_rounds):
+            return
+        r_limit = st.milestone_rounds[st.next_milestone_idx]
+        now = self.eng.now
+        r_end = st.next_round_idx - 1
+        r = st.next_round_idx
+        while r < r_limit and int(st.round_ts[r]) < now:
+            r_end = r
+            r += 1
+        if r_end >= st.next_round_idx:
+            self._ingest_timing_round_range(st, r_end)
+
+    def _schedule_next_milestone_batch(self, st: PatchRunState) -> None:
+        """Advance zero-Stim `TimingCatalog` QPU rounds in exact window-milestone batches."""
+        if st.next_milestone_idx >= len(st.milestone_rounds):
+            return
+        r_m = st.milestone_rounds[st.next_milestone_idx]
+        t_qpu = max(self.eng.now, int(st.round_ts[r_m]))
+
+        def _on_milestone() -> None:
+            st.next_milestone_idx += 1
+            self._schedule_next_milestone_batch(st)
+            self._ingest_timing_round_range(st, r_m)
+            self.try_launch_ready_windows(st)
+
+        self.eng.schedule_at(t_qpu, _on_milestone, label=f"qpu_batch:{st.patch.patch_id}:r{r_m}")
 
     def _schedule_next_qpu_round(self, st: PatchRunState) -> None:
         patch = st.patch
@@ -664,6 +934,18 @@ class ShotRunner:
                 is_final_round=(r == patch.total_rounds - 1),
                 skip_burst=True,
             )
+            if isinstance(patch.catalog, TimingCatalog) and pkt.size_bits == 0:
+                pkt = type(pkt)(
+                    block_id=pkt.block_id,
+                    round_idx=pkt.round_idx,
+                    t_ready_ticks=pkt.t_ready_ticks,
+                    detectors=pkt.detectors,
+                    size_bits=patch.catalog.bits_per_round,
+                    erasure_flags=pkt.erasure_flags,
+                    leakage_flags=pkt.leakage_flags,
+                    soft_iq=pkt.soft_iq,
+                    is_final_round=pkt.is_final_round,
+                )
             pkt, item, t_ctrl = sys_inst.controller.ingest_round(pkt, t_actual)
 
             def _on_uplink_rx(_it: TransferItem, t_link: int, link_dropped: bool) -> None:
@@ -735,7 +1017,7 @@ class ShotRunner:
                     if dropped_round
                     else self._map_global_erasures(r_det_indices, pkt.erasure_flags)
                 )
-                st.landed_rounds.add(r)
+                self._mark_round_landed(st, r)
                 occ = _sys_buf_occupancy(sys_inst.syndrome_buffer)
                 if occ > self.metrics.peak_buf:
                     self.metrics.peak_buf = occ
@@ -817,6 +1099,43 @@ class ShotRunner:
                 )
             self.executor.finalize_patch(st)
 
+            if patch.t_barrier_rounds:
+                active_plans = [
+                    sp for sp in st.plans if not self.executor.is_absorbed(st, sp.window_id)
+                ]
+                for b_round in patch.t_barrier_rounds:
+                    if not (0 <= b_round < patch.total_rounds):
+                        continue
+                    t_tg = st.actual_round_ts.get(b_round, st.round_ts[b_round])
+                    dep_landed = [
+                        st.window_landed_at[sp.window_id]
+                        for sp in active_plans
+                        if sp.commit_start <= b_round and sp.window_id in st.window_landed_at
+                    ]
+                    if dep_landed:
+                        t_final = max(dep_landed)
+                        if t_final < t_tg:
+                            raise RuntimeError(
+                                f"Causality violation on patch {patch.patch_id!r} barrier round "
+                                f"{b_round}: final commit tick {t_final} < barrier QPU tick {t_tg}."
+                            )
+                        rxn_us = ticks_to_us(t_final - t_tg)
+                        self.metrics.barrier_reaction_us.append(rxn_us)
+                        if self.system.observers:
+                            self.system._emit(
+                                "t_gate_reaction",
+                                t_final,
+                                {
+                                    "shot": self.shot_idx,
+                                    "patch": patch.patch_id,
+                                    "stream_id": patch.patch_id,
+                                    "barrier_round": b_round,
+                                    "t_tg": t_tg,
+                                    "t_final": t_final,
+                                    "reaction_us": rxn_us,
+                                },
+                            )
+
         for patch in self.workload.patches:
             st = self.patch_states[patch.patch_id]
             obs_true = self.patch_samples[patch.patch_id][1][self.shot_idx]
@@ -854,3 +1173,23 @@ class ShotRunner:
                     spec_tot.ui_window_count += v.ui_window_count
                     spec_tot.rollback_ticks += st.speculative.rollback_ticks
             self.metrics.speculation = spec_tot
+        if isinstance(self.executor, NonBlockingSlidingExecutor):
+            nb_tot = NonBlockingSlidingTotals()
+            for st in self.patch_states.values():
+                if st.non_blocking is not None:
+                    nb = st.non_blocking
+                    nb_tot.escalations += nb.escalations
+                    nb_tot.seam_mismatches += nb.seam_mismatches
+                    if nb.max_ripple_depth > nb_tot.max_ripple_depth:
+                        nb_tot.max_ripple_depth = nb.max_ripple_depth
+                    nb_tot.ripple_replays += nb.ripple_replays
+                    nb_tot.out_of_order_completions += nb.out_of_order_completions
+                    nb_tot.speculative_escalations_launched += nb.speculative_escalations_launched
+                    nb_tot.speculative_escalation_hits += nb.speculative_escalation_hits
+                    nb_tot.speculative_escalations_cancelled += nb.speculative_escalations_cancelled
+                    if nb.max_unreconciled_gap > nb_tot.max_unreconciled_gap:
+                        nb_tot.max_unreconciled_gap = nb.max_unreconciled_gap
+            self.metrics.non_blocking = nb_tot
+
+
+__all__ = ["ShotRunner"]

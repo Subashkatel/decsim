@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Sequence
+from typing import Literal
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -124,15 +125,19 @@ class ParallelWindow:
         a_rounds: int = 5,
         b_rounds: int = 3,
         buffer_rounds: int = 2,
+        a_offset: int = 0,
         switch_backlog_rounds: int | None = None,
     ) -> None:
         if a_rounds <= 0 or b_rounds <= 0:
             raise ValueError("a_rounds and b_rounds must be > 0")
         if buffer_rounds < 0:
             raise ValueError("buffer_rounds must be >= 0")
+        if a_offset < 0:
+            raise ValueError("a_offset must be >= 0")
         self.a_rounds = a_rounds
         self.b_rounds = b_rounds
         self.buffer_rounds = buffer_rounds
+        self.a_offset = a_offset
         self.switch_backlog_rounds = (
             switch_backlog_rounds if switch_backlog_rounds is not None else a_rounds + b_rounds
         )
@@ -158,7 +163,7 @@ class ParallelWindow:
         """Build Layer-A independent windows followed by Layer-B seam windows."""
         if total_rounds <= 0:
             return []
-        if total_rounds <= self.a_rounds + self.buffer_rounds:
+        if total_rounds <= self.a_rounds + self.buffer_rounds and self.a_offset == 0:
             return [
                 WindowSpec(
                     window_id=0,
@@ -177,8 +182,21 @@ class ParallelWindow:
         b_specs: list[WindowSpec] = []
         wid = 0
 
-        # Layer A: independent chunks covering [k*stride, k*stride + a_rounds)
-        pos = 0
+        # Layer A: independent chunks covering [a_offset + k*stride, a_offset + k*stride + a_rounds)
+        pos = self.a_offset
+        if pos >= total_rounds:
+            return [
+                WindowSpec(
+                    window_id=0,
+                    start_round=0,
+                    end_round=total_rounds,
+                    commit_start=0,
+                    commit_end=total_rounds,
+                    kind="parallel_a",
+                    depends_on=(),
+                    is_final=True,
+                )
+            ]
         while pos < total_rounds:
             a_c_start = pos
             a_c_end = min(total_rounds, pos + self.a_rounds)
@@ -198,6 +216,24 @@ class ParallelWindow:
             )
             wid += 1
             pos += stride
+
+        # Optional leading Layer-B window when a_offset > 0 covering [0, a_offset)
+        if self.a_offset > 0 and a_specs:
+            lead_end = min(total_rounds, a_specs[0].commit_start)
+            if lead_end > 0:
+                b_specs.append(
+                    WindowSpec(
+                        window_id=wid,
+                        start_round=0,
+                        end_round=min(total_rounds, lead_end + self.buffer_rounds),
+                        commit_start=0,
+                        commit_end=lead_end,
+                        kind="parallel_b",
+                        depends_on=(a_specs[0].window_id,),
+                        is_final=(lead_end >= total_rounds),
+                    )
+                )
+                wid += 1
 
         # Layer B: seam windows filling [a_i.commit_end, a_{i+1}.commit_start)
         for i, a_left in enumerate(a_specs):
@@ -527,3 +563,75 @@ class SpeculativeVerifier:
             spatial_blast_radius=spatial,
             unconfirmed_input_windows=self.ui_window_count,
         )
+
+
+class NonBlockingSlidingWindow(SlidingWindow):
+    """Non-blocking sliding window with asynchronous strong-tier reconciliation.
+
+    Decouples the sequential fast entry-tier (L1) sliding pipeline from slower
+    escalated strong-tier (L2) reconciliation:
+    - When L1 converges (including low-confidence soft escalations), L1 commits
+      provisional logical flips and propagates its provisional right seam so
+      window `k + 1` launches immediately without stalling on L2(`k`).
+    - When L1 suffers a non-converged hard abort (`converged=False` or timeout),
+      window `k + 1` waits for L2(`k`) to resolve the exact seam rather than
+      speculating past an empty abort boundary.
+    - When L2(`k`) completes, per-patch ordered reconciliation checks the seam
+      delta `A_final(k) XOR A_spec(k)` and repairs downstream windows according
+      to `repair_mode`:
+      - `"causal_ripple"` (default): replays downstream windows on `replay_tier`
+        (or `entry_tier` if None) whenever their input seam changed, escalating
+        to L2 only if the replayed decode itself escalates — matching synchronous
+        `SlidingWindow` bit-for-bit.
+      - `"strong_ripple"`: repairs downstream seam mismatches directly on L2.
+      - `"none"`: applies L2 logical flips without downstream seam repair.
+    """
+
+    def __init__(
+        self,
+        *,
+        commit_rounds: int = 3,
+        buffer_rounds: int = 3,
+        terminal_policy: str = "flush",
+        repair_mode: Literal["none", "causal_ripple", "strong_ripple"] = "causal_ripple",
+        replay_tier: str | None = None,
+        parallel_escalation_max_utilization: float | None = None,
+        preempt_cancelled_speculation: bool = False,
+        eager_primary_release: bool = True,
+    ) -> None:
+        super().__init__(
+            commit_rounds=commit_rounds,
+            buffer_rounds=buffer_rounds,
+            terminal_policy=terminal_policy,
+        )
+        if repair_mode not in ("none", "causal_ripple", "strong_ripple"):
+            raise ValueError(
+                "repair_mode must be 'none', 'causal_ripple', or 'strong_ripple', "
+                f"got {repair_mode!r}"
+            )
+        if (
+            parallel_escalation_max_utilization is not None
+            and parallel_escalation_max_utilization < 0.0
+        ):
+            raise ValueError(
+                "parallel_escalation_max_utilization must be >= 0 or None, "
+                f"got {parallel_escalation_max_utilization!r}"
+            )
+        self.repair_mode: Literal["none", "causal_ripple", "strong_ripple"] = repair_mode
+        self.replay_tier = replay_tier
+        self.parallel_escalation_max_utilization = parallel_escalation_max_utilization
+        self.preempt_cancelled_speculation = bool(preempt_cancelled_speculation)
+        self.eager_primary_release = bool(eager_primary_release)
+
+
+__all__ = [
+    "AdaptiveWindow",
+    "NonBlockingSlidingWindow",
+    "ParallelWindow",
+    "SlidingWindow",
+    "SpeculativeRecord",
+    "SpeculativeVerifier",
+    "SpeculativeWindow",
+    "VerificationOutcome",
+    "WindowSpec",
+]

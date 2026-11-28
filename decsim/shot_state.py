@@ -86,6 +86,7 @@ class HeldDoubleWindow:
     r_keys: list[Any]
     last_r: int
     was_probed: bool
+    retention_holder_tier: str = ""
     launched: bool = False
 
 
@@ -105,14 +106,57 @@ class SpeculativePatchState:
 
     verifier: SpeculativeVerifier
     spec_gen: dict[int, int] = dataclasses.field(default_factory=dict)
-    spec_applied_seam: dict[int, tuple[WindowErrorModel, np.ndarray]] = dataclasses.field(
-        default_factory=dict
-    )
+    spec_applied_seam: dict[
+        int, tuple[WindowErrorModel, np.ndarray | dict[str, frozenset[int]]]
+    ] = dataclasses.field(default_factory=dict)
     spec_window_metrics: dict[int, tuple[LatencyBreakdown, float, bool]] = dataclasses.field(
         default_factory=dict
     )
     rollback_ticks: int = 0
     cooldown_until: int = 0
+
+
+@dataclasses.dataclass(slots=True)
+class NonBlockingSlidingPatchState:
+    """Extra per-patch state allocated only when `NonBlockingSlidingWindow` is active."""
+
+    k_final: int = 0
+    k_spec: int = 0
+    l1_done_windows: set[int] = dataclasses.field(default_factory=set)
+    l1_speculatable_windows: set[int] = dataclasses.field(default_factory=set)
+    l1_used_seam_in: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
+    spec_provisional: set[int] = dataclasses.field(default_factory=set)
+    spec_seam_out: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
+    final_seam_out: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
+    spec_flips: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    spec_escalated: dict[int, bool] = dataclasses.field(default_factory=dict)
+    spec_converged: dict[int, bool] = dataclasses.field(default_factory=dict)
+    spec_dropped: dict[int, bool] = dataclasses.field(default_factory=dict)
+    spec_l1_rec: dict[int, TierExecutionRecord] = dataclasses.field(default_factory=dict)
+    spec_timing: dict[int, tuple[int, int, list[Any], int | None]] = dataclasses.field(
+        default_factory=dict
+    )
+    offloaded_holder_tier: dict[int, str] = dataclasses.field(default_factory=dict)
+    l2_inflight_jid: dict[int, int] = dataclasses.field(default_factory=dict)
+    l2_on_link: set[int] = dataclasses.field(default_factory=set)
+    l2_spec_gen: dict[int, int] = dataclasses.field(default_factory=dict)
+    l2_speculative: set[int] = dataclasses.field(default_factory=set)
+    l2_spec_seam_in: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
+    pending_l2_results: dict[int, tuple[TierExecutionRecord, WindowErrorModel, int, bool]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    repair_inflight: bool = False
+    active_ripple_depth: int = 0
+    # Per-patch telemetry
+    escalations: int = 0
+    seam_mismatches: int = 0
+    max_ripple_depth: int = 0
+    ripple_replays: int = 0
+    out_of_order_completions: int = 0
+    speculative_escalations_launched: int = 0
+    speculative_escalation_hits: int = 0
+    speculative_escalations_cancelled: int = 0
+    max_unreconciled_gap: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -129,6 +173,15 @@ class PatchRunState:
     next_round_idx: int = 0
     qpu_round_gen: int = 0
     landed_rounds: set[int] = dataclasses.field(default_factory=set)
+    max_contiguous_landed: int = -1
+    pending_by_end: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    pending_by_dep: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    ready_candidates: list[int] = dataclasses.field(default_factory=list)
+    ready_candidates_set: set[int] = dataclasses.field(default_factory=set)
+    indexed_plan_count: int = 0
+    notified_committed: set[int] = dataclasses.field(default_factory=set)
+    milestone_rounds: tuple[int, ...] = ()
+    next_milestone_idx: int = 0
     round_ready_at: dict[int, int] = dataclasses.field(default_factory=dict)
     round_readout_lat: dict[int, int] = dataclasses.field(default_factory=dict)
     round_uplink_lat: dict[int, int] = dataclasses.field(default_factory=dict)
@@ -155,6 +208,7 @@ class PatchRunState:
     barrier_synced: set[int] = dataclasses.field(default_factory=set)
     absorbing: AbsorbingPatchState | None = None
     speculative: SpeculativePatchState | None = None
+    non_blocking: NonBlockingSlidingPatchState | None = None
 
 
 @dataclasses.dataclass(slots=True)
@@ -169,6 +223,21 @@ class SpeculationTotals:
     max_spatial_blast_radius: int = 0
     ui_window_count: int = 0
     rollback_ticks: int = 0
+
+
+@dataclasses.dataclass(slots=True)
+class NonBlockingSlidingTotals:
+    """Aggregated non-blocking sliding-window reconciliation counters for one shot."""
+
+    escalations: int = 0
+    seam_mismatches: int = 0
+    max_ripple_depth: int = 0
+    ripple_replays: int = 0
+    out_of_order_completions: int = 0
+    speculative_escalations_launched: int = 0
+    speculative_escalation_hits: int = 0
+    speculative_escalations_cancelled: int = 0
+    max_unreconciled_gap: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -189,3 +258,18 @@ class ShotMetrics:
     barrier_violations: int = 0
     pauli_frame_stats: PauliFrameStats = dataclasses.field(default_factory=PauliFrameStats)
     speculation: SpeculationTotals | None = None
+    non_blocking: NonBlockingSlidingTotals | None = None
+    barrier_reaction_us: list[float] = dataclasses.field(default_factory=list)
+
+
+__all__ = [
+    "AbsorbingPatchState",
+    "HeldDoubleWindow",
+    "NonBlockingSlidingPatchState",
+    "NonBlockingSlidingTotals",
+    "PatchRunState",
+    "ShotMetrics",
+    "SpeculationTotals",
+    "SpeculativePatchState",
+    "StalledRound",
+]

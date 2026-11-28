@@ -399,8 +399,27 @@ class DecodeHierarchy:
                 and upstream.physical_edges.shape == downstream.physical_edges.shape
             ):
                 merged_edges = np.bitwise_xor(upstream.physical_edges, downstream.physical_edges)
+            merged_seams = downstream.seam_flips
+            if upstream.seam_flips is not None and downstream.seam_flips is not None:
+                faces = set(upstream.seam_flips.keys()) | set(downstream.seam_flips.keys())
+                merged_seams = {
+                    f: (
+                        frozenset(upstream.seam_flips.get(f, ()))
+                        ^ frozenset(downstream.seam_flips.get(f, ()))
+                    )
+                    for f in faces
+                }
+            elif upstream.seam_flips is not None:
+                merged_seams = upstream.seam_flips
+            merged_meta = (
+                downstream.metadata if downstream.metadata is not None else upstream.metadata
+            )
             return dataclasses.replace(
-                downstream, logical_flips=merged_flips, physical_edges=merged_edges
+                downstream,
+                logical_flips=merged_flips,
+                physical_edges=merged_edges,
+                seam_flips=merged_seams,
+                metadata=merged_meta,
             )
         return downstream
 
@@ -448,8 +467,16 @@ class DecodeHierarchy:
             "shot": shot_idx,
             "tier": tier_name,
             "patch": job.stream_id,
+            "stream_id": job.stream_id,
             "window_id": job.window_id,
+            "job_id": rec.job_id,
+            "server_id": rec.server_id,
+            "arrival_ticks": rec.arrival_ticks,
+            "start_ticks": rec.start_ticks,
+            "finish_ticks": rec.finish_ticks,
             "dur_ticks": rec.service_ticks,
+            "dropped": rec.dropped,
+            "converged": rec.result.converged,
         }
         if extra_payload:
             payload.update(extra_payload)
@@ -723,11 +750,14 @@ class DecodeHierarchy:
                                 "name": f"{_edge.src}->{_edge.dst}",
                             },
                         )
+                    ds_bits = (
+                        int(ds_job.syndrome.size)
+                        if ds_job.syndrome.size > 0
+                        else max(1, int(ds_job.metadata.get("size_bits", 1)))
+                    )
                     if _edge.link is None:
                         _after_link(
-                            TransferItem(
-                                0, ds_job.stream_id, send_start, max(1, int(ds_job.syndrome.size))
-                            ),
+                            TransferItem(0, ds_job.stream_id, send_start, ds_bits),
                             send_start,
                             False,
                         )
@@ -737,7 +767,7 @@ class DecodeHierarchy:
                                 item_id=ds_job.window_id,
                                 flow_id=ds_job.stream_id,
                                 arrival_ticks=send_start,
-                                size_bits=max(1, int(ds_job.syndrome.size)),
+                                size_bits=ds_bits,
                                 header_bits=64,
                             ),
                             send_start,

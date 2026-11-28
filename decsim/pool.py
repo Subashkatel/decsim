@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import heapq
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 
-from decsim.engine import Engine, ticks_to_us, us_to_ticks
+from decsim.engine import Engine, Event, ticks_to_us, us_to_ticks
 from decsim.interfaces import (
     BufferUnit,
     ConfidenceSignal,
@@ -76,6 +77,8 @@ def _with_service_ticks(res: DecodeResult, service_ticks: int) -> DecodeResult:
         escalated=res.escalated,
         tier_name=res.tier_name,
         energy_pj=res.energy_pj,
+        seam_flips=res.seam_flips,
+        metadata=res.metadata,
     )
 
 
@@ -94,6 +97,7 @@ class TierExecutionRecord:
     dropped: bool
     result: DecodeResult
     escalated: bool
+    server_id: int = -1
 
 
 @dataclasses.dataclass(slots=True)
@@ -110,6 +114,14 @@ class AsyncJobMeta:
     pending_read_wait: int = 0
     first_start: int = 0
     total_service: int = 0
+    cancelled: bool = False
+    enqueued: bool = False
+    in_batch: bool = False
+    engine: Engine | None = None
+    unit_idx: int = -1
+    slice_start_tick: int = 0
+    slice_run_ticks: int = 0
+    done_event: Event | None = None
 
 
 class DecoderPool:
@@ -131,9 +143,14 @@ class DecoderPool:
         thermal_domain: ThermalDomain | None = None,
         max_batch_size: int = 1,
         max_batch_wait_us: float = 0.0,
+        max_concurrent_per_stream: int | None = None,
     ) -> None:
         if num_units <= 0:
             raise ValueError(f"num_units must be >= 1, got {num_units!r}")
+        if max_concurrent_per_stream is not None and max_concurrent_per_stream <= 0:
+            raise ValueError(
+                f"max_concurrent_per_stream must be >= 1 or None, got {max_concurrent_per_stream!r}"
+            )
         if max_batch_size < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
         if max_batch_size > 1 and (
@@ -174,14 +191,26 @@ class DecoderPool:
         self.max_batch_size: int = int(max_batch_size)
         self.max_batch_wait_us: float = float(max_batch_wait_us)
         self.max_batch_wait_ticks: int = us_to_ticks(self.max_batch_wait_us)
+        self.max_concurrent_per_stream: int | None = (
+            int(max_concurrent_per_stream) if max_concurrent_per_stream is not None else None
+        )
 
-        self._unit_free_at: list[int] = [0] * num_units
-        self._unit_busy: list[bool] = [False] * num_units
+        self._busy_units: set[int] = set()
+        self._busy_count: int = 0
+        self._next_never_used: int = 0
+        self._recycled_free: list[int] = []
+        self._sync_free_heap: list[tuple[int, int]] = []
+        self._sync_next_never_used: int = 0
+        self._stream_inflight: dict[object, int] = {}
         self._ready_q: list[QueueJob] = []
         self._stalled_q: collections.deque[
-            tuple[DecodeJob, int, int, Callable[[TierExecutionRecord], None]]
+            tuple[int, DecodeJob, int, int, Callable[[TierExecutionRecord], None]]
         ] = collections.deque()
+        self._stalled_active: set[int] = set()
         self._async_meta: dict[int, AsyncJobMeta] = {}
+        self._cancelled_jobs: set[int] = set()
+        self._queued_count: int = 0
+        self._dead_ready_count: int = 0
         self._batch_pending: list[QueueJob] = []
         self._batch_ready_batches: collections.deque[list[QueueJob]] = collections.deque()
         self._batch_timer_gen: int = 0
@@ -193,17 +222,80 @@ class DecoderPool:
         self.escalations_out: int = 0
         self.timeouts: int = 0
         self.buffer_drops: int = 0
+        self.non_converged: int = 0
         self.total_busy_ticks: int = 0
+        self.wasted_speculative_jobs: int = 0
+        self.wasted_speculative_busy_ticks: int = 0
         self.service_samples_us: list[float] = []
         self._observed_evidence: EvidenceTag | None = None
 
+    def _peek_free_unit(self) -> int | None:
+        """Return lowest-indexed idle server unit in O(1) without claiming it."""
+        if self._recycled_free:
+            return self._recycled_free[0]
+        if self._next_never_used < self.num_units:
+            return self._next_never_used
+        return None
+
+    def _acquire_free_unit(self) -> int | None:
+        """Claim and return the lowest-indexed idle server unit in O(log(active))."""
+        if self._recycled_free:
+            u_idx = heapq.heappop(self._recycled_free)
+        elif self._next_never_used < self.num_units:
+            u_idx = self._next_never_used
+            self._next_never_used += 1
+        else:
+            return None
+        self._busy_units.add(u_idx)
+        self._busy_count += 1
+        return u_idx
+
+    def _release_unit(self, u_idx: int) -> None:
+        """Release server unit `u_idx` back to the min-heap in O(log(active))."""
+        if u_idx in self._busy_units:
+            self._busy_units.remove(u_idx)
+            self._busy_count -= 1
+            heapq.heappush(self._recycled_free, u_idx)
+
+    def _sync_earliest_free_ticks(self) -> int:
+        """Earliest free tick across all units for synchronous `execute_one` in O(1)."""
+        if self._sync_next_never_used < self.num_units:
+            return 0
+        return self._sync_free_heap[0][0] if self._sync_free_heap else 0
+
+    def _sync_claim_unit(self) -> tuple[int, int]:
+        """Claim `(unit_idx, free_at)` with minimum `(free_at, unit_idx)` in O(log(active))."""
+        if self._sync_free_heap and self._sync_free_heap[0][0] == 0:
+            free_at, u_idx = heapq.heappop(self._sync_free_heap)
+            return u_idx, free_at
+        if self._sync_next_never_used < self.num_units:
+            u_idx = self._sync_next_never_used
+            self._sync_next_never_used += 1
+            return u_idx, 0
+        free_at, u_idx = heapq.heappop(self._sync_free_heap)
+        return u_idx, free_at
+
+    @property
+    def instantaneous_utilization(self) -> float:
+        """Fraction of server units currently busy plus active queued pressure in O(1)."""
+        return (self._busy_count + self._queued_count) / self.num_units
+
     def reset_timing(self) -> None:
-        """Reset per-shot server/queue state while preserving cumulative telemetry."""
-        self._unit_free_at = [0] * self.num_units
-        self._unit_busy = [False] * self.num_units
+        """Reset per-shot server/queue state in O(active) while preserving cumulative telemetry."""
+        self._busy_units.clear()
+        self._busy_count = 0
+        self._next_never_used = 0
+        self._recycled_free.clear()
+        self._sync_free_heap.clear()
+        self._sync_next_never_used = 0
+        self._stream_inflight.clear()
         self._ready_q.clear()
         self._stalled_q.clear()
+        self._stalled_active.clear()
         self._async_meta.clear()
+        self._cancelled_jobs.clear()
+        self._queued_count = 0
+        self._dead_ready_count = 0
         self._batch_pending.clear()
         self._batch_ready_batches.clear()
         self._batch_timer_gen += 1
@@ -224,7 +316,10 @@ class DecoderPool:
         self.escalations_out = 0
         self.timeouts = 0
         self.buffer_drops = 0
+        self.non_converged = 0
         self.total_busy_ticks = 0
+        self.wasted_speculative_jobs = 0
+        self.wasted_speculative_busy_ticks = 0
         self.service_samples_us.clear()
         self._observed_evidence = None
         if self.buffer is not None and hasattr(self.buffer, "reset_stats"):
@@ -268,6 +363,8 @@ class DecoderPool:
                     escalated=res.escalated,
                     tier_name=res.tier_name,
                     energy_pj=res.energy_pj,
+                    seam_flips=res.seam_flips,
+                    metadata=res.metadata,
                 )
 
         service_ticks = res.service_ticks
@@ -313,6 +410,8 @@ class DecoderPool:
             escalated=res.escalated,
             tier_name=self.name,
             energy_pj=res.energy_pj,
+            seam_flips=res.seam_flips,
+            metadata=res.metadata,
         )
 
     def _compute_result(self, job: DecodeJob, *, enforce_timeout: bool = True) -> DecodeResult:
@@ -390,10 +489,14 @@ class DecoderPool:
         arrival_ticks: int,
         link_ticks: int = 0,
         on_complete: Callable[[TierExecutionRecord], None],
-    ) -> None:
-        """Enqueue `job` into this pool's live buffer & scheduler on `engine`."""
-        self._job_seq += 1
-        jid = self._job_seq
+        _existing_job_id: int | None = None,
+    ) -> int:
+        """Enqueue `job` into this pool's live buffer & scheduler on `engine`; return `job_id`."""
+        if _existing_job_id is None:
+            self._job_seq += 1
+            jid = self._job_seq
+        else:
+            jid = _existing_job_id
         unit_key = (self.name, job.stream_id, job.window_id, jid)
         now = max(engine.now, arrival_ticks)
 
@@ -411,12 +514,13 @@ class DecoderPool:
             admitted, buf_ready = self.buffer.write(unit, now)
             if not admitted:
                 if getattr(self.buffer, "on_full", "drop") == "stall" and not had_room:
-                    self._stalled_q.append((job, arrival_ticks, link_ticks, on_complete))
-                    return
+                    self._stalled_q.append((jid, job, arrival_ticks, link_ticks, on_complete))
+                    self._stalled_active.add(jid)
+                    return jid
                 on_complete(
                     self._dropped_record(job, jid, arrival_ticks, link_ticks, drop_ticks=now)
                 )
-                return
+                return jid
             effective_ready = buf_ready
 
         qjob = QueueJob(
@@ -431,15 +535,21 @@ class DecoderPool:
             speculation_depth=job.speculation_depth,
             payload=job,
         )
-        self._async_meta[jid] = AsyncJobMeta(
+        meta = AsyncJobMeta(
             job=job,
             unit_key=unit_key,
             arrival_ticks=arrival_ticks,
             link_ticks=link_ticks,
             on_complete=on_complete,
+            engine=engine,
         )
+        self._async_meta[jid] = meta
 
         def _make_ready() -> None:
+            if jid in self._cancelled_jobs or jid not in self._async_meta:
+                return
+            meta.enqueued = True
+            self._queued_count += 1
             if self.max_batch_size > 1:
                 self._enqueue_for_batch(engine, qjob)
             elif hasattr(self.scheduler, "enqueue_for_worker"):
@@ -452,15 +562,105 @@ class DecoderPool:
             engine.schedule_at(effective_ready, _make_ready, label=f"{self.name}:ready:{jid}")
         else:
             _make_ready()
+        return jid
+
+    def _dec_stream_inflight(self, stream_id: object) -> None:
+        if self.max_concurrent_per_stream is not None:
+            cur = self._stream_inflight.get(stream_id, 0)
+            if cur <= 1:
+                self._stream_inflight.pop(stream_id, None)
+            else:
+                self._stream_inflight[stream_id] = cur - 1
+
+    def cancel_async(
+        self,
+        job_id: int,
+        now: int,
+        *,
+        preempt_running: bool = False,
+    ) -> bool:
+        """Cancel a queued or running async job in O(1) amortized time.
+
+        - Queued or stalled jobs are tombstoned in O(1), removed lazily on pop
+          (with 2x amortized compaction of `_ready_q`), their buffer hold is
+          released, `on_complete` is suppressed, and `wasted_speculative_jobs`
+          is incremented.
+        - Running jobs:
+          - `preempt_running=False` (default, conservative non-preemptive drain):
+            suppresses `on_complete`, lets the server finish its current slice,
+            and accounts all consumed service ticks as wasted speculative work.
+          - `preempt_running=True` (preemptive abort at `now`): cancels any
+            pending slice or preemption-yield event, charges `[start, now]` to
+            both `total_busy_ticks` and `wasted_speculative_busy_ticks`, frees
+            the server unit immediately, and dispatches waiting jobs.
+        Returns True iff `job_id` was active and newly cancelled.
+        """
+        meta = self._async_meta.get(job_id)
+        if meta is None:
+            if job_id in self._stalled_active:
+                self._stalled_active.discard(job_id)
+                self._cancelled_jobs.add(job_id)
+                self.wasted_speculative_jobs += 1
+                return True
+            return False
+        if meta.cancelled:
+            return False
+
+        meta.cancelled = True
+        self._cancelled_jobs.add(job_id)
+        self.wasted_speculative_jobs += 1
+        eng = meta.engine
+
+        # Case 1: Job is currently executing on a server unit (or in yield overhead)
+        if meta.unit_idx >= 0 and meta.unit_idx in self._busy_units:
+            if preempt_running and not meta.in_batch:
+                u_idx = meta.unit_idx
+                if meta.done_event is not None:
+                    meta.done_event.cancel()
+                    meta.done_event = None
+                elapsed = max(0, min(meta.slice_run_ticks, now - meta.slice_start_tick))
+                unspent = max(0, meta.slice_run_ticks - elapsed)
+                self.total_busy_ticks = max(0, self.total_busy_ticks - unspent)
+                consumed = max(0, (meta.total_service - meta.slice_run_ticks) + elapsed)
+                self.wasted_speculative_busy_ticks += consumed
+                meta.unit_idx = -1
+                self._release_unit(u_idx)
+                self._dec_stream_inflight(meta.job.stream_id)
+                self._async_meta.pop(job_id, None)
+                if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
+                    _buf_release(self.buffer, meta.unit_key, now, notify_aqm=False)
+                if eng is not None:
+                    self._drain_stalled_async(eng)
+                    self._dispatch_async(eng)
+            return True
+
+        # Case 2: Job is queued (or awaiting buffer read-ready) — O(1) lazy tombstone
+        self._async_meta.pop(job_id, None)
+        if meta.enqueued:
+            meta.enqueued = False
+            self._queued_count = max(0, self._queued_count - 1)
+            self._dead_ready_count += 1
+            if self._ready_q and self._dead_ready_count * 2 >= len(self._ready_q):
+                self._ready_q = [q for q in self._ready_q if q.job_id in self._async_meta]
+                self._dead_ready_count = 0
+        if meta.total_service > 0:
+            self.wasted_speculative_busy_ticks += meta.total_service
+        if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
+            _buf_release(self.buffer, meta.unit_key, now, notify_aqm=False)
+        if eng is not None:
+            self._drain_stalled_async(eng)
+        return True
 
     def _pop_batch_via_scheduler(self, now: int, max_n: int) -> list[QueueJob]:
-        """Select up to `max_n` jobs from `_batch_pending` using `self.scheduler`."""
+        """Select up to `max_n` live jobs from `_batch_pending` using `self.scheduler`."""
         batch: list[QueueJob] = []
         while self._batch_pending and len(batch) < max_n:
             if hasattr(self.scheduler, "pop_next"):
-                batch.append(self.scheduler.pop_next(self._batch_pending, now))
+                qj = self.scheduler.pop_next(self._batch_pending, now)
             else:
-                batch.append(self._batch_pending.pop(0))
+                qj = self._batch_pending.pop(0)
+            if qj.job_id in self._async_meta:
+                batch.append(qj)
         return batch
 
     def _enqueue_for_batch(self, engine: Engine, qjob: QueueJob) -> None:
@@ -468,8 +668,9 @@ class DecoderPool:
         self._batch_pending.append(qjob)
         if len(self._batch_pending) >= self.max_batch_size:
             batch = self._pop_batch_via_scheduler(engine.now, self.max_batch_size)
-            self._batch_timer_gen += 1
-            self._batch_ready_batches.append(batch)
+            if batch:
+                self._batch_timer_gen += 1
+                self._batch_ready_batches.append(batch)
             return
 
         if len(self._batch_pending) == 1:
@@ -480,8 +681,9 @@ class DecoderPool:
                     return
                 batch = self._pop_batch_via_scheduler(engine.now, self.max_batch_size)
                 self._batch_timer_gen += 1
-                self._batch_ready_batches.append(batch)
-                self._dispatch_async(engine)
+                if batch:
+                    self._batch_ready_batches.append(batch)
+                    self._dispatch_async(engine)
 
             engine.schedule_in(
                 self.max_batch_wait_ticks,
@@ -493,136 +695,156 @@ class DecoderPool:
         if self.buffer is None:
             return
         while self._stalled_q:
-            job, arr_t, link_t, cb = self._stalled_q[0]
+            jid, job, arr_t, link_t, cb = self._stalled_q[0]
+            if jid not in self._stalled_active:
+                self._stalled_q.popleft()
+                continue
             if not _buf_has_room(self.buffer, max(1, int(job.syndrome.size))):
                 break
             self._stalled_q.popleft()
+            self._stalled_active.discard(jid)
             self.submit_async(
                 engine,
                 job,
                 arrival_ticks=arr_t,
                 link_ticks=link_t,
                 on_complete=cb,
+                _existing_job_id=jid,
             )
 
     def _dispatch_batch_async(self, engine: Engine) -> None:
-        """Execute formed micro-batches on idle units with deterministic batch timing."""
-        for unit_idx in range(self.num_units):
-            while not self._unit_busy[unit_idx] and self._batch_ready_batches:
-                batch = self._batch_ready_batches.popleft()
-                surviving: list[tuple[QueueJob, AsyncJobMeta]] = []
-                max_read_ready = engine.now
-                for qjob in batch:
-                    meta = self._async_meta.get(qjob.job_id)
-                    if meta is None:
-                        continue
-                    if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
-                        dropped, read_ready = _buf_dequeue_check(
-                            self.buffer, meta.unit_key, engine.now
-                        )
-                        if dropped:
-                            self._async_meta.pop(qjob.job_id, None)
-                            meta.on_complete(
-                                self._dropped_record(
-                                    meta.job,
-                                    qjob.job_id,
-                                    meta.arrival_ticks,
-                                    meta.link_ticks,
-                                    drop_ticks=engine.now,
-                                )
-                            )
-                            self._drain_stalled_async(engine)
-                            continue
-                        if read_ready > max_read_ready:
-                            max_read_ready = read_ready
-                    surviving.append((qjob, meta))
-
-                if not surviving:
+        """Execute formed micro-batches on idle units in O(log(active)) per launch."""
+        while self._batch_ready_batches and self._busy_count < self.num_units:
+            batch = self._batch_ready_batches.popleft()
+            surviving: list[tuple[QueueJob, AsyncJobMeta]] = []
+            max_read_ready = engine.now
+            for qjob in batch:
+                meta = self._async_meta.get(qjob.job_id)
+                if meta is None or meta.cancelled:
                     continue
-
-                jobs_in_batch = [m.job for _, m in surviving]
-                results = self._compute_batch_results(jobs_in_batch, enforce_timeout=False)
-                if self.timing is not None and hasattr(self.timing, "estimate_batch"):
-                    batch_sc = self.timing.estimate_batch(jobs_in_batch, results)
-                    batch_svc = batch_sc.total_ticks()
-                    self._observed_evidence = batch_sc.evidence
-                else:
-                    batch_svc = sum(r.service_ticks for r in results)
-
-                if self.timeout_ticks is not None and batch_svc > self.timeout_ticks:
-                    batch_svc = self.timeout_ticks
-                    self.timeouts += len(results)
-                    results = [
-                        DecodeResult(
-                            logical_flips=tuple(0 for _ in r.logical_flips),
-                            physical_edges=None,
-                            residual_syndrome=r.residual_syndrome,
-                            updated_weights=r.updated_weights,
-                            converged=False,
-                            confidence=r.confidence,
-                            cluster_evidence=r.cluster_evidence,
-                            forced_class_weight=r.forced_class_weight,
-                            service_ticks=batch_svc,
-                            stage_cycles=r.stage_cycles,
-                            timed_out=True,
-                            escalated=r.escalated,
-                            tier_name=r.tier_name,
-                            energy_pj=r.energy_pj,
+                if meta.enqueued:
+                    meta.enqueued = False
+                    self._queued_count = max(0, self._queued_count - 1)
+                if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
+                    dropped, read_ready = _buf_dequeue_check(self.buffer, meta.unit_key, engine.now)
+                    if dropped:
+                        self._async_meta.pop(qjob.job_id, None)
+                        meta.on_complete(
+                            self._dropped_record(
+                                meta.job,
+                                qjob.job_id,
+                                meta.arrival_ticks,
+                                meta.link_ticks,
+                                drop_ticks=engine.now,
+                            )
                         )
-                        for r in results
-                    ]
+                        self._drain_stalled_async(engine)
+                        continue
+                    if read_ready > max_read_ready:
+                        max_read_ready = read_ready
+                surviving.append((qjob, meta))
 
-                read_wait = max(0, max_read_ready - engine.now)
-                start_t = engine.now + read_wait
-                self._unit_busy[unit_idx] = True
-                self.total_busy_ticks += batch_svc
+            if not surviving:
+                continue
 
-                def _on_batch_done(
-                    u_idx: int = unit_idx,
-                    items: list[tuple[QueueJob, AsyncJobMeta]] = surviving,
-                    res_list: list[DecodeResult] = results,
-                    svc_t: int = batch_svc,
-                    st_t: int = start_t,
-                ) -> None:
-                    self._unit_busy[u_idx] = False
-                    finish = engine.now
-                    self.batches_executed += 1
-                    self.total_batch_jobs += len(items)
-                    recs_and_cbs: list[
-                        tuple[Callable[[TierExecutionRecord], None], TierExecutionRecord]
-                    ] = []
-                    for (qj, m), res in zip(items, res_list, strict=True):
-                        self._async_meta.pop(qj.job_id, None)
-                        if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
-                            _buf_release(self.buffer, m.unit_key, finish, notify_aqm=False)
-                        final_res = _with_service_ticks(res, svc_t)
-                        self.jobs_executed += 1
-                        self.service_samples_us.append(ticks_to_us(svc_t))
-                        total_q_wait = max(0, (finish - m.arrival_ticks) - svc_t)
-                        rec = TierExecutionRecord(
-                            tier_name=self.name,
-                            job_id=qj.job_id,
-                            arrival_ticks=m.arrival_ticks,
-                            start_ticks=st_t,
-                            finish_ticks=finish,
-                            queue_wait_ticks=total_q_wait,
-                            service_ticks=svc_t,
-                            link_ticks=m.link_ticks,
-                            dropped=False,
-                            result=final_res,
-                            escalated=False,
-                        )
-                        recs_and_cbs.append((m.on_complete, rec))
-                    self._drain_stalled_async(engine)
-                    for cb, rec in recs_and_cbs:
-                        cb(rec)
-                    self._dispatch_async(engine)
+            jobs_in_batch = [m.job for _, m in surviving]
+            results = self._compute_batch_results(jobs_in_batch, enforce_timeout=False)
+            if self.timing is not None and hasattr(self.timing, "estimate_batch"):
+                batch_sc = self.timing.estimate_batch(jobs_in_batch, results)
+                batch_svc = batch_sc.total_ticks()
+                self._observed_evidence = batch_sc.evidence
+            else:
+                batch_svc = sum(r.service_ticks for r in results)
 
-                engine.schedule_in(
-                    max(0, batch_svc + read_wait),
-                    _on_batch_done,
-                    label=f"{self.name}:u{unit_idx}:batch({len(surviving)})",
-                )
+            if self.timeout_ticks is not None and batch_svc > self.timeout_ticks:
+                batch_svc = self.timeout_ticks
+                self.timeouts += len(results)
+                results = [
+                    DecodeResult(
+                        logical_flips=tuple(0 for _ in r.logical_flips),
+                        physical_edges=None,
+                        residual_syndrome=r.residual_syndrome,
+                        updated_weights=r.updated_weights,
+                        converged=False,
+                        confidence=r.confidence,
+                        cluster_evidence=r.cluster_evidence,
+                        forced_class_weight=r.forced_class_weight,
+                        service_ticks=batch_svc,
+                        stage_cycles=r.stage_cycles,
+                        timed_out=True,
+                        escalated=r.escalated,
+                        tier_name=r.tier_name,
+                        energy_pj=r.energy_pj,
+                        seam_flips=r.seam_flips,
+                        metadata=r.metadata,
+                    )
+                    for r in results
+                ]
+
+            acquired_idx = self._acquire_free_unit()
+            assert acquired_idx is not None
+            unit_idx: int = acquired_idx
+            read_wait = max(0, max_read_ready - engine.now)
+            start_t = engine.now + read_wait
+            self.total_busy_ticks += batch_svc
+            for _, m in surviving:
+                m.unit_idx = unit_idx
+                m.in_batch = True
+
+            def _on_batch_done(
+                u_idx: int = unit_idx,
+                items: list[tuple[QueueJob, AsyncJobMeta]] = surviving,
+                res_list: list[DecodeResult] = results,
+                svc_t: int = batch_svc,
+                st_t: int = start_t,
+            ) -> None:
+                self._release_unit(u_idx)
+                finish = engine.now
+                self.batches_executed += 1
+                self.total_batch_jobs += len(items)
+                recs_and_cbs: list[
+                    tuple[Callable[[TierExecutionRecord], None], TierExecutionRecord]
+                ] = []
+                for (qj, m), res in zip(items, res_list, strict=True):
+                    m.unit_idx = -1
+                    m.in_batch = False
+                    self._async_meta.pop(qj.job_id, None)
+                    if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
+                        _buf_release(self.buffer, m.unit_key, finish, notify_aqm=False)
+                    if m.cancelled:
+                        self.wasted_speculative_busy_ticks += svc_t // max(1, len(items))
+                        continue
+                    final_res = _with_service_ticks(res, svc_t)
+                    self.jobs_executed += 1
+                    if not final_res.converged:
+                        self.non_converged += 1
+                    self.service_samples_us.append(ticks_to_us(svc_t))
+                    total_q_wait = max(0, (finish - m.arrival_ticks) - svc_t)
+                    rec = TierExecutionRecord(
+                        tier_name=self.name,
+                        job_id=qj.job_id,
+                        arrival_ticks=m.arrival_ticks,
+                        start_ticks=st_t,
+                        finish_ticks=finish,
+                        queue_wait_ticks=total_q_wait,
+                        service_ticks=svc_t,
+                        link_ticks=m.link_ticks,
+                        dropped=False,
+                        result=final_res,
+                        escalated=False,
+                        server_id=u_idx,
+                    )
+                    recs_and_cbs.append((m.on_complete, rec))
+                self._drain_stalled_async(engine)
+                for cb, rec in recs_and_cbs:
+                    cb(rec)
+                self._dispatch_async(engine)
+
+            engine.schedule_in(
+                max(0, batch_svc + read_wait),
+                _on_batch_done,
+                label=f"{self.name}:u{unit_idx}:batch({len(surviving)})",
+            )
 
     def _dispatch_async(self, engine: Engine) -> None:
         if self.max_batch_size > 1:
@@ -631,8 +853,13 @@ class DecoderPool:
         is_ws = hasattr(self.scheduler, "pop_for_worker")
         is_preempt = hasattr(self.scheduler, "slice_service")
 
-        def _launch_slice(unit_idx: int, qjob: QueueJob, meta: AsyncJobMeta) -> None:
-            self._unit_busy[unit_idx] = True
+        def _launch_slice(
+            unit_idx: int, qjob: QueueJob, meta: AsyncJobMeta, *, count_stream: bool = True
+        ) -> None:
+            if count_stream and self.max_concurrent_per_stream is not None:
+                sid = qjob.stream_id
+                self._stream_inflight[sid] = self._stream_inflight.get(sid, 0) + 1
+            meta.unit_idx = unit_idx
             rem = meta.remaining
             read_wait = meta.pending_read_wait
             meta.pending_read_wait = 0
@@ -647,6 +874,8 @@ class DecoderPool:
             else:
                 run_t, left_t = rem, 0
 
+            meta.slice_start_tick = engine.now + read_wait
+            meta.slice_run_ticks = run_t
             meta.total_service += run_t
             self.total_busy_ticks += run_t
 
@@ -656,24 +885,51 @@ class DecoderPool:
                 m: AsyncJobMeta = meta,
                 left: int = left_t,
             ) -> None:
+                m.done_event = None
+                if m.unit_idx != u_idx:
+                    return
+                if m.cancelled:
+                    m.unit_idx = -1
+                    self._release_unit(u_idx)
+                    self._dec_stream_inflight(qj.stream_id)
+                    finish = engine.now
+                    self._async_meta.pop(qj.job_id, None)
+                    self.wasted_speculative_busy_ticks += m.total_service
+                    if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
+                        _buf_release(self.buffer, m.unit_key, finish, notify_aqm=False)
+                    self._drain_stalled_async(engine)
+                    self._dispatch_async(engine)
+                    return
                 if is_preempt and left > 0:
                     m.remaining = left
-                    has_waiting = (
-                        any(bool(q) for q in getattr(self.scheduler, "_queues", ()))
-                        if is_ws
-                        else bool(self._ready_q)
-                    )
-                    if not has_waiting:
-                        _launch_slice(u_idx, qj, m)
+                    if self._queued_count <= 0:
+                        _launch_slice(u_idx, qj, m, count_stream=False)
                         return
                     ov = int(getattr(self.scheduler, "preempt_overhead_ticks", 0))
                     sched_any: Any = self.scheduler
                     sched_any.preemptions = int(getattr(sched_any, "preemptions", 0)) + 1
+                    m.slice_start_tick = engine.now
+                    m.slice_run_ticks = ov
                     m.total_service += ov
                     self.total_busy_ticks += ov
 
                     def _after_yield() -> None:
-                        self._unit_busy[u_idx] = False
+                        m.done_event = None
+                        if m.unit_idx != u_idx:
+                            return
+                        m.unit_idx = -1
+                        self._release_unit(u_idx)
+                        self._dec_stream_inflight(qj.stream_id)
+                        if m.cancelled:
+                            self._async_meta.pop(qj.job_id, None)
+                            self.wasted_speculative_busy_ticks += m.total_service
+                            if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
+                                _buf_release(self.buffer, m.unit_key, engine.now, notify_aqm=False)
+                            self._drain_stalled_async(engine)
+                            self._dispatch_async(engine)
+                            return
+                        m.enqueued = True
+                        self._queued_count += 1
                         if is_ws:
                             sched_any.enqueue_for_worker(u_idx, qj)
                         else:
@@ -681,14 +937,16 @@ class DecoderPool:
                         self._dispatch_async(engine)
 
                     if ov > 0:
-                        engine.schedule_in(
+                        m.done_event = engine.schedule_in(
                             ov, _after_yield, label=f"{self.name}:u{u_idx}:preempt:{qj.job_id}"
                         )
                     else:
                         _after_yield()
                     return
 
-                self._unit_busy[u_idx] = False
+                m.unit_idx = -1
+                self._release_unit(u_idx)
+                self._dec_stream_inflight(qj.stream_id)
                 finish = engine.now
                 self._async_meta.pop(qj.job_id, None)
                 if self.buffer is not None and _buf_contains(self.buffer, m.unit_key):
@@ -699,6 +957,8 @@ class DecoderPool:
                 assert m.result is not None
                 final_res = _with_service_ticks(m.result, svc_total)
                 self.jobs_executed += 1
+                if not final_res.converged:
+                    self.non_converged += 1
                 self.service_samples_us.append(ticks_to_us(svc_total))
                 total_q_wait = max(0, (finish - m.arrival_ticks) - svc_total)
                 rec = TierExecutionRecord(
@@ -713,59 +973,80 @@ class DecoderPool:
                     dropped=False,
                     result=final_res,
                     escalated=False,
+                    server_id=u_idx,
                 )
                 m.on_complete(rec)
                 self._dispatch_async(engine)
 
-            engine.schedule_in(
+            meta.done_event = engine.schedule_in(
                 max(0, run_t + read_wait),
                 _on_slice_done,
                 label=f"{self.name}:u{unit_idx}:j{qjob.job_id}",
             )
 
         ws_sched: Any = self.scheduler
-        for unit_idx in range(self.num_units):
-            while not self._unit_busy[unit_idx]:
-                if is_ws:
-                    qjob = ws_sched.pop_for_worker(unit_idx)
-                    if qjob is None:
+        while self._busy_count < self.num_units:
+            if is_ws:
+                peek_u = self._peek_free_unit()
+                if peek_u is None:
+                    break
+                qjob = ws_sched.pop_for_worker(peek_u)
+                if qjob is None:
+                    break
+            else:
+                if not self._ready_q:
+                    break
+                if self.max_concurrent_per_stream is not None:
+                    lim = self.max_concurrent_per_stream
+                    elig = [
+                        q
+                        for q in self._ready_q
+                        if q.job_id in self._async_meta
+                        and self._stream_inflight.get(q.stream_id, 0) < lim
+                    ]
+                    if not elig:
                         break
+                    qjob = self.scheduler.pop_next(elig, engine.now)
+                    self._ready_q.remove(qjob)
                 else:
-                    if not self._ready_q:
-                        break
                     qjob = self.scheduler.pop_next(self._ready_q, engine.now)
 
-                meta = self._async_meta.get(qjob.job_id)
-                if meta is None:
-                    continue
+            meta = self._async_meta.get(qjob.job_id)
+            if meta is None or meta.cancelled:
+                self._dead_ready_count = max(0, self._dead_ready_count - 1)
+                continue
+            if meta.enqueued:
+                meta.enqueued = False
+                self._queued_count = max(0, self._queued_count - 1)
 
-                if meta.result is None:
-                    read_ready = engine.now
-                    if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
-                        dropped, read_ready = _buf_dequeue_check(
-                            self.buffer, meta.unit_key, engine.now
-                        )
-                        if dropped:
-                            self._async_meta.pop(qjob.job_id, None)
-                            meta.on_complete(
-                                self._dropped_record(
-                                    meta.job,
-                                    qjob.job_id,
-                                    meta.arrival_ticks,
-                                    meta.link_ticks,
-                                    drop_ticks=engine.now,
-                                )
+            if meta.result is None:
+                read_ready = engine.now
+                if self.buffer is not None and _buf_contains(self.buffer, meta.unit_key):
+                    dropped, read_ready = _buf_dequeue_check(self.buffer, meta.unit_key, engine.now)
+                    if dropped:
+                        self._async_meta.pop(qjob.job_id, None)
+                        meta.on_complete(
+                            self._dropped_record(
+                                meta.job,
+                                qjob.job_id,
+                                meta.arrival_ticks,
+                                meta.link_ticks,
+                                drop_ticks=engine.now,
                             )
-                            self._drain_stalled_async(engine)
-                            continue
-                    res = self._compute_result(meta.job)
-                    read_wait = max(0, read_ready - engine.now)
-                    meta.result = res
-                    meta.remaining = res.service_ticks
-                    meta.pending_read_wait = read_wait
-                    meta.first_start = engine.now + read_wait
+                        )
+                        self._drain_stalled_async(engine)
+                        continue
+                res = self._compute_result(meta.job)
+                read_wait = max(0, read_ready - engine.now)
+                meta.result = res
+                meta.remaining = res.service_ticks
+                meta.pending_read_wait = read_wait
+                meta.first_start = engine.now + read_wait
 
-                _launch_slice(unit_idx, qjob, meta)
+            acquired_idx = self._acquire_free_unit()
+            assert acquired_idx is not None
+            unit_idx: int = acquired_idx
+            _launch_slice(unit_idx, qjob, meta)
 
     # ------------------------------------------------------------------
     # Synchronous Direct Helpers (for unit tests & standalone calls)
@@ -797,7 +1078,7 @@ class DecoderPool:
             if not admitted:
                 if getattr(self.buffer, "on_full", "drop") == "drop":
                     return self._dropped_record(job, jid, arrival_ticks, link_ticks)
-                effective_arrival = max(arrival_ticks, min(self._unit_free_at))
+                effective_arrival = max(arrival_ticks, self._sync_earliest_free_ticks())
             else:
                 effective_arrival = buf_ready
 
@@ -813,16 +1094,18 @@ class DecoderPool:
             service = total_sliced
             result = _with_service_ticks(result, service)
 
-        unit_idx = min(range(self.num_units), key=lambda i: self._unit_free_at[i])
-        start = max(effective_arrival, self._unit_free_at[unit_idx])
+        unit_idx, unit_free = self._sync_claim_unit()
+        start = max(effective_arrival, unit_free)
         queue_wait = max(0, start - arrival_ticks)
         finish = start + service
-        self._unit_free_at[unit_idx] = finish
+        heapq.heappush(self._sync_free_heap, (finish, unit_idx))
 
         if self.buffer is not None and _buf_contains(self.buffer, unit_key):
             _buf_release(self.buffer, unit_key, finish, notify_aqm=True)
 
         self.jobs_executed += 1
+        if not result.converged:
+            self.non_converged += 1
         self.total_busy_ticks += service
         self.service_samples_us.append(ticks_to_us(service))
 
@@ -838,6 +1121,7 @@ class DecoderPool:
             dropped=False,
             result=result,
             escalated=False,
+            server_id=unit_idx,
         )
 
     def build_report(self, total_horizon_ticks: int) -> TierReport:
@@ -871,6 +1155,7 @@ class DecoderPool:
             escalations_out=self.escalations_out,
             timeouts=self.timeouts,
             buffer_drops=self.buffer_drops,
+            non_converged=self.non_converged,
             mean_service_us=mean_us,
             p99_service_us=p99_us,
             utilization=util,
@@ -897,6 +1182,7 @@ class Tier:
     thermal_domain: ThermalDomain = dataclasses.field(default_factory=ThermalDomain)
     max_batch_size: int = 1
     max_batch_wait_us: float = 0.0
+    max_concurrent_per_stream: int | None = None
 
     def make_pool(self) -> DecoderPool:
         """Instantiate a stateful `DecoderPool` for this tier."""
@@ -914,4 +1200,5 @@ class Tier:
             thermal_domain=self.thermal_domain,
             max_batch_size=self.max_batch_size,
             max_batch_wait_us=self.max_batch_wait_us,
+            max_concurrent_per_stream=self.max_concurrent_per_stream,
         )

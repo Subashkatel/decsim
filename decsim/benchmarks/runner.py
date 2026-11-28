@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import gc
 import hashlib
 import json
 from collections.abc import Callable, Sequence
@@ -24,7 +25,13 @@ from decsim.observe.metrics import (
     summarize_reaction_times,
     wilson_ci,
 )
-from decsim.system import System, Task, _validate_process_backend, warmup_stim_for_threads
+from decsim.system import (
+    System,
+    Task,
+    _validate_process_backend,
+    _validate_process_system,
+    warmup_stim_for_threads,
+)
 from decsim.workloads import Workload
 
 
@@ -618,12 +625,17 @@ def _run_streaming_batch(
     """Execute one streaming batch inside a worker thread or process."""
     factory, workload, n_run, batch_seed, shot_offset = spec
     sys_inst = factory()
-    return sys_inst.run(
-        workload,
-        shots=n_run,
-        seed=batch_seed,
-        shot_offset=shot_offset,
-    )
+    try:
+        return sys_inst.run(
+            workload,
+            shots=n_run,
+            seed=batch_seed,
+            shot_offset=shot_offset,
+        )
+    finally:
+        sys_inst._window_model_cache.clear()
+        del sys_inst
+        gc.collect()
 
 
 def collect_streaming(
@@ -689,6 +701,8 @@ def collect_streaming(
         for task in tasks:
             batches = list(existing.get(task.name, ()))
             probe_sys = task.system_factory()
+            if backend == "process" and num_workers > 1:
+                _validate_process_system(probe_sys, task.name)
             cur_rk = _task_run_key(task, probe_sys)
             if batches:
                 prev_rk = batches[0].extra.get("run_key")

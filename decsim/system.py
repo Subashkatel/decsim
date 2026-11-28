@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import gc
 import multiprocessing
 import pickle
 import threading
@@ -968,15 +969,42 @@ class Task:
     metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
+def _validate_process_system(sys_obj: System, task_name: str) -> None:
+    """Validate that an instantiated `System` is safe for worker-process execution."""
+    if sys_obj.observers:
+        raise ValueError(
+            f"Task {task_name!r} attaches in-process observers ({len(sys_obj.observers)}), "
+            "which would silently lose events in worker processes. Use backend='thread' "
+            "when recording Perfetto/custom observers."
+        )
+    for tier in sys_obj.hierarchy.tiers.values():
+        if type(tier.decoder).__name__ == "SubprocessDecoder":
+            raise ValueError(
+                f"Task {task_name!r} tier {tier.name!r} uses SubprocessDecoder, which "
+                "cannot safely be shared across process workers. Use backend='thread'."
+            )
+
+
 def _run_task(task: Task) -> tuple[str, ShotReport]:
     sys_obj = task.system_factory()
     return (task.name, sys_obj.run(task.workload, shots=task.shots, seed=task.seed))
 
 
+def _run_task_process(task: Task) -> tuple[str, ShotReport]:
+    sys_obj = task.system_factory()
+    try:
+        _validate_process_system(sys_obj, task.name)
+        return (task.name, sys_obj.run(task.workload, shots=task.shots, seed=task.seed))
+    finally:
+        sys_obj._window_model_cache.clear()
+        del sys_obj
+        gc.collect()
+
+
 def _validate_process_backend(
     tasks: Sequence[Task], *, mp_start_method: str | None
 ) -> multiprocessing.context.BaseContext:
-    """Pre-flight safety checks for `backend='process'` (blocks silent hazards)."""
+    """Pre-flight safety checks for `backend='process'` without instantiating all N systems."""
     method = mp_start_method if mp_start_method is not None else "spawn"
     if method == "fork" and threading.active_count() > 1:
         raise RuntimeError(
@@ -985,23 +1013,19 @@ def _validate_process_backend(
             "or backend='thread'."
         )
     ctx = multiprocessing.get_context(method)
-    for task in tasks:
-        probe = task.system_factory()
-        if probe.observers:
-            raise ValueError(
-                f"Task {task.name!r} attaches in-process observers ({len(probe.observers)}), "
-                "which would silently lose events in worker processes. Use backend='thread' "
-                "when recording Perfetto/custom observers."
-            )
-        for tier in probe.hierarchy.tiers.values():
-            if type(tier.decoder).__name__ == "SubprocessDecoder":
-                raise ValueError(
-                    f"Task {task.name!r} tier {tier.name!r} uses SubprocessDecoder, which "
-                    "cannot safely be shared across process workers. Use backend='thread'."
-                )
-        if method != "fork":
+    if method != "fork":
+        checked_factories: set[int] = set()
+        checked_workloads: set[int] = set()
+        for task in tasks:
             try:
-                pickle.dumps((task.system_factory, task.workload))
+                fid = id(task.system_factory)
+                if fid not in checked_factories:
+                    pickle.dumps(task.system_factory)
+                    checked_factories.add(fid)
+                wid = id(task.workload)
+                if wid not in checked_workloads:
+                    pickle.dumps(task.workload)
+                    checked_workloads.add(wid)
             except Exception as exc:
                 raise TypeError(
                     f"Task {task.name!r} is not picklable for backend='process' "
@@ -1045,11 +1069,11 @@ def collect(
     if backend == "process" and num_workers > 1:
         mp_ctx = _validate_process_backend(tasks, mp_start_method=mp_start_method)
         if len(tasks) <= 1:
-            return [_run_task(t) for t in tasks]
+            return [_run_task_process(t) for t in tasks]
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=num_workers, mp_context=mp_ctx
         ) as pool:
-            return list(pool.map(_run_task, tasks))
+            return list(pool.map(_run_task_process, tasks))
     if num_workers <= 1 or len(tasks) <= 1:
         return [_run_task(t) for t in tasks]
 

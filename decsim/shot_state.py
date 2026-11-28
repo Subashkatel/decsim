@@ -209,6 +209,7 @@ class PatchRunState:
     buffer_key_by_round: dict[int, Any] = dataclasses.field(default_factory=dict)
     launched_windows: set[int] = dataclasses.field(default_factory=set)
     committed_windows: set[int] = dataclasses.field(default_factory=set)
+    last_synced_committed_count: int = 0
     frame_ready_ticks_by_window: dict[int, int] = dataclasses.field(default_factory=dict)
     window_landed_ticks_by_window: dict[int, int] = dataclasses.field(default_factory=dict)
     held_escalations: list[tuple[int, int, int, Callable[[int], None], int]] = dataclasses.field(

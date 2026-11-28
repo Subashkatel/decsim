@@ -1189,6 +1189,15 @@ class TimingCatalog:
             tuple[int, int, int, int, bool, bool, bool, bool], WindowErrorModel
         ] = {}
 
+    def __getstate__(self) -> dict[str, object]:
+        state = self.__dict__.copy()
+        state["_window_cache"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._window_cache = {}
+
     @property
     def num_rounds(self) -> int:
         """Total QPU rounds in this timing trace."""

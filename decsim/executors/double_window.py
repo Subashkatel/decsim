@@ -148,6 +148,7 @@ class AbsorbingDoubleWindowExecutor(WindowExecutor):
         if violated:
             runner.handle_barrier_violation(patch_state, held_window.strong_end_round)
         patch_state.committed_windows.add(held_window.owner_window_id)
+        runner.notify_dependency_ready(patch_state, held_window.owner_window_id)
         holder_tier = held_window.retention_holder_tier or runner.system.hierarchy.entry_tier
         runner.finish_window_feedback(
             patch_state=patch_state,

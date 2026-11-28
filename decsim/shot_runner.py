@@ -14,7 +14,13 @@ import numpy as np
 
 from decsim.buffers.aqm import NoAQM
 from decsim.buffers.buffers import SyndromeBuffer
-from decsim.controller.controller import Controller
+from decsim.controller.controller import (
+    Controller,
+    Digitizer,
+    EventFormer,
+    PulseGenerator,
+    RoundPacker,
+)
 from decsim.dem.model import FaultCatalog, TimingCatalog, WindowErrorModel
 from decsim.engine import Engine, ticks_to_us, us_to_ticks
 from decsim.escalation.scopes import DoubleWindow
@@ -34,6 +40,7 @@ from decsim.interfaces import BufferUnit, DecodeJob, TransferItem
 from decsim.observe.metrics import LatencyBreakdown
 from decsim.pauli_frame.frame import PauliFrame
 from decsim.pool import _buffer_has_room
+from decsim.qpu.qpu import QPU
 from decsim.shot_state import (
     NonBlockingSlidingTotals,
     PatchRunState,
@@ -43,6 +50,7 @@ from decsim.shot_state import (
     _buffer_occupancy_units,
     _erased_detectors_to_edges,
 )
+from decsim.windows.retention import RoundRetention
 from decsim.windows.schemes import (
     AdaptiveWindow,
     NonBlockingSlidingWindow,
@@ -207,21 +215,44 @@ class ShotRunner:
             return False
         if system.uplink is not None or system.observers:
             return False
-        if system.barrier_mode != "observe":
-            return False
-        if system.qpu.get_zone(patch_state.patch.zone_name).burst_prob > 0.0:
-            return False
-        if type(system.controller) is not Controller:
-            return False
-        syndrome_buffer = system.syndrome_buffer
-        if (
-            type(syndrome_buffer) is not SyndromeBuffer
-            or getattr(syndrome_buffer, "on_full", "drop") == "stall"
+        if system.barrier_mode != "observe" and any(
+            patch.t_barrier_rounds for patch in self.workload.patches
         ):
             return False
-        if not isinstance(getattr(syndrome_buffer, "aqm", None), NoAQM):
+        if not getattr(system.qpu, "supports_timing_batch", type(system.qpu) is QPU):
             return False
-        return not isinstance(system.window_manager, AdaptiveWindow)
+        if hasattr(system.qpu, "next_round_tick"):
+            return False
+        if hasattr(system.qpu, "get_zone"):
+            if system.qpu.get_zone(patch_state.patch.zone_name).burst_prob > 0.0:
+                return False
+        controller = system.controller
+        default_controller_batchable = (
+            type(controller) is Controller
+            and type(controller.digitizer) is Digitizer
+            and type(controller.event_former) is EventFormer
+            and type(controller.packer) is RoundPacker
+            and type(controller.pulse_gen) is PulseGenerator
+            and not hasattr(controller, "ingest_round_async")
+            and not hasattr(controller, "send_feedback_async")
+            and not hasattr(controller.pulse_gen, "issue_feedback_async")
+        )
+        if not getattr(controller, "supports_timing_batch", default_controller_batchable):
+            return False
+        syndrome_buffer = system.syndrome_buffer
+        default_buffer_batchable = (
+            type(syndrome_buffer) is SyndromeBuffer
+            and getattr(syndrome_buffer, "on_full", "drop") != "stall"
+            and isinstance(getattr(syndrome_buffer, "aqm", None), NoAQM)
+        )
+        if not getattr(syndrome_buffer, "supports_timing_batch", default_buffer_batchable):
+            return False
+        default_window_batchable = not isinstance(
+            system.window_manager, AdaptiveWindow
+        ) and not hasattr(system.window_manager, "make_executor")
+        return bool(
+            getattr(system.window_manager, "supports_timing_batch", default_window_batchable)
+        )
 
     def _index_plan_spec(self, patch_state: PatchRunState, window_spec: WindowSpec) -> None:
         end_round_key = max(0, window_spec.end_round - 1)
@@ -748,11 +779,13 @@ class ShotRunner:
         """Dispatch every planned window whose rounds and dependencies are satisfied."""
         if patch_state.indexed_plan_count < len(patch_state.plans):
             self._sync_plan_index(patch_state)
-        if not patch_state.committed_windows.issubset(patch_state.notified_dependency_windows):
-            for committed_window_id in (
-                patch_state.committed_windows - patch_state.notified_dependency_windows
-            ):
-                self.notify_dependency_ready(patch_state, committed_window_id)
+        if patch_state.last_synced_committed_count != len(patch_state.committed_windows):
+            if not patch_state.committed_windows.issubset(patch_state.notified_dependency_windows):
+                for committed_window_id in (
+                    patch_state.committed_windows - patch_state.notified_dependency_windows
+                ):
+                    self.notify_dependency_ready(patch_state, committed_window_id)
+            patch_state.last_synced_committed_count = len(patch_state.committed_windows)
         self.executor.on_patch_progress(patch_state)
         if not patch_state.ready_candidates:
             return
@@ -1094,32 +1127,95 @@ class ShotRunner:
         soft_multiplier = 1 + system.controller.digitizer.soft_iq_bits
         size_bits = max(1, catalog.bits_per_round * soft_multiplier)
         system.controller.digitizer.packets_digitized += emitted_count
+        if system.controller.event_former_in_controller:
+            system.controller.event_former.events_formed += emitted_count
         system.controller.packer._seq += emitted_count
         retention = system.retention
-        for round_index in range(start_round, end_round_inclusive + 1):
-            round_ticks = int(patch_state.round_timestamps_ticks[round_index])
-            controller_ticks = round_ticks + readout_latency_ticks
-            patch_state.actual_round_ticks_by_round[round_index] = round_ticks
-            unit_key = (self.shot_index, patch_id, round_index)
-            unit = BufferUnit(
-                unit_key=unit_key,
-                stream_id=patch_id,
-                size_bits=size_bits,
-                arrival_ticks=controller_ticks,
+        syndrome_buffer = system.syndrome_buffer
+        can_bulk_insert = (
+            type(syndrome_buffer) is SyndromeBuffer
+            and isinstance(syndrome_buffer.aqm, NoAQM)
+            and type(retention) is RoundRetention
+            and retention.primary_buffer is syndrome_buffer
+            and retention.mode == "pin_until_landed"
+            and retention.shadow_buffer is None
+            and syndrome_buffer.has_room(
+                size_bits=size_bits * emitted_count,
+                units=emitted_count,
             )
-            admitted, buffer_ticks = retention.ingest(unit, controller_ticks)
-            if not admitted:
-                self.metrics.round_drop_count += 1
-            else:
+        )
+        if can_bulk_insert:
+            assert isinstance(syndrome_buffer, SyndromeBuffer)
+            assert isinstance(retention, RoundRetention)
+            stream_keys = retention._primary_stream_keys.setdefault(patch_id, set())
+            previous_stream_occupancy = len(stream_keys)
+            for round_index in range(start_round, end_round_inclusive + 1):
+                round_ticks = int(patch_state.round_timestamps_ticks[round_index])
+                controller_ticks = round_ticks + readout_latency_ticks
+                patch_state.actual_round_ticks_by_round[round_index] = round_ticks
+                unit_key = (self.shot_index, patch_id, round_index)
+                unit = BufferUnit(
+                    unit_key=unit_key,
+                    stream_id=patch_id,
+                    size_bits=size_bits,
+                    arrival_ticks=controller_ticks,
+                )
+                syndrome_buffer._advance_time(controller_ticks)
+                syndrome_buffer._entries[unit_key] = (unit, controller_ticks)
+                syndrome_buffer._used_bits += size_bits
+                syndrome_buffer.stats.writes_admitted += 1
+                current_units = len(syndrome_buffer._entries)
+                if current_units > syndrome_buffer.stats.peak_units:
+                    syndrome_buffer.stats.peak_units = current_units
+                if syndrome_buffer._used_bits > syndrome_buffer.stats.peak_bits:
+                    syndrome_buffer.stats.peak_bits = syndrome_buffer._used_bits
+                retention._key_stream[unit_key] = patch_id
+                stream_keys.add(unit_key)
                 patch_state.buffer_key_by_round[round_index] = unit_key
-            patch_state.round_ready_ticks_by_round[round_index] = buffer_ticks
-            patch_state.readout_latency_ticks_by_round[round_index] = readout_latency_ticks
-            patch_state.uplink_latency_ticks_by_round[round_index] = 0
-            patch_state.buffer_latency_ticks_by_round[round_index] = max(
-                0, buffer_ticks - controller_ticks
-            )
-            patch_state.erased_detectors_by_round[round_index] = ()
-            self._mark_round_landed(patch_state, round_index)
+                patch_state.round_ready_ticks_by_round[round_index] = controller_ticks
+                patch_state.readout_latency_ticks_by_round[round_index] = readout_latency_ticks
+                patch_state.uplink_latency_ticks_by_round[round_index] = 0
+                patch_state.buffer_latency_ticks_by_round[round_index] = 0
+                patch_state.erased_detectors_by_round[round_index] = ()
+                self._mark_round_landed(patch_state, round_index)
+            new_stream_occupancy = len(stream_keys)
+            if new_stream_occupancy > retention.peak_units_per_stream.get(patch_id, 0):
+                retention.peak_units_per_stream[patch_id] = new_stream_occupancy
+            if retention.per_stream_capacity_units is not None:
+                capacity_limit = retention.per_stream_capacity_units
+                overflow_delta = max(0, new_stream_occupancy - capacity_limit) - max(
+                    0, previous_stream_occupancy - capacity_limit
+                )
+                if overflow_delta > 0:
+                    retention.per_stream_overflows += overflow_delta
+                    retention.overflow_events_per_stream[patch_id] = (
+                        retention.overflow_events_per_stream.get(patch_id, 0) + overflow_delta
+                    )
+        else:
+            for round_index in range(start_round, end_round_inclusive + 1):
+                round_ticks = int(patch_state.round_timestamps_ticks[round_index])
+                controller_ticks = round_ticks + readout_latency_ticks
+                patch_state.actual_round_ticks_by_round[round_index] = round_ticks
+                unit_key = (self.shot_index, patch_id, round_index)
+                unit = BufferUnit(
+                    unit_key=unit_key,
+                    stream_id=patch_id,
+                    size_bits=size_bits,
+                    arrival_ticks=controller_ticks,
+                )
+                admitted, buffer_ticks = retention.ingest(unit, controller_ticks)
+                if not admitted:
+                    self.metrics.round_drop_count += 1
+                else:
+                    patch_state.buffer_key_by_round[round_index] = unit_key
+                patch_state.round_ready_ticks_by_round[round_index] = buffer_ticks
+                patch_state.readout_latency_ticks_by_round[round_index] = readout_latency_ticks
+                patch_state.uplink_latency_ticks_by_round[round_index] = 0
+                patch_state.buffer_latency_ticks_by_round[round_index] = max(
+                    0, buffer_ticks - controller_ticks
+                )
+                patch_state.erased_detectors_by_round[round_index] = ()
+                self._mark_round_landed(patch_state, round_index)
         occupancy_units = _buffer_occupancy_units(system.syndrome_buffer)
         if occupancy_units > self.metrics.peak_buffer_units:
             self.metrics.peak_buffer_units = occupancy_units

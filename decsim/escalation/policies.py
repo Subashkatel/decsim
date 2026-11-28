@@ -94,10 +94,10 @@ class KeepTable:
         entry = self._table.get(key)
         if entry is None:
             return authoritative_flips
-        delta = tuple(
-            (int(a) ^ int(b)) & 1
-            for a, b in zip(entry.provisional_flips, authoritative_flips, strict=True)
-        )
+        width = max(len(entry.provisional_flips), len(authoritative_flips))
+        prov_padded = entry.provisional_flips + (0,) * (width - len(entry.provisional_flips))
+        auth_padded = authoritative_flips + (0,) * (width - len(authoritative_flips))
+        delta = tuple((int(a) ^ int(b)) & 1 for a, b in zip(prov_padded, auth_padded, strict=True))
         entry.reconciled = True
         entry.delta_applied = delta
         if any(delta):

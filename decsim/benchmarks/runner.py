@@ -33,6 +33,7 @@ def _obj_params(obj: Any) -> dict[str, Any] | None:
         return None
     out: dict[str, Any] = {"type": type(obj).__name__}
     for attr in (
+        "name",
         "latency_us",
         "latency_ticks",
         "cycles",
@@ -56,10 +57,46 @@ def _obj_params(obj: Any) -> dict[str, Any] | None:
         "min_slack_ticks",
         "alpha",
         "beta",
+        "commit_rounds",
         "buffer_rounds",
+        "a_rounds",
+        "b_rounds",
+        "min_buffer",
+        "max_buffer",
+        "initial_buffer",
+        "max_speculation_depth",
         "absorbing",
         "restart_reread_buffer_regions",
         "window_aware",
+        "round_us",
+        "round_ticks",
+        "gate_us",
+        "transport_us",
+        "readout_us",
+        "burst_prob",
+        "burst_error_multiplier",
+        "output_error_rate",
+        "p_in",
+        "levels",
+        "gap_threshold",
+        "adc_latency_ticks",
+        "soft_iq_bits",
+        "xor_latency_ticks",
+        "pack_latency_ticks",
+        "pulse_latency_ticks",
+        "event_former_in_controller",
+        "capacity_units",
+        "capacity_bits",
+        "on_full",
+        "mode",
+        "max_credits",
+        "write_cycles",
+        "rollback_penalty_ticks",
+        "stage",
+        "budget_mw",
+        "congestion_threshold",
+        "quantum_ticks",
+        "preempt_overhead_ticks",
     ):
         val = getattr(obj, attr, None)
         if isinstance(val, (bool, int, float, str)):
@@ -79,9 +116,15 @@ def _system_config_fingerprint(sys_inst: System) -> str:
             "num_units": t.num_units,
             "timing": _obj_params(t.timing),
             "confidence": _obj_params(t.confidence),
+            "scheduler": _obj_params(t.scheduler),
+            "buffer": _obj_params(t.buffer),
+            "predecoder": _obj_params(t.predecoder),
+            "predecoder_timing": _obj_params(getattr(t, "predecoder_timing", None)),
+            "thermal_domain": _obj_params(getattr(t, "thermal_domain", None)),
             "timeout_ticks": t.timeout_ticks,
             "max_batch_size": t.max_batch_size,
             "max_batch_wait_us": t.max_batch_wait_us,
+            "max_concurrent_per_stream": t.max_concurrent_per_stream,
         }
         for t in sys_inst.hierarchy.tiers.values()
     ]
@@ -93,25 +136,49 @@ def _system_config_fingerprint(sys_inst: System) -> str:
             "policy": _obj_params(e.policy),
             "scope": _obj_params(e.scope),
             "link": _obj_params(e.link),
+            "race_group": e.race_group,
+            "max_retries": getattr(e, "max_retries", 0),
+            "race_policy": getattr(e, "race_policy", "first"),
         }
         for e in sys_inst.hierarchy.edges
     ]
     wm = sys_inst.window_manager
-    wm_desc = {
-        "type": type(wm).__name__,
-        "commit_rounds": getattr(wm, "commit_rounds", None),
-        "buffer_rounds": getattr(wm, "buffer_rounds", None),
-        "a_rounds": getattr(wm, "a_rounds", None),
-        "b_rounds": getattr(wm, "b_rounds", None),
-        "max_speculation_depth": getattr(wm, "max_speculation_depth", None),
-    }
+    wm_desc = _obj_params(wm)
+    qpu = sys_inst.qpu
+    qpu_zones = getattr(qpu, "zones", None)
+    qpu_desc: dict[str, Any] = _obj_params(qpu)
+    if isinstance(qpu_zones, dict):
+        qpu_desc["zones"] = {
+            zname: {
+                **_obj_params(zone),
+                "round_clock": _obj_params(getattr(zone, "round_clock", None)),
+            }
+            for zname, zone in sorted(qpu_zones.items())
+        }
+    qpu_desc["magic_factory"] = _obj_params(getattr(qpu, "magic_factory", None))
+    ctrl = sys_inst.controller
+    ctrl_desc: dict[str, Any] = _obj_params(ctrl)
+    for sub_attr in ("digitizer", "event_former", "packer", "pulse_gen"):
+        sub_obj = getattr(ctrl, sub_attr, None)
+        if sub_obj is not None:
+            ctrl_desc[sub_attr] = _obj_params(sub_obj)
     payload = json.dumps(
         {
             "tiers": tiers_desc,
             "edges": edges_desc,
             "window": wm_desc,
+            "qpu": qpu_desc,
+            "controller": ctrl_desc,
+            "uplink": _obj_params(sys_inst.uplink),
+            "feedback_link": _obj_params(sys_inst.feedback_link),
+            "syndrome_buffer": _obj_params(sys_inst.syndrome_buffer),
+            "retention": _obj_params(sys_inst.retention),
+            "pauli_frame": _obj_params(sys_inst.pauli_frame),
             "deadline_ticks": sys_inst.deadline_ticks,
             "barrier_mode": sys_inst.barrier_mode,
+            "barrier_violation_policy": sys_inst.barrier_violation_policy,
+            "sync_entangled_barriers": sys_inst.sync_entangled_barriers,
+            "thermal_model": sys_inst.thermal_model,
         },
         sort_keys=True,
     )

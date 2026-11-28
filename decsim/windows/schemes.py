@@ -286,11 +286,13 @@ class ParallelWindow:
 
 
 class AdaptiveWindow:
-    """ADaPT (2605.01149) / Mishima (2605.14637) adaptive window & hypertuner.
+    """Lightweight confidence-reactive sliding-window buffer heuristic.
 
-    Dynamically scales `buffer_rounds` within `[min_buffer, max_buffer]` based
-    on observed confidence score and defect density. Low confidence widens the
-    buffer for subsequent windows; high confidence shrinks it to cut latency.
+    Adjusts `buffer_rounds` within `[min_buffer, max_buffer]` for *subsequent*
+    windows based on scalar confidence scores. For same-window enlarged retries
+    (ADaPT, arXiv:2605.01149; Mishima STCG, arXiv:2605.14637), plug in a guarded
+    same-tier retry `TierEdge(src=t, dst=t, max_retries=1)` or a custom
+    `WindowManagerProtocol` with `make_executor(runner)`.
     """
 
     def __init__(

@@ -305,10 +305,15 @@ class LinkBench:
         """Execute exact discrete-event link benchmark."""
         events: list[ArrivalEvent] = self.driver.generate()
         eng = Engine()
-        if hasattr(self.link, "reset_for_shot"):
+        if hasattr(self.link, "reset_stats"):
+            self.link.reset_stats()
+        elif hasattr(self.link, "reset_for_shot"):
             self.link.reset_for_shot()
-        if hasattr(self.link, "stats"):
-            self.link.stats = LinkStats()
+        elif hasattr(self.link, "stats"):
+            try:
+                self.link.stats = LinkStats()
+            except AttributeError:
+                pass
         if hasattr(self.link, "attach_engine"):
             self.link.attach_engine(eng)
 
@@ -335,6 +340,8 @@ class LinkBench:
                         delivered[0] += 1
                         bits_delivered[0] += rx_it.total_bits
                         latencies_us.append(ticks_to_us(max(0, tick - rx_it.arrival_ticks)))
+                        if hasattr(self.link, "release_credit"):
+                            self.link.release_credit(tick, 1)
 
                 self.link.send(it, eng.now, _on_rx)
 
@@ -629,10 +636,16 @@ class DecoderBench:
                 if self.timing is not None:
                     stages = self.timing.estimate(job, res)
                     svc_ticks = stages.total_ticks()
-                svc_ticks += conf_ticks
+                    if conf_ticks and stages.confidence == 0:
+                        svc_ticks += conf_ticks
+                else:
+                    svc_ticks += conf_ticks
 
                 if use_seam_prop and sp.commit_end < patch.total_rounds:
-                    wm.apply_commit_seam(res.physical_edges, residual_dets)
+                    if res.physical_edges is not None:
+                        wm.apply_commit_seam(res.physical_edges, residual_dets)
+                    elif res.seam_flips is not None:
+                        wm.apply_seam_flips(res.seam_flips, residual_dets)
 
                 cycles_list.append(stages.total_cycles if stages is not None else 0)
                 bank_list.append(stages.bank_conflict_cycles if stages is not None else 0)

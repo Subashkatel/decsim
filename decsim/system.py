@@ -178,17 +178,30 @@ class System:
                         "NonBlockingSlidingWindow supports 1- or 2-tier non-racing hierarchies; "
                         f"found downstream edges or race_group on {_edge.src!r}->{_edge.dst!r}."
                     )
-        self.syndrome_buffer: SyndromeBufferProtocol = (
-            syndrome_buffer
-            if syndrome_buffer is not None
-            else SyndromeBuffer(capacity_units=256, on_full="drop")
-        )
+        if (
+            syndrome_buffer is not None
+            and retention is not None
+            and hasattr(retention, "primary_buffer")
+            and retention.primary_buffer is not syndrome_buffer
+        ):
+            raise ValueError(
+                "syndrome_buffer and retention.primary_buffer must refer to the same buffer "
+                "instance when both are explicitly supplied."
+            )
+        if syndrome_buffer is not None:
+            self.syndrome_buffer: SyndromeBufferProtocol = syndrome_buffer
+        elif retention is not None and hasattr(retention, "primary_buffer"):
+            self.syndrome_buffer = retention.primary_buffer
+        else:
+            self.syndrome_buffer = SyndromeBuffer(capacity_units=256, on_full="drop")
         self.retention = (
             retention
             if retention is not None
             else RoundRetention(self.syndrome_buffer, mode="pin_until_landed")
         )
-        if self.retention.primary_tier is None:
+        if getattr(self.retention, "primary_tier", None) is None and hasattr(
+            self.retention, "primary_tier"
+        ):
             self.retention.primary_tier = self.hierarchy.entry_tier
         self.uplink = uplink
         self.feedback_link = feedback_link

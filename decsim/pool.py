@@ -147,6 +147,48 @@ class AsyncJobMeta:
     done_event: Event | None = None
 
 
+def combine_residual_results(
+    upstream: DecodeResult,
+    downstream: DecodeResult,
+) -> DecodeResult:
+    """XOR-combine upstream and downstream flips, physical edges, and named seams."""
+    merged_flips = downstream.logical_flips
+    if len(upstream.logical_flips) == len(downstream.logical_flips):
+        merged_flips = tuple(
+            (upstream_bit ^ downstream_bit) & 1
+            for upstream_bit, downstream_bit in zip(
+                upstream.logical_flips, downstream.logical_flips, strict=True
+            )
+        )
+    merged_edges = downstream.physical_edges
+    if (
+        upstream.physical_edges is not None
+        and downstream.physical_edges is not None
+        and upstream.physical_edges.shape == downstream.physical_edges.shape
+    ):
+        merged_edges = np.bitwise_xor(upstream.physical_edges, downstream.physical_edges)
+    merged_seams = downstream.seam_flips
+    if upstream.seam_flips is not None and downstream.seam_flips is not None:
+        faces = set(upstream.seam_flips.keys()) | set(downstream.seam_flips.keys())
+        merged_seams = {
+            face_name: (
+                frozenset(upstream.seam_flips.get(face_name, ()))
+                ^ frozenset(downstream.seam_flips.get(face_name, ()))
+            )
+            for face_name in faces
+        }
+    elif upstream.seam_flips is not None:
+        merged_seams = upstream.seam_flips
+    merged_metadata = downstream.metadata if downstream.metadata is not None else upstream.metadata
+    return dataclasses.replace(
+        downstream,
+        logical_flips=merged_flips,
+        physical_edges=merged_edges,
+        seam_flips=merged_seams,
+        metadata=merged_metadata,
+    )
+
+
 class DecoderPool:
     """Multi-unit hardware pool executing DecodeJobs with pluggable Scheduler & Buffer."""
 
@@ -161,6 +203,7 @@ class DecoderPool:
         buffer: SyndromeBufferProtocol | None = None,
         scheduler: Scheduler | None = None,
         predecoder: PreDecoder | None = None,
+        predecoder_timing: TimingModel | None = None,
         timeout_ticks: int | None = None,
         footprint: HardwareFootprint | None = None,
         thermal_domain: ThermalDomain | None = None,
@@ -195,6 +238,7 @@ class DecoderPool:
         self.buffer = buffer
         self.scheduler: Scheduler = scheduler if scheduler is not None else FifoScheduler()
         self.predecoder = predecoder
+        self.predecoder_timing = predecoder_timing
         self.timeout_ticks = timeout_ticks
         decoder_footprint = getattr(decoder, "footprint", None)
         self.footprint = (
@@ -356,12 +400,47 @@ class DecoderPool:
         if self.predecoder is not None and hasattr(self.predecoder, "reset_stats"):
             self.predecoder.reset_stats()
 
+    def _estimate_predecoder_result(
+        self, job: DecodeJob, predecode_result: DecodeResult
+    ) -> tuple[int, StageCycles | None]:
+        """Compute pre-decoder latency ticks and stage cycles."""
+        if self.predecoder_timing is not None:
+            stage_cycles = self.predecoder_timing.estimate(job, predecode_result)
+            return stage_cycles.total_ticks(), stage_cycles
+        return predecode_result.service_ticks, predecode_result.stage_cycles
+
+    @staticmethod
+    def _build_predecode_downstream_job(
+        job: DecodeJob, predecode_result: DecodeResult
+    ) -> DecodeJob:
+        """Forward residual syndrome and/or updated weights from a pre-decoder miss."""
+        next_syndrome = job.syndrome
+        if (
+            predecode_result.residual_syndrome is not None
+            and predecode_result.residual_syndrome.shape == job.syndrome.shape
+        ):
+            next_syndrome = predecode_result.residual_syndrome
+        next_prior_weights = (
+            predecode_result.updated_weights
+            if predecode_result.updated_weights is not None
+            else job.prior_weights
+        )
+        if next_syndrome is job.syndrome and next_prior_weights is job.prior_weights:
+            return job
+        return dataclasses.replace(
+            job,
+            syndrome=next_syndrome,
+            prior_weights=next_prior_weights,
+        )
+
     def _finalize_result(
         self,
         job: DecodeJob,
         result: DecodeResult,
         *,
         enforce_timeout: bool = True,
+        use_main_timing: bool = True,
+        extra_service_ticks: int = 0,
     ) -> DecodeResult:
         """Attach confidence, timing, and timeout enforcement to a decoded `DecodeResult`."""
         confidence = result.confidence
@@ -370,18 +449,19 @@ class DecoderPool:
         if self.confidence is not None and confidence is None:
             confidence = self.confidence.score(job, result)
             confidence_added = True
-            if self.timing is not None:
+            if use_main_timing and self.timing is not None:
                 result_for_timing = _clone_result(result, confidence=confidence)
 
         service_ticks = result.service_ticks
         stage_cycles: StageCycles | None = result.stage_cycles
-        if self.timing is not None:
+        if use_main_timing and self.timing is not None:
             stage_cycles = self.timing.estimate(job, result_for_timing)
             service_ticks = stage_cycles.total_ticks()
             if confidence_added and confidence is not None and stage_cycles.confidence == 0:
                 service_ticks += confidence.compute_ticks
         elif confidence_added and confidence is not None:
             service_ticks += confidence.compute_ticks
+        service_ticks += extra_service_ticks
         if stage_cycles is not None:
             self._observed_evidence = stage_cycles.evidence
 
@@ -414,35 +494,125 @@ class DecoderPool:
         )
 
     def _compute_result(self, job: DecodeJob, *, enforce_timeout: bool = True) -> DecodeResult:
-        def _run_decode() -> DecodeResult:
-            if self.predecoder is not None:
-                predecode_result = self.predecoder.predecode(job)
-                if not predecode_result.escalated and predecode_result.converged:
-                    return predecode_result
-            return self.decoder.decode(job)
+        if self.predecoder is not None:
+            predecode_result = self.predecoder.predecode(job)
+            predecode_ticks, predecode_stages = self._estimate_predecoder_result(
+                job, predecode_result
+            )
+            if not predecode_result.escalated and predecode_result.converged:
+                timed_predecode = _clone_result(
+                    predecode_result,
+                    service_ticks=predecode_ticks,
+                    stage_cycles=predecode_stages,
+                )
+                return self._finalize_result(
+                    job,
+                    timed_predecode,
+                    enforce_timeout=enforce_timeout,
+                    use_main_timing=False,
+                )
+            downstream_job = self._build_predecode_downstream_job(job, predecode_result)
+            if self.timing is not None and hasattr(self.timing, "time_call"):
+                main_result = self.timing.time_call(lambda: self.decoder.decode(downstream_job))
+            else:
+                main_result = self.decoder.decode(downstream_job)
+            combined_result = (
+                combine_residual_results(predecode_result, main_result)
+                if predecode_result.residual_syndrome is not None
+                else main_result
+            )
+            return self._finalize_result(
+                downstream_job,
+                combined_result,
+                enforce_timeout=enforce_timeout,
+                extra_service_ticks=predecode_ticks,
+            )
 
         if self.timing is not None and hasattr(self.timing, "time_call"):
-            result = self.timing.time_call(_run_decode)
+            result = self.timing.time_call(lambda: self.decoder.decode(job))
         else:
-            result = _run_decode()
+            result = self.decoder.decode(job)
         return self._finalize_result(job, result, enforce_timeout=enforce_timeout)
 
     def _compute_batch_results(
         self, jobs: Sequence[DecodeJob], *, enforce_timeout: bool = True
     ) -> list[DecodeResult]:
-        """Decode a micro-batch via optional `decoder.decode_batch(jobs)` or per-job fallback."""
-        if self.predecoder is None and hasattr(self.decoder, "decode_batch"):
-            raw_results = list(self.decoder.decode_batch(list(jobs)))
-            if len(raw_results) != len(jobs):
+        """Decode a micro-batch via optional `predecode_batch`/`decode_batch` or fallback."""
+        job_list = list(jobs)
+        if self.predecoder is not None:
+            if hasattr(self.predecoder, "predecode_batch"):
+                predecode_results = list(self.predecoder.predecode_batch(job_list))
+                if len(predecode_results) != len(job_list):
+                    raise RuntimeError(
+                        f"{self.name}: predecode_batch returned {len(predecode_results)} "
+                        f"results for {len(job_list)} jobs"
+                    )
+            else:
+                predecode_results = [self.predecoder.predecode(job) for job in job_list]
+
+            output_results: list[DecodeResult | None] = [None] * len(job_list)
+            miss_entries: list[tuple[int, DecodeJob, DecodeResult, int]] = []
+            for index, (job, predecode_result) in enumerate(
+                zip(job_list, predecode_results, strict=True)
+            ):
+                predecode_ticks, predecode_stages = self._estimate_predecoder_result(
+                    job, predecode_result
+                )
+                if not predecode_result.escalated and predecode_result.converged:
+                    timed_predecode = _clone_result(
+                        predecode_result,
+                        service_ticks=predecode_ticks,
+                        stage_cycles=predecode_stages,
+                    )
+                    output_results[index] = self._finalize_result(
+                        job,
+                        timed_predecode,
+                        enforce_timeout=enforce_timeout,
+                        use_main_timing=False,
+                    )
+                else:
+                    downstream_job = self._build_predecode_downstream_job(job, predecode_result)
+                    miss_entries.append((index, downstream_job, predecode_result, predecode_ticks))
+
+            if miss_entries:
+                miss_jobs = [entry[1] for entry in miss_entries]
+                if hasattr(self.decoder, "decode_batch"):
+                    raw_miss_results = list(self.decoder.decode_batch(miss_jobs))
+                    if len(raw_miss_results) != len(miss_jobs):
+                        raise RuntimeError(
+                            f"{self.name}: decode_batch returned {len(raw_miss_results)} "
+                            f"results for {len(miss_jobs)} jobs"
+                        )
+                else:
+                    raw_miss_results = [self.decoder.decode(miss_job) for miss_job in miss_jobs]
+                for (index, downstream_job, predecode_result, predecode_ticks), main_result in zip(
+                    miss_entries, raw_miss_results, strict=True
+                ):
+                    combined_result = (
+                        combine_residual_results(predecode_result, main_result)
+                        if predecode_result.residual_syndrome is not None
+                        else main_result
+                    )
+                    output_results[index] = self._finalize_result(
+                        downstream_job,
+                        combined_result,
+                        enforce_timeout=enforce_timeout,
+                        extra_service_ticks=predecode_ticks,
+                    )
+            return [item for item in output_results if item is not None]
+
+        if hasattr(self.decoder, "decode_batch"):
+            raw_results = list(self.decoder.decode_batch(job_list))
+            if len(raw_results) != len(job_list):
                 raise RuntimeError(
                     f"{self.name}: decode_batch returned {len(raw_results)} results "
-                    f"for {len(jobs)} jobs"
+                    f"for {len(job_list)} jobs"
                 )
             return [
                 self._finalize_result(job, raw_result, enforce_timeout=enforce_timeout)
-                for job, raw_result in zip(jobs, raw_results, strict=True)
+                for job, raw_result in zip(job_list, raw_results, strict=True)
             ]
-        return [self._compute_result(job, enforce_timeout=enforce_timeout) for job in jobs]
+        return [self._compute_result(job, enforce_timeout=enforce_timeout) for job in job_list]
 
     def _dropped_record(
         self,
@@ -940,7 +1110,19 @@ class DecoderPool:
             read_wait_ticks = metadata.pending_read_wait
             metadata.pending_read_wait = 0
             if is_preemptive and remaining_ticks > 0:
-                quantum_ticks = int(getattr(self.scheduler, "quantum_ticks", remaining_ticks))
+                scheduler_any_slice: Any = self.scheduler
+                if hasattr(scheduler_any_slice, "next_quantum_ticks"):
+                    quantum_ticks = int(
+                        scheduler_any_slice.next_quantum_ticks(remaining_ticks, queued_job)
+                    )
+                elif hasattr(scheduler_any_slice, "quantum_ticks"):
+                    quantum_ticks = int(scheduler_any_slice.quantum_ticks)
+                else:
+                    slice_run_ticks, slice_left_ticks, _ = scheduler_any_slice.slice_service(
+                        remaining_ticks
+                    )
+                    quantum_ticks = max(1, remaining_ticks - int(slice_left_ticks))
+                    del slice_run_ticks
                 if remaining_ticks > quantum_ticks:
                     run_ticks = quantum_ticks
                     remaining_after_slice_ticks = remaining_ticks - quantum_ticks
@@ -980,11 +1162,19 @@ class DecoderPool:
                             bound_unit_index, bound_queued_job, bound_metadata, count_stream=False
                         )
                         return
-                    preempt_overhead_ticks = int(
-                        getattr(self.scheduler, "preempt_overhead_ticks", 0)
-                    )
                     scheduler_any: Any = self.scheduler
-                    scheduler_any.preemptions = int(getattr(scheduler_any, "preemptions", 0)) + 1
+                    if hasattr(scheduler_any, "on_preempt"):
+                        preempt_overhead_ticks = int(scheduler_any.on_preempt(bound_queued_job))
+                    else:
+                        preempt_overhead_ticks = int(
+                            getattr(scheduler_any, "preempt_overhead_ticks", 0)
+                        )
+                        try:
+                            scheduler_any.preemptions = (
+                                int(getattr(scheduler_any, "preemptions", 0)) + 1
+                            )
+                        except AttributeError:
+                            pass
                     bound_metadata.slice_start_tick = engine.now
                     bound_metadata.slice_run_ticks = preempt_overhead_ticks
                     bound_metadata.total_service += preempt_overhead_ticks
@@ -1240,6 +1430,7 @@ class Tier:
     buffer: SyndromeBufferProtocol | None = None
     scheduler: Scheduler | None = None
     predecoder: PreDecoder | None = None
+    predecoder_timing: TimingModel | None = None
     timeout_ticks: int | None = None
     footprint: HardwareFootprint | None = None
     thermal_domain: ThermalDomain = dataclasses.field(default_factory=ThermalDomain)
@@ -1254,4 +1445,10 @@ class Tier:
         )
 
 
-__all__ = ["AsyncJobMeta", "DecoderPool", "Tier", "TierExecutionRecord"]
+__all__ = [
+    "AsyncJobMeta",
+    "DecoderPool",
+    "Tier",
+    "TierExecutionRecord",
+    "combine_residual_results",
+]

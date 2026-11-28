@@ -41,6 +41,7 @@ from decsim.pool import (
     DecoderPool,
     Tier,
     TierExecutionRecord,
+    combine_residual_results,
 )
 
 __all__ = [
@@ -819,6 +820,10 @@ class DecodeHierarchy:
                 and upstream_result.residual_syndrome.shape == next_job.syndrome.shape
             ):
                 next_job = dataclasses.replace(next_job, syndrome=upstream_result.residual_syndrome)
+            if upstream_result.updated_weights is not None:
+                next_job = dataclasses.replace(
+                    next_job, prior_weights=upstream_result.updated_weights
+                )
         elif edge.contract == TierContract.PRIOR_STEERING:
             if upstream_result.updated_weights is not None:
                 next_job = dataclasses.replace(
@@ -851,43 +856,7 @@ class DecodeHierarchy:
     ) -> DecodeResult:
         """Combine upstream and downstream logical flips & physical edges per `TierContract`."""
         if contract == TierContract.RESIDUAL_SYNDROME:
-            merged_flips = downstream.logical_flips
-            if len(upstream.logical_flips) == len(downstream.logical_flips):
-                merged_flips = tuple(
-                    (upstream_bit ^ downstream_bit) & 1
-                    for upstream_bit, downstream_bit in zip(
-                        upstream.logical_flips, downstream.logical_flips, strict=True
-                    )
-                )
-            merged_edges = downstream.physical_edges
-            if (
-                upstream.physical_edges is not None
-                and downstream.physical_edges is not None
-                and upstream.physical_edges.shape == downstream.physical_edges.shape
-            ):
-                merged_edges = np.bitwise_xor(upstream.physical_edges, downstream.physical_edges)
-            merged_seams = downstream.seam_flips
-            if upstream.seam_flips is not None and downstream.seam_flips is not None:
-                faces = set(upstream.seam_flips.keys()) | set(downstream.seam_flips.keys())
-                merged_seams = {
-                    face_name: (
-                        frozenset(upstream.seam_flips.get(face_name, ()))
-                        ^ frozenset(downstream.seam_flips.get(face_name, ()))
-                    )
-                    for face_name in faces
-                }
-            elif upstream.seam_flips is not None:
-                merged_seams = upstream.seam_flips
-            merged_metadata = (
-                downstream.metadata if downstream.metadata is not None else upstream.metadata
-            )
-            return dataclasses.replace(
-                downstream,
-                logical_flips=merged_flips,
-                physical_edges=merged_edges,
-                seam_flips=merged_seams,
-                metadata=merged_metadata,
-            )
+            return combine_residual_results(upstream, downstream)
         return downstream
 
     @staticmethod

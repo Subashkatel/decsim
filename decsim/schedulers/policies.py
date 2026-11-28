@@ -55,7 +55,12 @@ class NonPreemptiveEDF:
 
 
 class LongestUndecoded:
-    """SWIPER MLS (Most Lagging Stream): serve the stream with oldest arrival."""
+    """Lightweight arrival-order proxy heuristic for SWIPER MLS.
+
+    Selects the earliest `arrival_ticks` job. For full per-stream undecoded-round
+    lag tracking (Maurya et al., arXiv:2406.17995), plug in a custom `Scheduler`
+    using `pop_next_with_context(...)` / `QueueJob.metadata`.
+    """
 
     name: str = "mls"
 
@@ -129,12 +134,13 @@ class MostCritical:
 
 
 class TriageDualMode:
-    """Triage dual-mode scheduler (2605.04459): latency mode vs throughput mode.
+    """Lightweight queue-depth dual-mode baseline heuristic inspired by Triage (2605.04459).
 
-    When queue depth < `congestion_threshold`, prioritizes critical & earliest-
-    deadline jobs to minimize tail reaction latency. Under congestion, switches
-    to shortest-expected-work (`defect_weight` / `service_ticks`) to drain
-    backlog and prevent exponential backlog runaway.
+    Switches between critical/EDF ordering (`len(queue) < congestion_threshold`)
+    and shortest-expected-work ordering under queue buildup. For full constraint-
+    graph mutual exclusion, causal-cone coloring, and non-work-conserving backfill
+    (Chen et al., arXiv:2605.04459), plug in a custom `Scheduler` using
+    `pop_next_with_context(...)` and `on_job_complete(...)`.
     """
 
     name: str = "triage_dual_mode"
@@ -269,6 +275,17 @@ class PreemptiveScheduler:
     def reset_stats(self) -> None:
         """Reset preemption counter for idempotent runs."""
         self.preemptions = 0
+
+    def next_quantum_ticks(self, remaining_ticks: int, job: QueueJob | None = None) -> int:
+        """Return the time slice for `job` without charging preemption overhead yet."""
+        del job
+        return min(remaining_ticks, self.quantum_ticks)
+
+    def on_preempt(self, job: QueueJob | None = None) -> int:
+        """Record an actual preemption when waiters exist and return yield overhead ticks."""
+        del job
+        self.preemptions += 1
+        return self.preempt_overhead_ticks
 
     def slice_service(self, remaining_ticks: int) -> tuple[int, int, bool]:
         """Compute `(run_ticks, left_ticks, preempted)` for one time slice."""

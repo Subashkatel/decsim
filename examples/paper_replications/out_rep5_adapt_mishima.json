@@ -2,81 +2,106 @@
   "mishima_stcg_replication": {
     "config": {
       "d": 7,
-      "R": 35,
+      "R_se_rounds": 35,
       "p": 0.0025,
-      "commit": 3,
-      "b_small": 2,
-      "b_full": 6,
-      "shots": 800
+      "r_com": 7,
+      "b_0": 2,
+      "b_1": 7,
+      "shots": 2000
     },
-    "fixed_small": {
+    "fixed_small_b2": {
       "buffer_rounds": 2,
-      "ler": 0.0075,
-      "decode_mean_us": 0.878,
-      "total_windows": 8800
+      "ler": 0.004,
+      "ler_ci_95": [
+        0.00203,
+        0.00787
+      ],
+      "total_windows": 10000
     },
-    "fixed_full": {
-      "buffer_rounds": 6,
+    "fixed_full_b_d": {
+      "buffer_rounds": 7,
       "ler": 0.0025,
-      "decode_mean_us": 1.913,
-      "total_windows": 8000
+      "ler_ci_95": [
+        0.00107,
+        0.00584
+      ],
+      "total_windows": 10000
     },
-    "adaptive_sweep": [
+    "mishima_alg1_stcg_sweep": [
       {
-        "gap_threshold": 6.0,
-        "ler": 0.0025,
-        "retry_rate": 0.1051,
-        "avg_buffer_rounds": 2.42,
-        "buffer_reduction_vs_full_pct": 59.7,
-        "norm_decode_time_vs_full": 0.563
+        "stcg_threshold": 3.0,
+        "ler": 0.003,
+        "ler_ci_95": [
+          0.00138,
+          0.00653
+        ],
+        "switching_rate_non_terminal": 0.0375,
+        "avg_buffer_rounds": 2.188,
+        "buffer_reduction_vs_full_d_pct": 68.8
       },
       {
-        "gap_threshold": 9.0,
-        "ler": 0.0025,
-        "retry_rate": 0.1907,
-        "avg_buffer_rounds": 2.763,
-        "buffer_reduction_vs_full_pct": 54.0,
-        "norm_decode_time_vs_full": 0.649
+        "stcg_threshold": 5.0,
+        "ler": 0.003,
+        "ler_ci_95": [
+          0.00138,
+          0.00653
+        ],
+        "switching_rate_non_terminal": 0.0803,
+        "avg_buffer_rounds": 2.401,
+        "buffer_reduction_vs_full_d_pct": 65.7
       },
       {
-        "gap_threshold": 12.0,
-        "ler": 0.0025,
-        "retry_rate": 0.3583,
-        "avg_buffer_rounds": 3.433,
-        "buffer_reduction_vs_full_pct": 42.8,
-        "norm_decode_time_vs_full": 0.815
+        "stcg_threshold": 8.0,
+        "ler": 0.003,
+        "ler_ci_95": [
+          0.00138,
+          0.00653
+        ],
+        "switching_rate_non_terminal": 0.3325,
+        "avg_buffer_rounds": 3.663,
+        "buffer_reduction_vs_full_d_pct": 47.7
       },
       {
-        "gap_threshold": 16.0,
+        "stcg_threshold": 11.0,
         "ler": 0.0025,
-        "retry_rate": 0.9231,
-        "avg_buffer_rounds": 5.692,
-        "buffer_reduction_vs_full_pct": 5.1,
-        "norm_decode_time_vs_full": 1.375
+        "ler_ci_95": [
+          0.00107,
+          0.00584
+        ],
+        "switching_rate_non_terminal": 0.712,
+        "avg_buffer_rounds": 5.56,
+        "buffer_reduction_vs_full_d_pct": 20.6
       }
-    ]
+    ],
+    "conventional_comp_gap_ref": {
+      "threshold": 8.0,
+      "ler": 0.0035,
+      "switching_rate_non_terminal": 0.1805
+    }
   },
-  "adapt_hypertuner_replication": {
+  "adapt_bplsd_clusterq_replication": {
+    "methodology_note": "Uses real BPLSDDecoder(minimum_sum, lsd_order=0) + ClusterQNorm + empirical CPU decode timing (no circular power law!), normalized by TOTAL per-shot decode time and reporting ler_per_round. Uses rotated planar surface code (d=5) as a Stim stand-in for ADaPT's Toric(d=7) and BB([[72,12,6]]) codes.",
     "config": {
-      "d": 7,
-      "R": 35,
-      "p": 0.00251,
+      "d": 5,
+      "R_se_rounds": 25,
+      "p": 0.004,
       "C": 1,
-      "W_0": 3,
-      "W_1": 7,
-      "shots": 400
+      "W_0": 2,
+      "W_1": 5,
+      "shots": 300
     },
-    "fixed_W_d_ler": 0.005,
-    "fixed_W_d2_ler": 0.0125,
-    "adapt_ler": 0.0075,
-    "adapt_retry_rate": 0.2686,
+    "fixed_W_d_ler_per_round": 0.00289,
+    "fixed_W_d2_ler_per_round": 0.00593,
+    "adapt_ler_per_round": 0.00334,
+    "empirical_small_vs_full_ratio": 0.432,
+    "empirical_adapt_vs_full_per_shot_ratio": 0.769,
+    "adapt_non_terminal_retry_rate": 0.2949,
     "hypertuner_telemetry": {
-      "final_threshold": 5.119,
-      "n_proc": 13200,
-      "n_retry": 3546,
-      "observed_retry_rate": 0.2686
+      "final_c": 0.7592,
+      "n_proc": 7200,
+      "n_retry": 2123,
+      "observed_retry_rate": 0.2949
     },
-    "adapt_norm_decode_time_vs_Wd": 0.662,
     "pub_adapt_retry_band": [
       0.2,
       0.3

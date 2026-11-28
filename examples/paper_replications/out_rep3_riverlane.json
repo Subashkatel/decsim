@@ -1,460 +1,541 @@
 {
+  "methodology_note": "Uses the real 8-qubit no-reset stability-8 circuit (4 Z*Z stabilizers, unweighted FPGA UF vs weighted MWPM). Comm/control (3.1 us at 9r) is paper-calibrated from Sec. VI; CollisionClusteringModel is calibrated to Barber et al. (2309.05558) memory circuits and stationary noise (Ankaa-2's hardware heating/leakage trace is unpublished).",
   "published_targets": {
     "round_period_us": 1.7,
     "fpga_clock_mhz": 156.25,
+    "ler_r5_to_r25": [
+      0.281,
+      0.205
+    ],
     "r9_total_response_us": 9.6,
     "r9_decode_us": 6.5,
     "r9_comm_control_us": 3.1,
-    "r5_decode_per_round_us": 0.44,
-    "r25_decode_per_round_us": 0.79,
-    "fig3d_trend": "higher decode latency bins exhibit higher LER"
+    "decode_per_round_r5_to_r25_us": [
+      0.44,
+      0.79
+    ],
+    "fig3d_trend": "higher decode latency bins exhibit higher LER across all round counts"
   },
-  "simulated_points_single_basis_4stab": [
+  "ankaa2_methods_c_hardware_noise": [
     {
       "rounds": 5,
-      "shots": 1000,
-      "sim_total_response_us": 4.474,
-      "sim_decode_total_us": 1.535,
-      "sim_comm_control_us": 2.939,
-      "sim_decode_per_round_us": 0.307,
-      "sim_uf_ler": 0.333,
-      "sim_mwpm_ler": 0.331,
-      "latency_ler_bins_ge10shots": [
+      "det_rounds": 4,
+      "shots": 2000,
+      "sim_total_response_us": 4.328,
+      "sim_decode_total_us": 1.44,
+      "sim_comm_control_us": 2.888,
+      "sim_decode_per_round_us": 0.288,
+      "sim_unweighted_uf_ler": 0.1075,
+      "sim_weighted_mwpm_ler": 0.117,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.3,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
         {
-          "bin_us": "250",
-          "shots": 21,
-          "ler": 0.1429
+          "bin_center_us": 2.959,
+          "shots": 99,
+          "ler": 0.0
         },
         {
-          "bin_us": "259",
-          "shots": 51,
-          "ler": 0.2353
+          "bin_center_us": 3.269,
+          "shots": 118,
+          "ler": 0.0
         },
         {
-          "bin_us": "269",
-          "shots": 63,
-          "ler": 0.1587
+          "bin_center_us": 3.612,
+          "shots": 318,
+          "ler": 0.022
         },
         {
-          "bin_us": "278",
-          "shots": 111,
-          "ler": 0.2523
+          "bin_center_us": 3.951,
+          "shots": 304,
+          "ler": 0.0987
         },
         {
-          "bin_us": "286",
-          "shots": 130,
-          "ler": 0.2538
+          "bin_center_us": 4.301,
+          "shots": 426,
+          "ler": 0.0962
         },
         {
-          "bin_us": "295",
-          "shots": 117,
-          "ler": 0.3675
+          "bin_center_us": 4.682,
+          "shots": 265,
+          "ler": 0.1245
         },
         {
-          "bin_us": "303",
-          "shots": 126,
-          "ler": 0.373
+          "bin_center_us": 5.071,
+          "shots": 239,
+          "ler": 0.1757
         },
         {
-          "bin_us": "311",
-          "shots": 129,
-          "ler": 0.3721
+          "bin_center_us": 5.492,
+          "shots": 127,
+          "ler": 0.252
         },
         {
-          "bin_us": "320",
-          "shots": 92,
-          "ler": 0.4239
-        },
-        {
-          "bin_us": "327",
-          "shots": 54,
-          "ler": 0.2963
-        },
-        {
-          "bin_us": "335",
-          "shots": 33,
-          "ler": 0.5758
-        },
-        {
-          "bin_us": "343",
-          "shots": 26,
-          "ler": 0.6538
-        }
-      ],
-      "lowest_bin_ler": 0.1852,
-      "highest_bin_ler": 0.4602,
-      "positive_latency_ler_correlation": true
-    },
-    {
-      "rounds": 9,
-      "shots": 1000,
-      "sim_total_response_us": 6.54,
-      "sim_decode_total_us": 3.416,
-      "sim_comm_control_us": 3.123,
-      "sim_decode_per_round_us": 0.38,
-      "sim_uf_ler": 0.456,
-      "sim_mwpm_ler": 0.441,
-      "latency_ler_bins_ge10shots": [
-        {
-          "bin_us": "319",
-          "shots": 16,
-          "ler": 0.3125
-        },
-        {
-          "bin_us": "327",
-          "shots": 31,
+          "bin_center_us": 5.918,
+          "shots": 62,
           "ler": 0.3226
         },
         {
-          "bin_us": "334",
-          "shots": 42,
-          "ler": 0.4048
-        },
-        {
-          "bin_us": "342",
-          "shots": 48,
-          "ler": 0.3125
-        },
-        {
-          "bin_us": "349",
-          "shots": 55,
-          "ler": 0.5273
-        },
-        {
-          "bin_us": "356",
-          "shots": 77,
-          "ler": 0.3766
-        },
-        {
-          "bin_us": "364",
-          "shots": 105,
-          "ler": 0.4095
-        },
-        {
-          "bin_us": "370",
-          "shots": 88,
-          "ler": 0.5
-        },
-        {
-          "bin_us": "377",
-          "shots": 91,
-          "ler": 0.4945
-        },
-        {
-          "bin_us": "384",
-          "shots": 92,
-          "ler": 0.5217
-        },
-        {
-          "bin_us": "391",
-          "shots": 88,
-          "ler": 0.4432
-        },
-        {
-          "bin_us": "397",
-          "shots": 62,
-          "ler": 0.4677
-        },
-        {
-          "bin_us": "404",
-          "shots": 51,
-          "ler": 0.5098
-        },
-        {
-          "bin_us": "410",
-          "shots": 35,
-          "ler": 0.4
-        },
-        {
-          "bin_us": "416",
-          "shots": 30,
-          "ler": 0.4667
-        },
-        {
-          "bin_us": "422",
-          "shots": 20,
-          "ler": 0.65
+          "bin_center_us": 6.346,
+          "shots": 28,
+          "ler": 0.25
         }
-      ],
-      "lowest_bin_ler": 0.3431,
-      "highest_bin_ler": 0.4926,
-      "positive_latency_ler_correlation": true
+      ]
+    },
+    {
+      "rounds": 9,
+      "det_rounds": 8,
+      "shots": 2000,
+      "sim_total_response_us": 6.14,
+      "sim_decode_total_us": 3.074,
+      "sim_comm_control_us": 3.066,
+      "sim_decode_per_round_us": 0.342,
+      "sim_unweighted_uf_ler": 0.0555,
+      "sim_weighted_mwpm_ler": 0.0395,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.1802,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
+        {
+          "bin_center_us": 3.778,
+          "shots": 41,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.133,
+          "shots": 38,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.476,
+          "shots": 156,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.872,
+          "shots": 144,
+          "ler": 0.0208
+        },
+        {
+          "bin_center_us": 5.251,
+          "shots": 274,
+          "ler": 0.0036
+        },
+        {
+          "bin_center_us": 7.445,
+          "shots": 147,
+          "ler": 0.1429
+        },
+        {
+          "bin_center_us": 7.943,
+          "shots": 112,
+          "ler": 0.0982
+        },
+        {
+          "bin_center_us": 8.433,
+          "shots": 56,
+          "ler": 0.25
+        },
+        {
+          "bin_center_us": 8.953,
+          "shots": 33,
+          "ler": 0.0909
+        },
+        {
+          "bin_center_us": 9.458,
+          "shots": 22,
+          "ler": 0.1364
+        }
+      ]
     },
     {
       "rounds": 17,
-      "shots": 1000,
-      "sim_total_response_us": 11.6,
-      "sim_decode_total_us": 8.115,
-      "sim_comm_control_us": 3.485,
-      "sim_decode_per_round_us": 0.477,
-      "sim_uf_ler": 0.517,
-      "sim_mwpm_ler": 0.515,
-      "latency_ler_bins_ge10shots": [
+      "det_rounds": 16,
+      "shots": 2000,
+      "sim_total_response_us": 10.361,
+      "sim_decode_total_us": 6.933,
+      "sim_comm_control_us": 3.428,
+      "sim_decode_per_round_us": 0.408,
+      "sim_unweighted_uf_ler": 0.0095,
+      "sim_weighted_mwpm_ler": 0.0055,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.0203,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
         {
-          "bin_us": "436",
+          "bin_center_us": 5.63,
           "shots": 18,
-          "ler": 0.5
+          "ler": 0.0
         },
         {
-          "bin_us": "442",
-          "shots": 35,
-          "ler": 0.6
-        },
-        {
-          "bin_us": "448",
-          "shots": 39,
-          "ler": 0.5128
-        },
-        {
-          "bin_us": "453",
-          "shots": 36,
-          "ler": 0.5278
-        },
-        {
-          "bin_us": "459",
-          "shots": 38,
-          "ler": 0.3421
-        },
-        {
-          "bin_us": "464",
-          "shots": 33,
-          "ler": 0.6364
-        },
-        {
-          "bin_us": "469",
-          "shots": 51,
-          "ler": 0.5098
-        },
-        {
-          "bin_us": "475",
-          "shots": 56,
-          "ler": 0.6071
-        },
-        {
-          "bin_us": "480",
-          "shots": 70,
-          "ler": 0.5286
-        },
-        {
-          "bin_us": "485",
-          "shots": 52,
-          "ler": 0.4808
-        },
-        {
-          "bin_us": "490",
-          "shots": 64,
-          "ler": 0.5312
-        },
-        {
-          "bin_us": "495",
-          "shots": 47,
-          "ler": 0.4255
-        },
-        {
-          "bin_us": "500",
-          "shots": 70,
-          "ler": 0.5857
-        },
-        {
-          "bin_us": "505",
-          "shots": 59,
-          "ler": 0.4915
-        },
-        {
-          "bin_us": "510",
-          "shots": 49,
-          "ler": 0.4286
-        },
-        {
-          "bin_us": "515",
-          "shots": 50,
-          "ler": 0.6
-        },
-        {
-          "bin_us": "519",
-          "shots": 38,
-          "ler": 0.4737
-        },
-        {
-          "bin_us": "524",
-          "shots": 42,
-          "ler": 0.619
-        },
-        {
-          "bin_us": "529",
-          "shots": 22,
-          "ler": 0.5
-        },
-        {
-          "bin_us": "533",
-          "shots": 16,
-          "ler": 0.375
-        },
-        {
-          "bin_us": "538",
-          "shots": 21,
-          "ler": 0.5714
-        },
-        {
-          "bin_us": "542",
+          "bin_center_us": 6.038,
           "shots": 15,
-          "ler": 0.2667
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 6.442,
+          "shots": 57,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 6.874,
+          "shots": 38,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 7.334,
+          "shots": 100,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 13.277,
+          "shots": 86,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 13.956,
+          "shots": 65,
+          "ler": 0.0154
+        },
+        {
+          "bin_center_us": 14.597,
+          "shots": 42,
+          "ler": 0.0476
+        },
+        {
+          "bin_center_us": 15.267,
+          "shots": 31,
+          "ler": 0.0323
+        },
+        {
+          "bin_center_us": 15.968,
+          "shots": 22,
+          "ler": 0.0455
         }
-      ],
-      "lowest_bin_ler": 0.494,
-      "highest_bin_ler": 0.5086,
-      "positive_latency_ler_correlation": true
+      ]
     },
     {
       "rounds": 25,
-      "shots": 1000,
-      "sim_total_response_us": 17.815,
-      "sim_decode_total_us": 13.968,
-      "sim_comm_control_us": 3.847,
-      "sim_decode_per_round_us": 0.559,
-      "sim_uf_ler": 0.517,
-      "sim_mwpm_ler": 0.526,
-      "latency_ler_bins_ge10shots": [
+      "det_rounds": 24,
+      "shots": 2000,
+      "sim_total_response_us": 15.659,
+      "sim_decode_total_us": 11.87,
+      "sim_comm_control_us": 3.79,
+      "sim_decode_per_round_us": 0.475,
+      "sim_unweighted_uf_ler": 0.0035,
+      "sim_weighted_mwpm_ler": 0.001,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.0159,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
         {
-          "bin_us": "520",
+          "bin_center_us": 9.134,
           "shots": 18,
-          "ler": 0.8333
+          "ler": 0.0
         },
         {
-          "bin_us": "525",
-          "shots": 22,
-          "ler": 0.4091
-        },
-        {
-          "bin_us": "529",
-          "shots": 16,
-          "ler": 0.6875
-        },
-        {
-          "bin_us": "534",
-          "shots": 22,
-          "ler": 0.5
-        },
-        {
-          "bin_us": "538",
+          "bin_center_us": 9.649,
           "shots": 29,
-          "ler": 0.5172
+          "ler": 0.0
         },
         {
-          "bin_us": "543",
-          "shots": 35,
-          "ler": 0.5143
+          "bin_center_us": 10.193,
+          "shots": 24,
+          "ler": 0.0
         },
         {
-          "bin_us": "547",
-          "shots": 30,
-          "ler": 0.5667
+          "bin_center_us": 10.714,
+          "shots": 67,
+          "ler": 0.0
         },
         {
-          "bin_us": "551",
-          "shots": 25,
-          "ler": 0.64
+          "bin_center_us": 11.262,
+          "shots": 53,
+          "ler": 0.0
         },
         {
-          "bin_us": "556",
+          "bin_center_us": 20.696,
           "shots": 55,
-          "ler": 0.4909
+          "ler": 0.0182
         },
         {
-          "bin_us": "560",
-          "shots": 45,
-          "ler": 0.6222
+          "bin_center_us": 21.431,
+          "shots": 42,
+          "ler": 0.0
         },
         {
-          "bin_us": "564",
-          "shots": 49,
-          "ler": 0.5102
-        },
-        {
-          "bin_us": "568",
-          "shots": 59,
-          "ler": 0.4576
-        },
-        {
-          "bin_us": "572",
-          "shots": 59,
-          "ler": 0.5424
-        },
-        {
-          "bin_us": "576",
-          "shots": 46,
-          "ler": 0.4783
-        },
-        {
-          "bin_us": "580",
-          "shots": 54,
-          "ler": 0.4815
-        },
-        {
-          "bin_us": "584",
-          "shots": 32,
-          "ler": 0.4688
-        },
-        {
-          "bin_us": "588",
-          "shots": 39,
-          "ler": 0.5385
-        },
-        {
-          "bin_us": "592",
-          "shots": 49,
-          "ler": 0.5306
-        },
-        {
-          "bin_us": "596",
+          "bin_center_us": 22.304,
           "shots": 44,
-          "ler": 0.5227
+          "ler": 0.0227
         },
         {
-          "bin_us": "600",
-          "shots": 34,
-          "ler": 0.4412
+          "bin_center_us": 23.096,
+          "shots": 31,
+          "ler": 0.0
         },
         {
-          "bin_us": "604",
-          "shots": 27,
-          "ler": 0.4444
-        },
-        {
-          "bin_us": "608",
-          "shots": 38,
-          "ler": 0.4474
-        },
-        {
-          "bin_us": "611",
-          "shots": 30,
-          "ler": 0.6667
-        },
-        {
-          "bin_us": "615",
-          "shots": 26,
-          "ler": 0.5
-        },
-        {
-          "bin_us": "619",
-          "shots": 20,
-          "ler": 0.5
-        },
-        {
-          "bin_us": "622",
-          "shots": 15,
-          "ler": 0.4667
+          "bin_center_us": 23.917,
+          "shots": 17,
+          "ler": 0.0588
         }
-      ],
-      "lowest_bin_ler": 0.5563,
-      "highest_bin_ler": 0.5064,
-      "positive_latency_ler_correlation": false
+      ]
     }
   ],
-  "simulated_r9_dual_basis_8stab": {
-    "sim_total_response_us": 11.136,
-    "sim_decode_total_us": 8.013,
-    "sim_comm_control_us": 3.123,
-    "sim_decode_per_round_us": 0.89
-  }
+  "supp_app_b_p003_noise": [
+    {
+      "rounds": 5,
+      "det_rounds": 4,
+      "shots": 2000,
+      "sim_total_response_us": 3.737,
+      "sim_decode_total_us": 0.849,
+      "sim_comm_control_us": 2.888,
+      "sim_decode_per_round_us": 0.17,
+      "sim_unweighted_uf_ler": 0.042,
+      "sim_weighted_mwpm_ler": 0.036,
+      "bottom_quartile_latency_ler": 0.0044,
+      "top_quartile_latency_ler": 0.1515,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
+        {
+          "bin_center_us": 2.959,
+          "shots": 419,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 3.269,
+          "shots": 258,
+          "ler": 0.0116
+        },
+        {
+          "bin_center_us": 3.612,
+          "shots": 533,
+          "ler": 0.0075
+        },
+        {
+          "bin_center_us": 3.951,
+          "shots": 270,
+          "ler": 0.0519
+        },
+        {
+          "bin_center_us": 4.301,
+          "shots": 283,
+          "ler": 0.0777
+        },
+        {
+          "bin_center_us": 4.682,
+          "shots": 119,
+          "ler": 0.1597
+        },
+        {
+          "bin_center_us": 5.071,
+          "shots": 81,
+          "ler": 0.1111
+        },
+        {
+          "bin_center_us": 5.492,
+          "shots": 18,
+          "ler": 0.3333
+        }
+      ]
+    },
+    {
+      "rounds": 9,
+      "det_rounds": 8,
+      "shots": 2000,
+      "sim_total_response_us": 4.791,
+      "sim_decode_total_us": 1.725,
+      "sim_comm_control_us": 3.066,
+      "sim_decode_per_round_us": 0.192,
+      "sim_unweighted_uf_ler": 0.01,
+      "sim_weighted_mwpm_ler": 0.0055,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.0543,
+      "positive_latency_ler_correlation": true,
+      "sample_bins_us_ge15shots": [
+        {
+          "bin_center_us": 3.141,
+          "shots": 115,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 3.454,
+          "shots": 61,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 3.778,
+          "shots": 275,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.133,
+          "shots": 178,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.476,
+          "shots": 433,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 5.659,
+          "shots": 108,
+          "ler": 0.0278
+        },
+        {
+          "bin_center_us": 6.098,
+          "shots": 160,
+          "ler": 0.0375
+        },
+        {
+          "bin_center_us": 6.507,
+          "shots": 62,
+          "ler": 0.0484
+        },
+        {
+          "bin_center_us": 6.977,
+          "shots": 44,
+          "ler": 0.0455
+        },
+        {
+          "bin_center_us": 7.445,
+          "shots": 23,
+          "ler": 0.087
+        }
+      ]
+    },
+    {
+      "rounds": 17,
+      "det_rounds": 16,
+      "shots": 2000,
+      "sim_total_response_us": 7.126,
+      "sim_decode_total_us": 3.698,
+      "sim_comm_control_us": 3.428,
+      "sim_decode_per_round_us": 0.218,
+      "sim_unweighted_uf_ler": 0.001,
+      "sim_weighted_mwpm_ler": 0.0005,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.0,
+      "positive_latency_ler_correlation": false,
+      "sample_bins_us_ge15shots": [
+        {
+          "bin_center_us": 4.153,
+          "shots": 38,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.498,
+          "shots": 23,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 4.848,
+          "shots": 126,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 5.225,
+          "shots": 70,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 5.63,
+          "shots": 254,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 9.318,
+          "shots": 114,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 9.843,
+          "shots": 51,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 10.347,
+          "shots": 47,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 10.93,
+          "shots": 21,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 11.489,
+          "shots": 19,
+          "ler": 0.0
+        }
+      ]
+    },
+    {
+      "rounds": 25,
+      "det_rounds": 24,
+      "shots": 2000,
+      "sim_total_response_us": 9.817,
+      "sim_decode_total_us": 6.027,
+      "sim_comm_control_us": 3.79,
+      "sim_decode_per_round_us": 0.241,
+      "sim_unweighted_uf_ler": 0.0,
+      "sim_weighted_mwpm_ler": 0.0,
+      "bottom_quartile_latency_ler": 0.0,
+      "top_quartile_latency_ler": 0.0,
+      "positive_latency_ler_correlation": false,
+      "sample_bins_us_ge15shots": [
+        {
+          "bin_center_us": 5.199,
+          "shots": 22,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 5.978,
+          "shots": 43,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 6.378,
+          "shots": 32,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 6.805,
+          "shots": 117,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 7.261,
+          "shots": 59,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 13.08,
+          "shots": 101,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 13.68,
+          "shots": 46,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 14.308,
+          "shots": 39,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 14.965,
+          "shots": 27,
+          "ler": 0.0
+        },
+        {
+          "bin_center_us": 15.652,
+          "shots": 17,
+          "ler": 0.0
+        }
+      ]
+    }
+  ]
 }

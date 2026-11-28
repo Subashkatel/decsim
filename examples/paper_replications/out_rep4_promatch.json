@@ -1,78 +1,87 @@
 {
+  "methodology_note": "Evaluates Promatch on the exact Z-stabilizer component with rounds=d (720 Z-dets at d=11 matching Table 8) and HW-dependent time-adaptive Astrea stopping (0 fake timeouts). Direct Monte Carlo runs at p in {0.002, 0.003, 0.004} for finite-sample LER separation (paper Tables 2-3 use p=1e-4 via k<=24 importance sampling).",
   "published_targets": {
-    "d11_predecode_avg_ns": 68.2,
-    "d13_predecode_avg_ns": 70.0,
-    "d11_combined_avg_ns": 524.2,
-    "d13_combined_avg_ns": 526.0,
-    "step1_fraction_low_p": ">0.99",
-    "key_claim": "Promatch || AG parallel min-weight race recovers MWPM-level LER better than either branch alone while staying < 1 us"
+    "d11_z_detectors_table8": 720,
+    "d11_high_hw_predecode_avg_ns": 68.2,
+    "d11_high_hw_combined_avg_ns": 524.2,
+    "d11_table6_step1_p1e4": 0.9956,
+    "key_claim": "Promatch || AG parallel min-weight race matches or beats both branches and outperforms local greedy Smith pre-decoding while staying < 1 us"
   },
   "simulated_points": [
     {
       "d": 7,
-      "p": 0.002,
-      "shots": 1000,
-      "high_hw_fraction": 0.347,
-      "step_fractions": {
-        "step1": 0.91866,
-        "step2": 0.08134,
+      "rounds": 7,
+      "z_detectors": 192,
+      "p": 0.004,
+      "shots": 1500,
+      "high_hw_z_fraction": 0.4467,
+      "table6_sample_max_step_fractions": {
+        "step1": 0.7463,
+        "step2": 0.2537,
         "step3": 0.0,
         "step4": 0.0
       },
-      "sim_high_hw_predecode_avg_ns": 44.28,
-      "sim_high_hw_predecode_max_ns": 612.0,
-      "sim_promatch_astrea_mean_ns": 471.26,
-      "sim_promatch_race_mean_ns": 500.8,
-      "sim_promatch_timeouts": 1,
-      "ler_mwpm": 0.0,
-      "ler_promatch_astrea": 0.0,
-      "ler_ag_proxy": 0.004,
-      "ler_promatch_parallel_ag": 0.0,
-      "race_improves_or_matches_both": true
+      "high_hw_predecode_avg_ns": 54.07,
+      "high_hw_predecode_max_ns": 356.0,
+      "high_hw_combined_avg_ns": 430.67,
+      "high_hw_combined_max_ns": 812.0,
+      "promatch_timeouts": 0,
+      "ler_mwpm": 0.006,
+      "ler_smith_astrea": 0.014,
+      "ler_astrea_g": 0.01133,
+      "ler_promatch_astrea": 0.00533,
+      "ler_promatch_parallel_ag": 0.00533,
+      "race_matches_or_beats_both": true
     },
     {
       "d": 9,
-      "p": 0.001,
-      "shots": 1000,
-      "high_hw_fraction": 0.502,
-      "step_fractions": {
-        "step1": 0.97271,
-        "step2": 0.02729,
-        "step3": 0.0,
+      "rounds": 9,
+      "z_detectors": 400,
+      "p": 0.003,
+      "shots": 1500,
+      "high_hw_z_fraction": 0.9093,
+      "table6_sample_max_step_fractions": {
+        "step1": 0.6957,
+        "step2": 0.3021,
+        "step3": 0.0022,
         "step4": 0.0
       },
-      "sim_high_hw_predecode_avg_ns": 36.37,
-      "sim_high_hw_predecode_max_ns": 720.0,
-      "sim_promatch_astrea_mean_ns": 473.94,
-      "sim_promatch_race_mean_ns": 498.74,
-      "sim_promatch_timeouts": 2,
+      "high_hw_predecode_avg_ns": 67.19,
+      "high_hw_predecode_max_ns": 584.0,
+      "high_hw_combined_avg_ns": 451.62,
+      "high_hw_combined_max_ns": 928.0,
+      "promatch_timeouts": 0,
       "ler_mwpm": 0.0,
-      "ler_promatch_astrea": 0.001,
-      "ler_ag_proxy": 0.001,
-      "ler_promatch_parallel_ag": 0.0,
-      "race_improves_or_matches_both": true
+      "ler_smith_astrea": 0.012,
+      "ler_astrea_g": 0.012,
+      "ler_promatch_astrea": 0.002,
+      "ler_promatch_parallel_ag": 0.002,
+      "race_matches_or_beats_both": true
     },
     {
       "d": 11,
-      "p": 0.0005,
-      "shots": 1000,
-      "high_hw_fraction": 0.447,
-      "step_fractions": {
-        "step1": 0.9912,
-        "step2": 0.0088,
+      "rounds": 11,
+      "z_detectors": 720,
+      "p": 0.002,
+      "shots": 1500,
+      "high_hw_z_fraction": 0.9693,
+      "table6_sample_max_step_fractions": {
+        "step1": 0.738,
+        "step2": 0.262,
         "step3": 0.0,
         "step4": 0.0
       },
-      "sim_high_hw_predecode_avg_ns": 32.22,
-      "sim_high_hw_predecode_max_ns": 216.0,
-      "sim_promatch_astrea_mean_ns": 470.4,
-      "sim_promatch_race_mean_ns": 497.54,
-      "sim_promatch_timeouts": 0,
+      "high_hw_predecode_avg_ns": 68.59,
+      "high_hw_predecode_max_ns": 836.0,
+      "high_hw_combined_avg_ns": 456.04,
+      "high_hw_combined_max_ns": 948.0,
+      "promatch_timeouts": 0,
       "ler_mwpm": 0.0,
+      "ler_smith_astrea": 0.002,
+      "ler_astrea_g": 0.00467,
       "ler_promatch_astrea": 0.0,
-      "ler_ag_proxy": 0.0,
       "ler_promatch_parallel_ag": 0.0,
-      "race_improves_or_matches_both": true
+      "race_matches_or_beats_both": true
     }
   ]
 }

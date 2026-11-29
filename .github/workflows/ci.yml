@@ -74,9 +74,12 @@ jobs:
             -Icsrc/union_find \
             csrc/union_find/union_find.c csrc/union_find/cluster_gap.c \
             -o /tmp/union_find_sanitized.so
-          DECSIM_UNION_FIND_LIBRARY="/tmp/union_find_sanitized.so" \
-            LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
+          ASAN_SO="$(ldd /tmp/union_find_sanitized.so | awk '/libasan/{print $3}')"
+          PYTHONUNBUFFERED=1 \
+            DECSIM_UNION_FIND_LIBRARY="/tmp/union_find_sanitized.so" \
+            LD_PRELOAD="$ASAN_SO" \
             ASAN_OPTIONS=detect_leaks=0 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             pytest tests/unit/test_union_find.py tests/integration/test_combinatorial_matrix.py -k "(union_find or gap or parity) and not uf_cext" -v
 
   pkg-smoke:

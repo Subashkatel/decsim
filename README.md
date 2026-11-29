@@ -10,6 +10,8 @@ QPU Stabilizer Rounds ──▶ Readout / Controller ──▶ Uplink ──▶ 
 QPU T-Gate Feedback ◀── Pauli Frame & Barriers ◀── Windowing & Multi-Tier Decoder Pools (L1 -> L2 -> ...)
 ```
 
+> **New to `decsim`?** Start with the step-by-step interactive walkthrough notebook: **[`examples/getting_started.ipynb`](examples/getting_started.ipynb)** (with live outputs and inline plots).
+
 ## Where Is What? (Repository Map)
 
 ```text
@@ -159,6 +161,7 @@ Open `trace.json` in [ui.perfetto.dev](https://ui.perfetto.dev) to inspect per-r
 
 | Script | What it demonstrates |
 |---|---|
+| [`examples/getting_started.ipynb`](examples/getting_started.ipynb) | **Interactive walkthrough notebook** — first simulation, 1-tier vs 2-tier, custom Stim circuit, threshold sweep + plots, custom FPGA timing plug-in |
 | [`examples/system_single_tier.py`](examples/system_single_tier.py) | Minimal 1-tier closed-loop system |
 | [`examples/system_two_tier.py`](examples/system_two_tier.py) | 2-tier `L1 -> L2` hierarchical escalation |
 | [`examples/system_three_tier_multipatch.py`](examples/system_three_tier_multipatch.py) | 3-tier multi-patch system under shared decoder contention |

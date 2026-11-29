@@ -73,7 +73,7 @@ def summarize_reaction_times(samples_us: Sequence[float]) -> dict[str, Any]:
         "p95_us": float(np.percentile(finite, 95.0)),
         "p99_us": float(np.percentile(finite, 99.0)),
         "p999_us": float(np.percentile(finite, 99.9)),
-        "max_us": float(finite.max()),
+        "max_us": float(np.max(finite)),
     }
 
 

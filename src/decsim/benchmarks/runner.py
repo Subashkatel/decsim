@@ -153,18 +153,18 @@ def _system_config_fingerprint(sys_inst: System) -> str:
     wm_desc = _obj_params(wm)
     qpu = sys_inst.qpu
     qpu_zones = getattr(qpu, "zones", None)
-    qpu_desc: dict[str, Any] = _obj_params(qpu)
+    qpu_desc: dict[str, Any] = _obj_params(qpu) or {}
     if isinstance(qpu_zones, dict):
         qpu_desc["zones"] = {
             zname: {
-                **_obj_params(zone),
+                **(_obj_params(zone) or {}),
                 "round_clock": _obj_params(getattr(zone, "round_clock", None)),
             }
             for zname, zone in sorted(qpu_zones.items())
         }
     qpu_desc["magic_factory"] = _obj_params(getattr(qpu, "magic_factory", None))
     ctrl = sys_inst.controller
-    ctrl_desc: dict[str, Any] = _obj_params(ctrl)
+    ctrl_desc: dict[str, Any] = _obj_params(ctrl) or {}
     for sub_attr in ("digitizer", "event_former", "packer", "pulse_gen"):
         sub_obj = getattr(ctrl, sub_attr, None)
         if sub_obj is not None:

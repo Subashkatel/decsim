@@ -1297,13 +1297,14 @@ class ShotRunner:
         emitted_count = end_round_inclusive - start_round + 1
         self.metrics.rounds_emitted_count += emitted_count
 
-        readout_latency_ticks = system.controller.readout_pipeline_ticks
-        soft_multiplier = 1 + system.controller.digitizer.soft_iq_bits
+        ctrl: Any = system.controller
+        readout_latency_ticks = int(ctrl.readout_pipeline_ticks)
+        soft_multiplier = 1 + int(ctrl.digitizer.soft_iq_bits)
         size_bits = max(1, catalog.bits_per_round * soft_multiplier)
-        system.controller.digitizer.packets_digitized += emitted_count
-        if system.controller.event_former_in_controller:
-            system.controller.event_former.events_formed += emitted_count
-        system.controller.packer._seq += emitted_count
+        ctrl.digitizer.packets_digitized += emitted_count
+        if ctrl.event_former_in_controller:
+            ctrl.event_former.events_formed += emitted_count
+        ctrl.packer._seq += emitted_count
         retention = system.retention
         syndrome_buffer = system.syndrome_buffer
         can_bulk_insert = (
@@ -1401,7 +1402,7 @@ class ShotRunner:
         ):
             return
         milestone_limit = patch_state.milestone_rounds[patch_state.next_milestone_index]
-        readout_latency_ticks = self.system.controller.readout_pipeline_ticks
+        readout_latency_ticks = int(getattr(self.system.controller, "readout_pipeline_ticks", 0))
         now_ticks = self.engine.now
         flush_end_round = patch_state.next_round_index - 1
         candidate_round = patch_state.next_round_index
@@ -1420,7 +1421,7 @@ class ShotRunner:
         if patch_state.next_milestone_index >= len(patch_state.milestone_rounds):
             return
         milestone_round = patch_state.milestone_rounds[patch_state.next_milestone_index]
-        readout_latency_ticks = self.system.controller.readout_pipeline_ticks
+        readout_latency_ticks = int(getattr(self.system.controller, "readout_pipeline_ticks", 0))
         arrival_ticks = max(
             self.engine.now,
             int(patch_state.round_timestamps_ticks[milestone_round]) + readout_latency_ticks,
@@ -1653,7 +1654,7 @@ class ShotRunner:
                         release_credit=(entry_offset == last_offset),
                     )
 
-            if isinstance(transfer_item, Sequence) and not isinstance(transfer_item, (str, bytes)):
+            if isinstance(transfer_item, Sequence):
                 fragments = list(transfer_item)
                 if not fragments:
                     _admit_entries(controller_ready_at_ticks, False)

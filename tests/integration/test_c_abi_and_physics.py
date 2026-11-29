@@ -326,33 +326,40 @@ def test_model_e_hypergraph_decoders_and_workloads() -> None:
     dets_cc, _ = wl_cc.primary_patch.circuit.compile_detector_sampler(seed=3).sample(
         shots=5, separate_observables=True
     )
+    import importlib.util
+
     j_cc = DecodeJob("P0", 0, dets_cc[0].astype(np.uint8), 3, wm_cc)
-    r_bposd = BPOSDDecoder().decode(j_cc)
-    assert len(r_bposd.logical_flips) == 1
-    # BeliefMatching gracefully handles non-graphlike without crashing PyMatching
-    r_bm = BeliefMatchingDecoder().decode(j_cc)
-    assert len(r_bm.logical_flips) == 1
+    if importlib.util.find_spec("ldpc") is not None:
+        r_bposd = BPOSDDecoder().decode(j_cc)
+        assert len(r_bposd.logical_flips) == 1
+    if importlib.util.find_spec("beliefmatching") is not None:
+        # BeliefMatching gracefully handles non-graphlike without crashing PyMatching
+        r_bm = BeliefMatchingDecoder().decode(j_cc)
+        assert len(r_bm.logical_flips) == 1
 
-    relay = RelayBPDecoder(pre_iter=40, num_sets=20)
-    r_rb0 = relay.decode(j_cc)
-    r_rb1 = relay.decode(DecodeJob("P0", 1, dets_cc[1].astype(np.uint8), 3, wm_cc))
-    assert len(r_rb0.logical_flips) == 1 and len(r_rb1.logical_flips) == 1
-    assert len(relay._cache._store) == 1
+    if importlib.util.find_spec("relay_bp") is not None:
+        relay = RelayBPDecoder(pre_iter=40, num_sets=20)
+        r_rb0 = relay.decode(j_cc)
+        r_rb1 = relay.decode(DecodeJob("P0", 1, dets_cc[1].astype(np.uint8), 3, wm_cc))
+        assert len(r_rb0.logical_flips) == 1 and len(r_rb1.logical_flips) == 1
+        assert len(relay._cache._store) == 1
 
-    tess = TesseractDecoder(det_beam=10, pqlimit=50_000)
-    r_tess = tess.decode(j_cc)
-    assert len(r_tess.logical_flips) == 1
+    if importlib.util.find_spec("tesseract_decoder") is not None:
+        tess = TesseractDecoder(det_beam=10, pqlimit=50_000)
+        r_tess = tess.decode(j_cc)
+        assert len(r_tess.logical_flips) == 1
 
     # 3. Bivariate Bicycle [[72, 12, 6]] workload
     wl_bb = bivariate_bicycle_memory(orders=(6, 6), rounds=2, p=3e-3)
     wm_bb = wl_bb.primary_patch.catalog.full_window()
     assert wm_bb.observable_count == 12
-    rep_bb = System.single_tier(
-        decoder=BPOSDDecoder(max_iter=20),
-        commit_rounds=wl_bb.primary_patch.total_rounds,
-        buffer_rounds=0,
-    ).run(wl_bb, shots=4, seed=1)
-    assert rep_bb.total_windows == 4
+    if importlib.util.find_spec("ldpc") is not None:
+        rep_bb = System.single_tier(
+            decoder=BPOSDDecoder(max_iter=20),
+            commit_rounds=wl_bb.primary_patch.total_rounds,
+            buffer_rounds=0,
+        ).run(wl_bb, shots=4, seed=1)
+        assert rep_bb.total_windows == 4
 
 
 def test_model_a_dynamic_thermal_chip_footprint_and_knobs_ab() -> None:

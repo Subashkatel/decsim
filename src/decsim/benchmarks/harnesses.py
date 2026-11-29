@@ -572,7 +572,8 @@ class DecoderBench:
         patch = self.workload.primary_patch
         if patch.circuit is None:
             raise ValueError("DecoderBench.run requires a Stim circuit workload")
-        sampler = patch.circuit.compile_detector_sampler(seed=seed)
+        patch_seed = int(np.random.SeedSequence([int(seed), 0]).generate_state(1)[0])
+        sampler = patch.circuit.compile_detector_sampler(seed=patch_seed)
         dets, obs = sampler.sample(shots=shots, separate_observables=True)
         dets = dets.astype(np.uint8, copy=False)
         obs = obs.astype(np.uint8, copy=False)

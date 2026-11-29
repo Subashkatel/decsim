@@ -417,7 +417,7 @@ class QPU:
         if not skip_burst and zone.burst_prob > 0.0 and float(self._rng.random()) < zone.burst_prob:
             self.burst_rounds_injected += 1
             burst_p = min(0.45, zone.base_error_rate * zone.burst_error_multiplier)
-            flips = (self._rng.random(dets.shape) < burst_p).astype(np.uint8)
+            flips = np.asarray(self._rng.random(dets.shape) < burst_p, dtype=np.uint8)
             dets = dets ^ flips
         erasures = self.sample_erasure_flags(int(dets.size), zone_name=zone_name)
         return SyndromePacket(

@@ -722,15 +722,18 @@ class CommitStage:
         flip_bits = tuple(int(bit) & 1 for bit in flips)
         self.keep_table.record(patch_id, window_id, flip_bits, escalated=escalated)
         if confidence is not None or metadata is not None:
+            pf_ext: Any = self.pauli_frame
             try:
-                return self.pauli_frame.commit(
-                    patch_id,
-                    window_id,
-                    flip_bits,
-                    now,
-                    provisional=escalated,
-                    confidence=confidence,
-                    metadata=metadata,
+                return int(
+                    pf_ext.commit(
+                        patch_id,
+                        window_id,
+                        flip_bits,
+                        now,
+                        provisional=escalated,
+                        confidence=confidence,
+                        metadata=metadata,
+                    )
                 )
             except TypeError:
                 pass
@@ -750,8 +753,9 @@ class CommitStage:
         authoritative_bits = tuple(int(bit) & 1 for bit in authoritative_flips)
         delta_bits = self.keep_table.reconcile(patch_id, window_id, authoritative_bits)
         if confidence is not None or metadata is not None:
+            pf_ext: Any = self.pauli_frame
             try:
-                return self.pauli_frame.apply_repair_delta(
+                res_landed, res_changed = pf_ext.apply_repair_delta(
                     patch_id,
                     window_id,
                     delta_bits,
@@ -759,6 +763,7 @@ class CommitStage:
                     confidence=confidence,
                     metadata=metadata,
                 )
+                return int(res_landed), bool(res_changed)
             except TypeError:
                 pass
         return self.pauli_frame.apply_repair_delta(patch_id, window_id, delta_bits, now)

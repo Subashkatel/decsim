@@ -99,7 +99,7 @@ def _load_library(path_str: str) -> ctypes.CDLL:
 
 _CEXT: Any
 try:
-    from decsim.decoders import _uf_cext as _uf_cext_mod  # type: ignore[attr-defined]
+    from decsim.decoders import _uf_cext as _uf_cext_mod
 
     _CEXT = _uf_cext_mod
 except ImportError:  # pragma: no cover - fallback when extension is not built in-place

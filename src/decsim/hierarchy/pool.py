@@ -840,6 +840,8 @@ class DecoderPool:
                 queued_job = self.scheduler.pop_next(self._batch_pending, now)
             else:
                 queued_job = self._batch_pending.pop(0)
+            if queued_job is None:
+                break
             if queued_job.job_id in self._async_meta:
                 batch.append(queued_job)
         return batch

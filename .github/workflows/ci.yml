@@ -77,7 +77,7 @@ jobs:
           DECSIM_UNION_FIND_LIBRARY="/tmp/union_find_sanitized.so" \
             LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
             ASAN_OPTIONS=detect_leaks=0 \
-            pytest tests/unit/test_union_find.py tests/integration/test_combinatorial_matrix.py -k "union_find or gap or uf_cext or parity" -q
+            pytest tests/unit/test_union_find.py tests/integration/test_combinatorial_matrix.py -k "(union_find or gap or parity) and not uf_cext" -v
 
   pkg-smoke:
     runs-on: ubuntu-latest

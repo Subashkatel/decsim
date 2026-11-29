@@ -341,6 +341,10 @@ def test_uf_cext_differential_parity_and_refcount_stability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify _uf_cext matches ctypes bit-for-bit and leaks zero CPython references."""
+    import os
+
+    if os.environ.get("DECSIM_UNION_FIND_LIBRARY"):
+        pytest.skip("DECSIM_UNION_FIND_LIBRARY ctypes override active")
     assert uf_binding._use_cext(), "Expected _uf_cext CPython extension to be active"
 
     circ = surface_code_memory(distance=5, rounds=5, physical_error_rate=5e-3)
